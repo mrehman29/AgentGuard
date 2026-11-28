@@ -18,9 +18,9 @@ ALLOWED_SKIPS = {
     ),
 }
 
-# Number of tests on the head that introduced or last changed this value. Raise it
-# when tests are added. Lowering it needs a reason that a reviewer accepts.
-FLOOR = 823
+# Number of tests that ran (skips not counted) on the head that introduced or last
+# changed this value. Raise it when tests are added. Lowering it needs a reason that a reviewer accepts.
+FLOOR = 1558
 
 # Docker tests that must be there, and the tests of the workflow itself.
 REQUIRED = (
