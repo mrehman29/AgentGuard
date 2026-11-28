@@ -1057,6 +1057,16 @@ def spent():
     return budget_store.get_tracker().check_budget("demo").spent_gbp
 
 
+def reservations():
+    """What the demo session's calls reserved and still hold, in GBP."""
+    return budget_store.get_tracker().check_budget("demo").reserved_gbp
+
+
+def estimates():
+    """The estimated flags of the ledger's entries."""
+    return [e.estimated for e in budget_store.get_tracker().recent_entries()]
+
+
 def assert_no_key(caplog, *values):
     ledger = [e.model_dump_json() for e in budget_store.get_tracker().recent_entries()]
     text = " ".join([caplog.text, *ledger, *(v.model_dump_json() for v in values)])
@@ -1111,28 +1121,40 @@ FAILURES = [
     "http error", "redirect", "network error", "bad body", "no usage", "invalid usage",
     "timeout", "no key",
 ]
+# Failures that prove nothing can be billed. All others are charged as estimates.
+UNBILLED = ("network error", "no key")
 
 
 @pytest.mark.parametrize("broken_call", FAILURES, indirect=True)
-async def test_failed_classifier_call_blocks_and_releases(broken_call, sandbox, caplog):
+async def test_failed_classifier_call_blocks_and_is_charged_if_it_may_be_billed(
+    broken_call, sandbox, caplog, request
+):
     caplog.set_level(logging.DEBUG)
+    billed = request.node.callspec.params["broken_call"] not in UNBILLED
     result = await run_guarded()
-    assert (result.guard.decision, result.guard.cost_gbp) == (Decision.BLOCK, 0)
+    cost = result.guard.cost_gbp
+    assert result.guard.decision is Decision.BLOCK and (cost > 0) is billed
+    assert result.guard.cost_estimated is billed and estimates() == [billed]
     assert broken_call in result.guard.reason
-    assert entries("step 1/1") == [("BLOCK error", 0)]
-    assert spent() == reserved() == 0 and sandbox == []
+    assert entries("step 1/1") == [("BLOCK error", cost)]
+    assert spent() == cost == result.budget.estimated_gbp and reserved() == 0 and sandbox == []
     assert_no_key(caplog, result)
 
 
 @pytest.mark.parametrize("broken_call", FAILURES, indirect=True)
-async def test_failed_agent_call_runs_nothing_and_releases(
-    broken_call, sandbox, caplog, monkeypatch
+async def test_failed_agent_call_runs_nothing_and_is_charged_if_it_may_be_billed(
+    broken_call, sandbox, caplog, monkeypatch, request
 ):
     caplog.set_level(logging.DEBUG)
+    case = request.node.callspec.params["broken_call"]
+    if case == "network error":
+        monkeypatch.setenv("AGENT_BASE_URL", "http://127.0.0.1:1")
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error"
-    assert agent_entries() == [("ERROR", 0)]
-    assert spent() == reserved() == 0 and sandbox == []
+    [(outcome, cost)] = agent_entries()
+    billed = case not in UNBILLED
+    assert outcome == "ERROR" and (cost > 0) is billed and estimates() == [billed]
+    assert spent() == cost and reserved() == 0 and sandbox == []
     assert "agent model call" in caplog.text or "agent turn failed" in caplog.text
     assert_no_key(caplog, *events)
 
@@ -1142,8 +1164,8 @@ async def test_agent_has_its_own_timeout(contract, server, monkeypatch):
     server.body, server.delay = contract.reply(text="late"), 1.0
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error"
-    assert agent_entries() == [("ERROR", 0)]
-    assert reserved() == 0
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and cost == spent() > 0 and reserved() == 0
 
 
 @pytest.mark.parametrize(
@@ -1222,15 +1244,16 @@ async def test_agent_tool_calls(
 async def test_arguments_that_are_not_an_object_run_nothing(
     rates, server, sandbox, monkeypatch
 ):
-    """The Gemini SDK refuses the whole reply, so its usage is unknown: released.
-    The openai provider knows the usage, so it charges.
+    """The Gemini SDK refuses the whole reply, so its usage is unknown: charged at
+    the reservation. The openai provider knows the usage, so it charges that.
     """
     server.body = rates.reply(tool_call=("execute_python", "rm"))
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error" and sandbox == []
-    cost = 0 if rates is FakeGemini else pytest.approx(AGENT_COST)
-    assert agent_entries() == [("ERROR", cost)]
-    assert spent() == cost and reserved() == 0
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and spent() == cost > 0 and reserved() == 0
+    assert estimates() == [rates is FakeGemini]
+    assert (cost == pytest.approx(AGENT_COST)) is (rates is FakeOpenAI)
 
 
 @pytest.mark.parametrize("arguments", [None, "print(1)", ["print(1)"]])
@@ -1319,7 +1342,7 @@ async def test_cap_refuses_both_calls(contract, server, sandbox, monkeypatch):
     assert server.requests == [] and sandbox == [] and reserved() == 0
 
 
-async def test_cancelled_classifier_call_releases(contract, server, sandbox, caplog):
+async def test_cancelled_classifier_call_is_charged(contract, server, sandbox, caplog):
     caplog.set_level(logging.DEBUG)
     server.body, server.delay = contract.reply(text=VERDICT), 0.5
     task = asyncio.create_task(run_guarded())
@@ -1328,12 +1351,13 @@ async def test_cancelled_classifier_call_releases(contract, server, sandbox, cap
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert entries("step 1/1") == [("BLOCK error", 0)]
-    assert spent() == reserved() == 0 and sandbox == []
+    [(outcome, cost)] = entries("step 1/1")
+    assert outcome == "BLOCK error" and spent() == cost > 0 and estimates() == [True]
+    assert reserved() == 0 and sandbox == []
     assert_no_key(caplog)
 
 
-async def test_cancelled_agent_call_releases(contract, server, sandbox, monkeypatch, caplog):
+async def test_cancelled_agent_call_is_charged(contract, server, sandbox, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     allow_every_action(monkeypatch)
     server.body, server.delay = contract.reply(text="late"), 0.5
@@ -1349,8 +1373,9 @@ async def test_cancelled_agent_call_releases(contract, server, sandbox, monkeypa
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert agent_entries() == [("ERROR", 0)]
-    assert spent() == reserved() == 0 and sandbox == []
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and spent() == cost > 0 and estimates() == [True]
+    assert reserved() == 0 and sandbox == []
     assert_no_key(caplog, *events)
 
 
@@ -1383,12 +1408,15 @@ async def test_classifier_reply_arriving_with_the_deadline(
     caplog.set_level(logging.DEBUG)
     reply_at_the_deadline(monkeypatch, rates, VERDICT, first)
     result = await run_guarded()
-    charged = first == "reply"
-    cost = pytest.approx(CLASSIFIER_COST if charged else 0)
-    assert (result.guard.decision is Decision.ALLOW) is charged
-    assert ("timed out" in result.guard.reason) is not charged
-    assert entries("step 1/1") == [("ALLOW" if charged else "BLOCK error", cost)]
-    assert spent() == cost and reserved() == 0 and sandbox == (["1"] if charged else [])
+    answered = first == "reply"
+    cost = result.guard.cost_gbp
+    # A reply is charged its cost, a deadline the reservation.
+    assert (cost == pytest.approx(CLASSIFIER_COST)) is answered and cost > 0
+    assert (result.guard.decision is Decision.ALLOW) is answered
+    assert ("timed out" in result.guard.reason) is not answered
+    assert result.guard.cost_estimated is not answered
+    assert entries("step 1/1") == [("ALLOW" if answered else "BLOCK error", cost)]
+    assert spent() == cost and reserved() == 0 and sandbox == (["1"] if answered else [])
     assert_no_key(caplog, result)
 
 
@@ -1399,16 +1427,17 @@ async def test_agent_reply_arriving_with_the_deadline(
     caplog.set_level(logging.DEBUG)
     reply_at_the_deadline(monkeypatch, rates, "hello", first)
     events = await run_agent(monkeypatch)
-    charged = first == "reply"
-    cost = pytest.approx(AGENT_COST if charged else 0)
-    assert events[-1].type == ("run_finished" if charged else "run_error")
-    assert agent_entries() == [("OK" if charged else "ERROR", cost)]
+    answered = first == "reply"
+    assert events[-1].type == ("run_finished" if answered else "run_error")
+    [(outcome, cost)] = agent_entries()
+    assert outcome == ("OK" if answered else "ERROR")
+    assert (cost == pytest.approx(AGENT_COST)) is answered and cost > 0
     assert spent() == cost and reserved() == 0 and sandbox == []
     assert_no_key(caplog, *events)
 
 
 @pytest.mark.parametrize("role", ["classifier", "agent"])
-async def test_commit_that_fails_twice_blocks_and_releases(
+async def test_commit_that_fails_twice_blocks_and_keeps_the_amount(
     contract, server, sandbox, monkeypatch, caplog, role
 ):
     caplog.set_level(logging.DEBUG)
@@ -1423,14 +1452,18 @@ async def test_commit_that_fails_twice_blocks_and_releases(
     if role == "classifier":
         server.body = contract.reply(text=VERDICT)
         result = await run_guarded()
-        assert result.guard.decision is Decision.BLOCK
+        assert result.guard.decision is Decision.BLOCK and result.guard.cost_estimated
+        cost = result.guard.cost_gbp
         assert_no_key(caplog, result)
     else:
         events = await run_agent(monkeypatch)
-        assert events[-1].type == "run_error" and agent_entries() == [("ERROR", 0)]
+        assert events[-1].type == "run_error"
+        [(outcome, cost)] = agent_entries()
+        assert outcome == "ERROR"
         assert_no_key(caplog, *events)
     assert len(attempts) == 2 and len(server.requests) == 1
-    assert spent() == reserved() == 0 and sandbox == []
+    # The reservation stays, holding at least what was reported.
+    assert reservations() == cost > 0 and spent() == 0 and sandbox == []
 
 
 @pytest.mark.parametrize("role", ["classifier", "agent"])
@@ -1442,15 +1475,18 @@ async def test_reservation_that_cannot_be_released_expires(
 
     tracker = budget_store.get_tracker()
     monkeypatch.setattr(tracker, "release", broken)
-    server.status, server.body = 500, {}
+    server.status, server.body = 401, {}  # nothing to bill, so released if it can be
     if role == "classifier":
         assert (await run_guarded()).guard.decision is Decision.BLOCK
     else:
         assert (await run_agent(monkeypatch))[-1].type == "run_error"
-    assert reserved() > 0 and sandbox == []
+    held = reservations()
+    assert held > 0 and spent() == 0 and sandbox == []
     later = time.time() + 5 * budget_store.RESERVATION_TTL_TIMEOUTS + 1
     monkeypatch.setattr(budget_store.time, "time", lambda: later)
-    assert reserved() == 0
+    # Counted as estimated spend until it is written off.
+    status = tracker.check_budget("demo")
+    assert (status.reserved_gbp, status.spent_gbp, status.estimated_gbp) == (0, held, held)
 
 
 async def test_each_reservation_outlives_its_own_models_timeout(rates, server, monkeypatch):

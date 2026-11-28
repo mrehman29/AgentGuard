@@ -10,13 +10,18 @@ from pydantic import BaseModel
 
 from core.config import is_loopback
 from core.providers import transport
-from core.providers.base import ModelError, ModelProvider, ModelReply, ToolCall, ToolSpec
+from core.providers.base import (
+    MAX_TOKEN_COUNT,
+    ModelError,
+    ModelProvider,
+    ModelReply,
+    ToolCall,
+    ToolSpec,
+)
 from core.schemas import TokenUsage
 
 logger = logging.getLogger(__name__)
 
-# Above any real count, and far below what would break the cost or the ledger.
-MAX_TOKEN_COUNT = 10**9
 # A shorter key is a placeholder, which ordinary text could contain.
 MIN_ECHO_KEY_CHARS = 8
 _SCHEMA_INSTRUCTION = "Reply with only a JSON object matching this JSON Schema:"
@@ -125,10 +130,18 @@ def _usage(usage: Any, has_output: bool) -> TokenUsage:
         output = completion + reasoning
     if prompt == 0 or (has_output and output == 0):
         raise ModelError("InvalidUsage")
-    if total is None and reasoning:
-        logger.warning("usage has no total_tokens: reasoning tokens may be under-counted")
+    # With no total, reasoning within the completion count may also be on top of it.
+    unconfirmed = reasoning if total is None and 0 < reasoning <= completion else 0
+    if unconfirmed:
+        logger.warning(
+            "usage has no total_tokens: %d reasoning tokens are also charged as an estimate",
+            unconfirmed,
+        )
     return TokenUsage(
-        prompt_tokens=prompt, candidates_tokens=output - reasoning, thoughts_tokens=reasoning
+        prompt_tokens=prompt,
+        candidates_tokens=output - reasoning,
+        thoughts_tokens=reasoning,
+        unconfirmed_output_tokens=unconfirmed,
     )
 
 
@@ -240,7 +253,7 @@ class OpenAIProvider(ModelProvider):
         """One request. Nothing is awaited after the response arrives."""
         model = self.model
         if not model.api_key and not model.no_api_key:
-            raise ModelError("MissingApiKey")
+            raise ModelError("MissingApiKey", billable=False)
         try:
             system, extra = request()
             body: dict[str, Any] = {
@@ -262,19 +275,24 @@ class OpenAIProvider(ModelProvider):
             if key:
                 headers["Authorization"] = f"Bearer {key}"
             client = _client(key, model.base_url)
-            response = await client.post(
-                f"{model.base_url.rstrip('/')}/chat/completions",
-                content=_dumps(body).encode(),
-                headers=headers,
-            )
+            url = f"{model.base_url.rstrip('/')}/chat/completions"
+            content = _dumps(body).encode()
+        except Exception as exc:  # nothing was sent
+            # The type only: a message could echo the request or the key.
+            raise ModelError(type(exc).__name__, billable=False) from None
+        try:
+            response = await client.post(url, content=content, headers=headers)
         except TimeoutError:
             raise
         except Exception as exc:
-            # The type only: a message could echo the request or the key.
-            raise ModelError(type(exc).__name__) from None
+            raise ModelError(type(exc).__name__, billable=transport.may_be_billed(exc)) from None
         # The body of a failed reply is not read: the server controls that text.
         if response.status_code != 200:
-            raise ModelError("HTTPStatus", response.status_code)
+            raise ModelError(
+                "HTTPStatus",
+                response.status_code,
+                billable=transport.status_may_be_billed(response.status_code),
+            )
         try:
             data = json.loads(response.content)
             if not isinstance(data, dict):

@@ -364,27 +364,29 @@ async def test_guard_cancelled_during_a_failing_commit_does_not_return(
     await asyncio.sleep(0.02)
     gate.open.set()
     await cancelled(task)
-    assert [r[1:] for r in rows(tracker)] == [("BLOCK error", 0)]
-    assert tracker.check_budget("s").reserved_gbp == 0 and sandbox == []
+    held = tracker.check_budget("s").reserved_gbp  # the reservation stays and counts
+    assert held > cost() and sandbox == []
+    assert [r[1:] for r in rows(tracker)] == [("BLOCK error", held)]
 
 
 async def test_two_cancels_during_an_agent_turn_keep_its_record(
     tracker, monkeypatch, model, allowed_screen
 ):
     model.delay = 30
-    release = Gate(monkeypatch, tracker, "release")
+    charge = Gate(monkeypatch, tracker, "charge_estimated")
     task = asyncio.create_task(agent_run())
     async with asyncio.timeout(10):
         while "agent" not in model.calls:
             await asyncio.sleep(0.005)
     task.cancel()
-    await release.wait_entered()
+    await charge.wait_entered()
     task.cancel()
     await asyncio.sleep(0.02)
-    release.open.set()
+    charge.open.set()
     await cancelled(task)
-    assert rows(tracker) == [("agent turn", "ERROR", 0)]
-    assert tracker.check_budget("s").reserved_gbp == 0
+    status = tracker.check_budget("s")
+    assert status.spent_gbp == status.estimated_gbp > 0 and status.reserved_gbp == 0
+    assert rows(tracker) == [("agent turn", "ERROR", status.spent_gbp)]
 
 
 async def test_a_cancelled_agent_turn_ends_cancelled(tracker, model, allowed_screen):
@@ -396,8 +398,9 @@ async def test_a_cancelled_agent_turn_ends_cancelled(tracker, model, allowed_scr
             await asyncio.sleep(0.005)
     task.cancel()
     await cancelled(task)
-    assert rows(tracker) == [("agent turn", "ERROR", 0)]
-    assert tracker.check_budget("s").reserved_gbp == 0
+    status = tracker.check_budget("s")
+    assert status.spent_gbp == status.estimated_gbp > 0 and status.reserved_gbp == 0
+    assert rows(tracker) == [("agent turn", "ERROR", status.spent_gbp)]
 
 
 @pytest.mark.parametrize("method,charged", [("reserve", False), ("commit", True), ("record", True)])
@@ -446,6 +449,13 @@ async def test_a_slow_commit_is_not_inside_the_model_timeout(
     assert tracker.check_budget("s").spent_gbp > 0
 
 
+def assert_blocked_and_counted(tracker, method, recorded_cost):
+    """No reservation: nothing spent. A failed commit: the reservation stays and counts."""
+    status = tracker.check_budget("s")
+    assert status.spent_gbp == 0 and status.reserved_gbp == recorded_cost
+    assert (recorded_cost > cost()) if method == "commit" else (recorded_cost == 0)
+
+
 @pytest.mark.parametrize("method", ["reserve", "commit"])
 async def test_ledger_failure_in_the_guard_blocks_and_runs_nothing(
     tracker, monkeypatch, model, sandbox, method
@@ -455,9 +465,9 @@ async def test_ledger_failure_in_the_guard_blocks_and_runs_nothing(
 
     monkeypatch.setattr(tracker, method, broken)
     result = await execute()
-    assert (result.guard.decision, result.guard.cost_gbp) == (Decision.BLOCK, 0)
-    assert rows(tracker) == [("step 1/1", "BLOCK error", 0)]
-    assert tracker.check_budget("s").spent_gbp == tracker.check_budget("s").reserved_gbp == 0
+    assert result.guard.decision is Decision.BLOCK
+    assert rows(tracker) == [("step 1/1", "BLOCK error", result.guard.cost_gbp)]
+    assert_blocked_and_counted(tracker, method, result.guard.cost_gbp)
     assert sandbox == [] and model.calls == ([] if method == "reserve" else ["classify"])
 
 
@@ -472,8 +482,9 @@ async def test_ledger_failure_in_the_agent_turn_records_and_runs_nothing(
     async with asyncio.timeout(10):
         events = [event async for event in agent_loop.run_agent_workflow("do it", session_id="s")]
     assert events[-1].type == "run_error"
-    assert rows(tracker) == [("agent turn", "ERROR", 0)]
-    assert tracker.check_budget("s").spent_gbp == tracker.check_budget("s").reserved_gbp == 0
+    [(label, outcome, recorded)] = rows(tracker)
+    assert (label, outcome) == ("agent turn", "ERROR")
+    assert_blocked_and_counted(tracker, method, recorded)
     assert sandbox == [] and model.calls == ([] if method == "reserve" else ["agent"])
 
 

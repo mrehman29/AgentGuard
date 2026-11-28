@@ -160,7 +160,7 @@ async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_e
     assert loaded["max_lag_ms"] < LAG_BOUND_MS
     assert final["violations"] == []
     for method in (
-        "_create_schema", "check_budget", "reserve", "commit", "release",
+        "_create_schema", "check_budget", "reserve", "commit", "charge_estimated",
         "set_session_cap", "reset", "record", "recent_entries",
     ):
         assert final["calls"].get(method), f"{method} was not exercised"
@@ -198,8 +198,10 @@ async def test_disconnect_during_the_agent_turn_is_recorded(database, tmp_path):
                         break
                     await asyncio.sleep(0.02)
     assert [(e.label, e.outcome) for e in entries] == [("screen", "ALLOW"), ("agent turn", "ERROR")]
-    assert entries[1].cost_gbp == 0
-    assert tracker.check_budget("gone").reserved_gbp == 0
+    # The disconnected turn is charged at its reservation.
+    status = tracker.check_budget("gone")
+    assert entries[1].estimated and entries[1].cost_gbp == status.estimated_gbp > 0
+    assert status.reserved_gbp == 0
 
 
 def test_server_does_not_start_on_a_newer_schema(database, tmp_path):

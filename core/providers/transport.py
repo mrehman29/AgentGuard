@@ -14,6 +14,14 @@ MAX_CLIENTS = 4
 # The libraries log what a server sends (its reason phrase and headers), which
 # could echo the API key.
 _PARENT_LOGGERS = ("httpx2", "httpcore2")
+# Raised before the request is sent: no connection, TLS or name lookup refused,
+# a proxy that would not connect, or an address the library cannot use. A service
+# that never answers the connection ends in the caller's time limit instead, and
+# is charged.
+_UNSENT = (httpx2.ConnectError, httpx2.ProxyError, httpx2.UnsupportedProtocol)
+# Statuses taken to mean that the request was refused and not billed. Confirm them
+# for each paid service. Every other status is charged.
+_UNBILLED_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 415, 422, 429})
 _CHILD_LOGGERS = tuple(
     f"httpcore2.{name}" for name in ("connection", "http11", "http2", "proxy", "socks")
 )
@@ -35,6 +43,15 @@ def quiet_loggers() -> None:
 
 
 quiet_loggers()
+
+
+def may_be_billed(exc: Exception) -> bool:
+    """Whether a request that raised exc may have reached the service."""
+    return not isinstance(exc, _UNSENT)
+
+
+def status_may_be_billed(status: object) -> bool:
+    return status not in _UNBILLED_STATUSES
 
 
 def ssl_context() -> ssl.SSLContext:

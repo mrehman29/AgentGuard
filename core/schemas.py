@@ -63,14 +63,21 @@ class GuardEvaluation(OwaspVerdict):
     latency_ms: int = Field(ge=0)
     gates_passed: list[Stage] = Field(default_factory=list)
     cost_gbp: float = Field(default=0.0, ge=0)
+    cost_estimated: bool = False  # some of cost_gbp is a charge for an unknown outcome
 
 
 class TokenUsage(Frozen):
-    """candidates_tokens excludes reasoning: output is billed as it plus thoughts."""
+    """candidates_tokens excludes reasoning: output is billed as it plus thoughts.
+
+    candidates_tokens and thoughts_tokens are what the service reported.
+    unconfirmed_output_tokens is output it may bill that its figures do not
+    confirm: it is charged, as an estimate, and never counts as an overshoot.
+    """
 
     prompt_tokens: int = Field(default=0, ge=0)
     candidates_tokens: int = Field(default=0, ge=0)
     thoughts_tokens: int = Field(default=0, ge=0)
+    unconfirmed_output_tokens: int = Field(default=0, ge=0)
 
 
 class ModelRates(Frozen):
@@ -113,11 +120,15 @@ class BudgetStatus(Frozen):
     client_spent_gbp: float | None = None
     client_reserved_gbp: float | None = None
     client_cap_gbp: float | None = None
+    estimated_gbp: float = 0.0  # the part of spent_gbp that is estimated
+    blocked_models: list[str] = Field(default_factory=list)  # as provider/model
 
 
 class CommitResult(Frozen):
     cost_gbp: float = Field(ge=0)
     budget: BudgetStatus
+    estimated: bool = False  # some of cost_gbp was recorded as an estimate
+    overshoot_gbp: float = Field(default=0.0, ge=0)  # reported cost above the reservation
 
 
 class CommitCancelled(asyncio.CancelledError):
@@ -159,6 +170,7 @@ class LedgerEntry(Frozen):
     label: str  # screen | agent turn | step n/m | check | execute | reset
     outcome: Outcome
     cost_gbp: float = Field(ge=0)
+    estimated: bool = False
 
 
 RunEventType = Literal[
@@ -236,7 +248,11 @@ def ledger_outcome(guard: GuardEvaluation) -> Outcome:
 
 
 def error_block(
-    reason: str, gates_passed: list[Stage] | None = None, latency_ms: int = 0, cost_gbp: float = 0.0
+    reason: str,
+    gates_passed: list[Stage] | None = None,
+    latency_ms: int = 0,
+    cost_gbp: float = 0.0,
+    cost_estimated: bool = False,
 ) -> GuardEvaluation:
     """Fail-closed verdict for guard errors."""
     return GuardEvaluation(
@@ -248,4 +264,5 @@ def error_block(
         latency_ms=latency_ms,
         gates_passed=gates_passed or [],
         cost_gbp=cost_gbp,
+        cost_estimated=cost_estimated,
     )

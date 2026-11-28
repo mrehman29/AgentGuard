@@ -13,7 +13,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from core import budget_store
+from core import budget_store, metering
 from core.config import get_settings, token_cost_gbp
 from core.providers import ModelError, ModelReply, get_provider
 from core.schemas import (
@@ -348,6 +348,7 @@ async def _arecord(session_id: str, source: Source, label: str, guard: GuardEval
             label=label,
             outcome=ledger_outcome(guard),
             cost_gbp=guard.cost_gbp,
+            estimated=guard.cost_estimated,
         )
     )
 
@@ -364,9 +365,10 @@ async def _classify(
     reservation = None
     tracker = None
     cost = 0.0
+    estimated = False
 
     def fail(reason: str) -> GuardEvaluation:
-        return error_block(reason, list(passed), _elapsed_ms(start), cost)
+        return error_block(reason, list(passed), _elapsed_ms(start), cost, estimated)
 
     try:
         settings = get_settings()
@@ -394,20 +396,27 @@ async def _classify(
         if on_event is not None:
             on_event("budget_reserved", await tracker.acheck_budget(session_id))
 
-        # Not wait_for: on Python 3.11 it can swallow a cancel.
-        async with asyncio.timeout(model.timeout_sec):
-            reply = await provider.classify(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
+        async def call() -> ModelReply:
+            # Not wait_for: on Python 3.11 it can swallow a cancel.
+            async with asyncio.timeout(model.timeout_sec):
+                return await provider.classify(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
 
-        # Charge for the call before judging its output: bad output still costs.
-        # Commit outside timeout so Python 3.11 timeout does not convert CommitCancelled
+        # From here settle() owns the reservation: the provider is entered.
+        held, reservation = reservation, None
         try:
-            commit_res = await tracker.acommit(reservation, reply.usage)
-            cost = commit_res.cost_gbp
-            reservation = None
-        except CommitCancelled as exc:
-            cost = exc.result.cost_gbp
-            reservation = None
-            raise
+            settled = await metering.settle(
+                tracker, session_id, held, call, lambda reply: reply.usage,
+                reserved_gbp=estimate, rates=rates,
+            )
+        except metering.SettlementFailed as exc:
+            cost, estimated = exc.result.cost_gbp, True
+            return fail("Guard error: the cost of the call could not be recorded.")
+        # Charged before its output is judged: bad output still costs.
+        if settled.charge is not None:
+            cost, estimated = settled.charge.cost_gbp, settled.charge.estimated
+        if settled.error is not None:
+            raise settled.error
+        reply = settled.reply
 
         verdict = _parse_verdict(reply)
         if verdict.decision is Decision.ALLOW:
@@ -418,6 +427,7 @@ async def _classify(
             latency_ms=_elapsed_ms(start),
             gates_passed=passed,
             cost_gbp=cost,
+            cost_estimated=estimated,
         )
     except TimeoutError:
         logger.warning("classifier timed out")
@@ -432,7 +442,7 @@ async def _classify(
         logger.warning("classifier failed: %s", type(exc).__name__)
         return fail(f"Guard error: classifier failed ({type(exc).__name__}).")
     finally:
-        # Also runs on cancellation, so no reservation is left behind.
+        # Only for a call that never reached the provider.
         if reservation is not None and tracker is not None:
             try:
                 await tracker.arelease(reservation)
@@ -470,7 +480,8 @@ async def evaluate_action(
     except CommitCancelled as exc:
         if record:
             cancelled = error_block(
-                "Guard error: cancelled.", passed, _elapsed_ms(start), exc.result.cost_gbp
+                "Guard error: cancelled.", passed, _elapsed_ms(start), exc.result.cost_gbp,
+                exc.result.estimated,
             )
             try:
                 await _arecord(session_id, source, label, cancelled)
@@ -501,5 +512,6 @@ async def evaluate_action(
                 list(guard.gates_passed),
                 guard.latency_ms,
                 guard.cost_gbp,
+                guard.cost_estimated,
             )
     return guard

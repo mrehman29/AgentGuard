@@ -14,7 +14,7 @@ from typing import Any
 
 import anyio
 
-from core import budget_store, guard_core
+from core import budget_store, guard_core, metering
 from core.config import Settings, get_settings, token_cost_gbp
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
@@ -95,7 +95,11 @@ model_caller: Callable[
 
 
 async def _record_turn(
-    tracker: budget_store.SessionBudgetTracker, session_id: str, outcome: str, cost_gbp: float
+    tracker: budget_store.SessionBudgetTracker,
+    session_id: str,
+    outcome: str,
+    cost_gbp: float,
+    estimated: bool = False,
 ) -> None:
     """Record an agent turn that is ending in failure. A ledger error is logged."""
     try:
@@ -107,23 +111,11 @@ async def _record_turn(
                 label="agent turn",
                 outcome=outcome,
                 cost_gbp=cost_gbp,
+                estimated=estimated,
             )
         )
     except Exception:
         logger.exception("ledger update failed")
-
-
-async def _abandon_turn(
-    tracker: budget_store.SessionBudgetTracker, session_id: str, reservation_id: str
-) -> None:
-    """Release an uncharged turn and record it, even if cancelled again meanwhile."""
-    with anyio.CancelScope(shield=True):
-        try:
-            await tracker.arelease(reservation_id)
-        except Exception:
-            logger.exception("could not release a reservation; it will expire")
-        finally:
-            await _record_turn(tracker, session_id, "ERROR", 0.0)
 
 
 async def _run_loop_workflow(
@@ -379,12 +371,56 @@ async def _run_standard_workflow(
         )
         return
 
-    # Settle reservation with try/finally to prevent reservation leaks
-    committed = False
+    failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
+    # No await since the reservation: settle() takes it over at once.
     try:
-        usage, text_reply, tool_call = await model_caller(prompt, settings)
-        commit_res = await tracker.acommit(reservation_id, usage)
-        committed = True
+        settled = await metering.settle(
+            tracker,
+            active_session,
+            reservation_id,
+            lambda: model_caller(prompt, settings),
+            lambda reply: reply[0],
+            reserved_gbp=reserve_cost,
+            rates=rates,
+        )
+    except CommitCancelled as exc:
+        await _record_turn(
+            tracker, active_session, "ERROR", exc.result.cost_gbp, exc.result.estimated
+        )
+        # The queue is unbounded, so this never waits.
+        queue.put_nowait(
+            RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
+        )
+        raise
+    except asyncio.CancelledError:  # while releasing a call with nothing to bill
+        await _record_turn(tracker, active_session, "ERROR", 0.0)
+        raise
+    except metering.SettlementFailed as exc:
+        await _record_turn(tracker, active_session, "ERROR", exc.result.cost_gbp, True)
+        await queue.put(failed)
+        return
+
+    charge = settled.charge
+    if settled.error is not None:
+        # Safe to log: a ModelError holds no message, and only types otherwise.
+        if isinstance(settled.error, ModelError):
+            logger.warning("agent model call failed: %s", settled.error)
+        elif isinstance(settled.error, TimeoutError):
+            logger.warning("agent model call timed out")
+        else:
+            logger.warning("agent turn failed: %s", type(settled.error).__name__)
+        await _record_turn(
+            tracker,
+            active_session,
+            "ERROR",
+            charge.cost_gbp if charge else 0.0,
+            charge.estimated if charge else False,
+        )
+        await queue.put(failed)
+        return
+
+    try:
+        _, text_reply, tool_call = settled.reply
         # Charged either way: unusable output still costs.
         unusable = not tool_call and not (text_reply or "").strip()
         await tracker.arecord(
@@ -394,33 +430,13 @@ async def _run_standard_workflow(
                 session_id=active_session,
                 label="agent turn",
                 outcome="ERROR" if unusable else "OK",
-                cost_gbp=commit_res.cost_gbp,
+                cost_gbp=charge.cost_gbp,
+                estimated=charge.estimated,
             )
         )
-    except CommitCancelled as exc:
-        await _record_turn(tracker, active_session, "ERROR", exc.result.cost_gbp)
-        raise
-    except asyncio.CancelledError:
-        if not committed:
-            await _abandon_turn(tracker, active_session, reservation_id)
-        # The queue is unbounded, so this never waits.
-        queue.put_nowait(
-            RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
-        )
-        raise
     except Exception as exc:
-        # Safe to log: a ModelError holds no message, and only types otherwise.
-        if isinstance(exc, ModelError):
-            logger.warning("agent model call failed: %s", exc)
-        elif isinstance(exc, TimeoutError):
-            logger.warning("agent model call timed out")
-        else:
-            logger.warning("agent turn failed: %s", type(exc).__name__)
-        if not committed:
-            await _abandon_turn(tracker, active_session, reservation_id)
-        await queue.put(
-            RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
-        )
+        logger.warning("agent turn failed: %s", type(exc).__name__)
+        await queue.put(failed)
         return
 
     # Check for lone surrogates in model outputs (N-1)
