@@ -11,5 +11,5 @@
 
 ## Notes
 - The prototype is one linear demo script; clicking out of order is not prototyped.
-- The wide layout needs a viewport of at least 1900x1112 (1060 plus 52 for the identity bar). A 1920x1080 screen gets the compact layout, although the 1920 access frames draw the wide one (open point).
+- The wide layout needs a viewport of at least 1900x1060: present in full screen (F11). It includes the identity bar, as the 1920x1080 access frames show. This supersedes the line in note `29:3115` that raises the minimum height by 52 px.
 - Not tested on a projector or with real browser zoom. All screen values are sample data.

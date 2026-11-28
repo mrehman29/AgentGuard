@@ -454,6 +454,9 @@ ul { list-style: none; }
 .card.one-line .metric { flex: none; flex-direction: row; align-items: baseline; gap: var(--xs); }
 .card.one-line .metric-value { font-size: 16px; line-height: 22px; }
 .card.exit-stated .metric-exit { display: none; }
+/* A headline without the exit code leaves four metrics, which take two lines. */
+.card.one-line:not(.exit-stated) .card-body { gap: 2px; }
+.card.one-line:not(.exit-stated) .output { padding-block: 2px; }
 
 /* Token P&L: money in two rows when compact, never smaller than token counts */
 
@@ -548,7 +551,7 @@ ul { list-style: none; }
   font-size: 16px;
   line-height: 20px;
 }
-.idbar[data-tone="banner"].with-message .id-message { padding-block: 0; }
+.idbar[data-tone="banner"].with-message .id-message { align-content: center; padding-block: 0; }
 
 .view-box {
   position: relative;
@@ -776,9 +779,9 @@ ul { list-style: none; }
   .signin { padding-top: 180px; }
 }
 
-/* ---------- Wide layout: 1060 px plus 52 px for the identity bar ---------- */
+/* ---------- Wide layout: projector at 1920x1080 ---------- */
 
-@media (min-width: 1900px) and (min-height: 1112px) {
+@media (min-width: 1900px) and (min-height: 1060px) {
   :root {
     --header-h: 96px;
     --body-gap: 24px;
@@ -806,6 +809,12 @@ ul { list-style: none; }
   .money .metric-value { font-size: 26px; line-height: 34px; }
   .global-line { font-size: 18px; line-height: 26px; }
   .card.split { --stderr-lines: 3; }
+
+  /* A failed run has the most to show, under an identity bar: closer spacing
+     keeps both outputs inside card 3. */
+  .card.failed, .card.failed .card-body { gap: var(--xs); }
+  .card.failed .metric { gap: 0; }
+  .card.failed .output { gap: 0; padding-block: 6px; }
 
   .wide-only { display: block; }
   .compact-only, .mcp-short { display: none; }

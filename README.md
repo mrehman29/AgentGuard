@@ -112,7 +112,7 @@ Paste a key and choose **Sign in**. The page sends it once and keeps a temporary
 
 A call refused for budget reads "Budget cap: the call was not made", without naming the cap. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
 
-The wide layout needs a viewport of at least 1900x1112 pixels. A smaller one, including 1920x1080, gets the compact layout stretched to fit.
+The wide layout needs a viewport of at least 1900x1060: present in full screen (F11). A smaller one gets the compact layout stretched to fit.
 
 To check the server and the sandbox providers:
 
@@ -325,7 +325,7 @@ CLASSIFIER_TIMEOUT_SEC=60
 .venv/bin/pytest
 ```
 
-The suite has 1056 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The two tests of the console's scripts (`tests/console/`) need Node 20 or later and are skipped without it; the console's layout, focus and drawing are not tested automatically.
+The suite has 1461 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The two tests of the console's scripts (`tests/console/`) need Node 20 or later and are skipped without it; the console's layout, focus and drawing are not tested automatically.
 
 Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
