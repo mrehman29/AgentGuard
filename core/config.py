@@ -47,14 +47,14 @@ class Settings:
     sandbox_provider: str
     sandbox_docker_image: str
     cloudrun_sandbox_url: str
-    sqlite_db_path: Path
-    budget_reserve_input_tokens: int
-    preset3_session_cap_gbp: float
-    preset3_max_steps: int
     sandbox_docker_host: str  # empty: the docker client's own default
     sandbox_docker_runtime: str  # empty: the daemon's default
     sandbox_require_rootless: bool
     sandbox_runtime_limits_verified: bool
+    sqlite_db_path: Path
+    budget_reserve_input_tokens: int
+    preset3_session_cap_gbp: float
+    preset3_max_steps: int
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -220,14 +220,14 @@ def get_settings() -> Settings:
         sandbox_provider=_text("SANDBOX_PROVIDER", "docker"),
         sandbox_docker_image=_text("SANDBOX_DOCKER_IMAGE", "agentguard-sandbox:latest"),
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
-        sqlite_db_path=db_path,
-        budget_reserve_input_tokens=_number("BUDGET_RESERVE_INPUT_TOKENS", 610, int),
-        preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),
-        preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         sandbox_docker_host=_docker_host(),
         sandbox_docker_runtime=_docker_runtime(),
         sandbox_require_rootless=_flag("SANDBOX_REQUIRE_ROOTLESS"),
         sandbox_runtime_limits_verified=_flag("SANDBOX_RUNTIME_LIMITS_VERIFIED"),
+        sqlite_db_path=db_path,
+        budget_reserve_input_tokens=_number("BUDGET_RESERVE_INPUT_TOKENS", 610, int),
+        preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),
+        preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
     )
 
 
