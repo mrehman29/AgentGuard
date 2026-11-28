@@ -387,11 +387,13 @@ async def _classify(
         estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
         tracker = budget_store.get_tracker()
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * model.timeout_sec
-        reservation = await tracker.areserve(session_id, estimate, rates=rates, ttl_sec=ttl_sec)
-        if reservation is None:
-            return _budget_block(
-                "Budget cap: this call could exceed it, so it was not made.", [Stage.REGEX], start
-            )
+        found = await tracker.atry_reserve(
+            session_id, estimate, rates=rates, ttl_sec=ttl_sec,
+            input_tokens=input_tokens, output_tokens=model.max_output_tokens,
+        )
+        if isinstance(found, budget_store.Refusal):
+            return _budget_block(found.message, [Stage.REGEX], start)
+        reservation = found
         if on_event is not None:
             on_event("budget_reserved", await tracker.acheck_budget(session_id))
 
@@ -446,7 +448,9 @@ async def _classify(
             try:
                 await tracker.arelease(reservation)
             except Exception:
-                logger.exception("could not release a reservation; it will expire")
+                logger.exception(
+                    "could not release a reservation; it will count as estimated spend"
+                )
 
 
 async def evaluate_owasp_policy(tool_name: str, args: dict, session_id: str) -> GuardEvaluation:
@@ -467,9 +471,14 @@ async def evaluate_action(
     start = time.perf_counter()
     passed: list[Stage] = []
     try:
-        status: BudgetStatus = await budget_store.get_tracker().acheck_budget(session_id)
+        tracker = budget_store.get_tracker()
+        status: BudgetStatus = await tracker.acheck_budget(session_id)
         if status.is_exceeded:
-            guard = _budget_block("Budget cap reached.", [], start)
+            settings = get_settings()
+            reason = await tracker.abudget_refusal(
+                session_id, settings.rates_for(settings.classifier)
+            )
+            guard = _budget_block(reason or "Budget cap reached.", [], start)
         else:
             passed.append(Stage.BUDGET)
             guard = fast_rule_check(tool_name, args)

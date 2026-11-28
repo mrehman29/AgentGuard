@@ -406,7 +406,7 @@ async def test_a_cancelled_agent_turn_ends_cancelled(tracker, model, allowed_scr
     assert rows(tracker) == [("agent turn", "ERROR", status.spent_gbp)]
 
 
-@pytest.mark.parametrize("method,charged", [("reserve", False), ("commit", True), ("record", True)])
+@pytest.mark.parametrize("method,charged", [("try_reserve", False), ("commit", True), ("record", True)])
 async def test_agent_turn_cancelled_during_a_ledger_write(
     tracker, monkeypatch, model, allowed_screen, method, charged
 ):
@@ -459,7 +459,7 @@ def assert_blocked_and_counted(tracker, method, recorded_cost):
     assert (recorded_cost > cost()) if method == "commit" else (recorded_cost == 0)
 
 
-@pytest.mark.parametrize("method", ["reserve", "commit"])
+@pytest.mark.parametrize("method", ["try_reserve", "commit"])
 async def test_ledger_failure_in_the_guard_blocks_and_runs_nothing(
     tracker, monkeypatch, model, sandbox, method
 ):
@@ -471,10 +471,10 @@ async def test_ledger_failure_in_the_guard_blocks_and_runs_nothing(
     assert result.guard.decision is Decision.BLOCK
     assert rows(tracker) == [("step 1/1", "BLOCK error", result.guard.cost_gbp)]
     assert_blocked_and_counted(tracker, method, result.guard.cost_gbp)
-    assert sandbox == [] and model.calls == ([] if method == "reserve" else ["classify"])
+    assert sandbox == [] and model.calls == ([] if method == "try_reserve" else ["classify"])
 
 
-@pytest.mark.parametrize("method", ["reserve", "commit"])
+@pytest.mark.parametrize("method", ["try_reserve", "commit"])
 async def test_ledger_failure_in_the_agent_turn_records_and_runs_nothing(
     tracker, monkeypatch, model, sandbox, allowed_screen, method
 ):
@@ -488,7 +488,7 @@ async def test_ledger_failure_in_the_agent_turn_records_and_runs_nothing(
     [(label, outcome, recorded)] = rows(tracker)
     assert (label, outcome) == ("agent turn", "ERROR")
     assert_blocked_and_counted(tracker, method, recorded)
-    assert sandbox == [] and model.calls == ([] if method == "reserve" else ["agent"])
+    assert sandbox == [] and model.calls == ([] if method == "try_reserve" else ["agent"])
 
 
 async def test_a_real_lock_timeout_blocks_and_runs_nothing(

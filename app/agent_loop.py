@@ -353,22 +353,18 @@ async def _run_standard_workflow(
         )
         reserve_cost = token_cost_gbp(rates, input_bound, settings.agent.max_output_tokens)
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * settings.agent.timeout_sec
-        reservation_id = await tracker.areserve(
-            active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec
+        found = await tracker.atry_reserve(
+            active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec,
+            input_tokens=input_bound, output_tokens=settings.agent.max_output_tokens,
         )
     except BaseException:  # a ledger error or a cancellation: nothing was reserved
         await _record_turn(tracker, active_session, "ERROR", 0.0)
         raise
 
-    if reservation_id is None:
-        # Refused reservation -> check if already exceeded (gates=[]) or would exceed (gates=[REGEX])
-        is_already_exceeded = budget_before.is_exceeded
-        gates_passed = [] if is_already_exceeded else [Stage.REGEX]
-        reason = (
-            "Circuit breaker open: budget cap already exhausted."
-            if is_already_exceeded
-            else "Circuit breaker open: agent turn reservation would exceed cap."
-        )
+    if isinstance(found, budget_store.Refusal):
+        # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
+        gates_passed = [] if budget_before.is_exceeded else [Stage.REGEX]
+        reason = found.message
 
         await _record_turn(tracker, active_session, "BLOCK budget", 0.0)
 
@@ -407,6 +403,7 @@ async def _run_standard_workflow(
         )
         return
 
+    reservation_id = found
     failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
     # No await since the reservation: settle() takes it over at once.
     try:

@@ -160,7 +160,7 @@ async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_e
     assert loaded["max_lag_ms"] < LAG_BOUND_MS
     assert final["violations"] == []
     for method in (
-        "_create_schema", "check_budget", "reserve", "commit", "charge_estimated",
+        "_create_schema", "check_budget", "try_reserve", "commit", "charge_estimated",
         "set_session_cap", "reset", "record", "recent_entries",
     ):
         assert final["calls"].get(method), f"{method} was not exercised"

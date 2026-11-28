@@ -40,13 +40,16 @@ from core.schemas import (
 )
 from core.storage import (
     EstimatedTotals,
+    ModelBlock,
     RetentionStats,
     WriteOff,
     apply_retention,
     backup_database,
     estimated_report,
+    model_blocks,
     open_current_ledger,
     prepare_database,
+    unblock,
     write_off_estimated,
 )
 
@@ -60,6 +63,119 @@ MAX_STORED_TOKENS = 10**15
 # A reservation left by a process that died is counted as estimated spend after this
 # many of the longer model timeouts. It can still be committed if its call finishes late.
 RESERVATION_TTL_TIMEOUTS = 12
+
+
+# How the reason of every model-block refusal starts. The console matches it.
+BLOCK_PREFIX = "Budget: model blocked after a charge above its reservation"
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why nothing was reserved."""
+
+    kind: str  # block | session | client | global
+    message: str
+
+
+def _pounds(nano: int) -> str:
+    """At least two decimals, and as many as the amount needs."""
+    whole, _, fraction = f"{nano / NANO_PER_GBP:.9f}".partition(".")
+    return f"£{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+
+def _excess(
+    reserved: int,
+    charged: int,
+    input_bound: int | None,
+    input_tokens: int,
+    output_bound: int | None,
+    output_tokens: int,
+) -> str:
+    """Which bounds a call exceeded, and by how much."""
+    found = [
+        f"{side} over the reserved {bound} tokens by {tokens - bound}"
+        for side, bound, tokens in (
+            ("input", input_bound, input_tokens),
+            ("output", output_bound, output_tokens),
+        )
+        if bound is not None and tokens > bound
+    ]
+    if charged > reserved:
+        found.append(f"cost over by {_pounds(charged - reserved)}")
+    return "; ".join(found)
+
+
+def _block_refusal(db: sqlite3.Connection, rates: ModelRates) -> Refusal | None:
+    """Of the model's open blocks, the latest is described."""
+    row = db.execute(
+        "SELECT reserved_nano, charged_nano, input_bound_tokens, input_tokens,"
+        " output_bound_tokens, output_tokens FROM model_blocks"
+        " WHERE provider = ? AND model = ? AND cleared_at IS NULL ORDER BY id DESC LIMIT 1",
+        (rates.provider, rates.model),
+    ).fetchone()
+    if row is None:
+        return None
+    return Refusal(
+        "block", f"{BLOCK_PREFIX} ({_excess(*row)}). An operator must unblock it."
+    )
+
+
+def _cap_refusal(position: "_Position", estimate: int | None) -> Refusal | None:
+    """The first cap already reached, or else the first that estimate would pass."""
+    reached = [limit for limit in position.limits() if limit[1].spent >= limit[2]]
+    passed = [
+        limit for limit in position.limits()
+        if estimate is not None and limit[1].spent + limit[1].reserved + estimate > limit[2]
+    ]
+    if not reached and not passed:
+        return None
+    kind, totals, cap = (reached or passed)[0]
+    if reached:
+        message = f"Budget cap: the {kind} cap is reached."
+    else:
+        message = f"Budget cap: this call could exceed the {kind} cap, so it was not made."
+    if totals.estimated:
+        verb = " reached" if reached else ""
+        message += (
+            f" {kind.capitalize()} cap{verb}: {_pounds(totals.estimated)} of {_pounds(cap)}"
+            " is estimated spend."
+        )
+    return Refusal(kind, message)
+
+
+def _block_if_over(
+    db: sqlite3.Connection, held: "_Reservation", usage: TokenUsage, reported: int
+) -> None:
+    """Block the model if what the service reported costs more than was reserved.
+
+    A bound on tokens exceeded within the reservation is only logged. Reservations
+    made before schema 3 name no model, so they cannot block.
+    """
+    if held.rates is None or not held.rates.provider:
+        return
+    output = usage.candidates_tokens + usage.thoughts_tokens
+    excess = _excess(
+        held.amount, reported, held.input_bound, usage.prompt_tokens, held.output_bound, output
+    )
+    if reported <= held.amount:
+        if excess:
+            logger.warning(
+                "model %s/%s exceeded a token bound within its reservation: %s",
+                held.rates.provider, held.rates.model, excess,
+            )
+        return
+    db.execute(
+        "INSERT INTO model_blocks (provider, model, reservation_id, reserved_nano,"
+        " charged_nano, input_bound_tokens, input_tokens, output_bound_tokens,"
+        " output_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (held.rates.provider, held.rates.model, held.id, held.amount, reported,
+         held.input_bound, min(usage.prompt_tokens, MAX_STORED_TOKENS), held.output_bound,
+         min(output, MAX_STORED_TOKENS), time.time()),
+    )
+    logger.error(
+        "model %s/%s blocked after a charge above its reservation: %s",
+        held.rates.provider, held.rates.model, excess,
+    )
 
 
 def session_key(client_id: str | None, session_id: str) -> str:
@@ -99,13 +215,16 @@ class _Reservation:
     cleared: int
     written_off_at: float | None
     measured: int | None
+    input_bound: int | None
+    output_bound: int | None
 
 
 def _find(db: sqlite3.Connection, reservation_id: str) -> _Reservation | None:
     row = db.execute(
         "SELECT session_id, client_id, amount_nano, input_cost_per_1m_usd,"
         " output_cost_per_1m_usd, usd_to_gbp, provider, model, cleared, written_off_at,"
-        " measured_nano FROM reservations WHERE id = ?",
+        " measured_nano, input_bound_tokens, output_bound_tokens"
+        " FROM reservations WHERE id = ?",
         (reservation_id,),
     ).fetchone()
     if row is None:
@@ -335,6 +454,13 @@ class SessionBudgetTracker:
             is_exceeded=any(totals.spent >= cap for _, totals, cap in position.limits()),
             client_id=split_session_key(session_key_str)[0],
             estimated_gbp=session.estimated / NANO_PER_GBP,
+            blocked_models=[
+                f"{provider}/{model}"
+                for provider, model in db.execute(
+                    "SELECT DISTINCT provider, model FROM model_blocks"
+                    " WHERE cleared_at IS NULL ORDER BY provider, model"
+                )
+            ],
             **shared,
         )
 
@@ -350,10 +476,28 @@ class SessionBudgetTracker:
         rates: ModelRates,
         ttl_sec: float,
     ) -> str | None:
-        """Return a reservation id, or None if a cap would be exceeded.
+        """Return a reservation id, or None if a cap would be exceeded or the
+        model is blocked.
 
         rates price the later commit. After ttl_sec the reservation counts as
         estimated spend, until it is committed or written off.
+        """
+        found = self.try_reserve(session_id, estimate_gbp, rates=rates, ttl_sec=ttl_sec)
+        return None if isinstance(found, Refusal) else found
+
+    def try_reserve(
+        self,
+        session_id: str,
+        estimate_gbp: float,
+        *,
+        rates: ModelRates,
+        ttl_sec: float,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> str | Refusal:
+        """As reserve, but say why not. The cause is decided in the same
+        transaction. input_tokens and output_tokens are the bounds the estimate
+        was made from.
         """
         _check_amount(estimate_gbp)
         _check_amount(ttl_sec)
@@ -362,20 +506,24 @@ class SessionBudgetTracker:
 
         with self._transaction() as db:
             now = time.time()
+            if blocked := _block_refusal(db, rates):
+                return blocked
             position = self._position(db, session_id, now)
             estimate = amount_nano(estimate_gbp, up=True)
-            refused = estimate_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP or any(
-                totals.spent >= cap or totals.spent + totals.reserved + estimate > cap
-                for _, totals, cap in position.limits()
-            )
-            if refused:
-                return None
+            if estimate_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP:
+                return Refusal(
+                    "session",
+                    "Budget cap: the call's largest cost is above any cap, so it was not made.",
+                )
+            if refused := _cap_refusal(position, estimate):
+                return refused
 
             reservation_id = uuid.uuid4().hex
             db.execute(
                 "INSERT INTO reservations (id, session_id, amount_nano, expires_at, client_id, "
-                "input_cost_per_1m_usd, output_cost_per_1m_usd, usd_to_gbp, provider, model) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "input_cost_per_1m_usd, output_cost_per_1m_usd, usd_to_gbp, provider, model, "
+                "input_bound_tokens, output_bound_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     reservation_id,
                     session_id,
@@ -387,9 +535,31 @@ class SessionBudgetTracker:
                     rates.usd_to_gbp,
                     rates.provider,
                     rates.model,
+                    input_tokens,
+                    output_tokens,
                 ),
             )
             return reservation_id
+
+    def budget_refusal(self, session_id: str, rates: ModelRates | None = None) -> str | None:
+        """Why no call can be made in this session now: a block of rates' model,
+        which comes first, or a cap already reached. None if neither.
+        """
+        with self._transaction("DEFERRED") as db:
+            refused = _block_refusal(db, rates) if rates is not None else None
+            refused = refused or _cap_refusal(
+                self._position(db, session_id, time.time()), None
+            )
+        return refused.message if refused else None
+
+    def model_blocks(self, *, include_cleared: bool = False) -> list[ModelBlock]:
+        with closing(self._connect()) as connection:
+            return model_blocks(connection, include_cleared=include_cleared)
+
+    def unblock(self, provider: str, model: str) -> int:
+        """The operator's act, never a request's: see core.storage."""
+        with closing(self._connect()) as connection:
+            return unblock(connection, provider, model)
 
     def commit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         """Replace a reservation with the actual cost at its stored rates.
@@ -415,6 +585,7 @@ class SessionBudgetTracker:
                 charged = token_cost_nano(
                     held.rates, usage.prompt_tokens, output + usage.unconfirmed_output_tokens
                 )
+                _block_if_over(db, held, usage, reported)
                 _insert_usage(db, held, reported, usage=usage)
                 if charged > reported:
                     _insert_usage(db, held, charged - reported, estimated=True)
@@ -480,6 +651,8 @@ class SessionBudgetTracker:
                 charged = token_cost_nano(
                     held.rates, usage.prompt_tokens, output + usage.unconfirmed_output_tokens
                 )
+            if held.rates is not None:
+                _block_if_over(db, held, usage, reported)
             amount = max(held.amount, charged)
             measured = max(held.measured or 0, reported)
             db.execute(
@@ -647,13 +820,40 @@ class SessionBudgetTracker:
         if cancelled is None:
             return reservation_id
         if reservation_id is not None:
-            try:
-                await self.arelease(reservation_id)
-            except asyncio.CancelledError:
-                pass  # released or logged; the first cancellation is raised
-            except Exception:
-                logger.exception("could not release a reservation; it will expire")
+            await self._release_cancelled(reservation_id)
         raise cancelled
+
+    async def atry_reserve(
+        self,
+        session_id: str,
+        estimate_gbp: float,
+        *,
+        rates: ModelRates,
+        ttl_sec: float,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> str | Refusal:
+        """try_reserve. A cancelled call releases what it reserved before raising."""
+        found, cancelled = await self._write_out(
+            self.try_reserve, session_id, estimate_gbp, rates=rates, ttl_sec=ttl_sec,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+        )
+        if cancelled is None:
+            return found
+        if not isinstance(found, Refusal):
+            await self._release_cancelled(found)
+        raise cancelled
+
+    async def _release_cancelled(self, reservation_id: str) -> None:
+        try:
+            await self.arelease(reservation_id)
+        except asyncio.CancelledError:
+            pass  # released or logged; the first cancellation is raised
+        except Exception:
+            logger.exception("could not release a reservation; it will count as estimated spend")
+
+    async def abudget_refusal(self, session_id: str, rates: ModelRates | None = None) -> str | None:
+        return await self._read(self.budget_refusal, session_id, rates)
 
     async def acommit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         """Commit. If cancelled meanwhile, raises CommitCancelled carrying the result."""
