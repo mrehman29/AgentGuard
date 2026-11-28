@@ -321,7 +321,7 @@ async def _run_standard_workflow(
         rates = settings.rates_for(settings.agent)
         estimated_input_tokens = max(
             len(prompt.encode("utf-8", "replace")) // 4 + 100,
-            settings.budget_reserve_input_tokens,
+            settings.agent.reserve_input_tokens,
         )
         reserve_cost = token_cost_gbp(rates, estimated_input_tokens, settings.agent.max_output_tokens)
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * settings.agent.timeout_sec

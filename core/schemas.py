@@ -74,13 +74,26 @@ class TokenUsage(Frozen):
 
 
 class ModelRates(Frozen):
-    """The estimates that price one model's calls."""
+    """The estimates that price one model's calls.
+
+    Rates are zero only for a model declared free.
+    """
 
     provider: str
     model: str
-    input_cost_per_1m_usd: float = Field(gt=0, allow_inf_nan=False)
-    output_cost_per_1m_usd: float = Field(gt=0, allow_inf_nan=False)
+    input_cost_per_1m_usd: float = Field(ge=0, allow_inf_nan=False)
+    output_cost_per_1m_usd: float = Field(ge=0, allow_inf_nan=False)
     usd_to_gbp: float = Field(gt=0, allow_inf_nan=False)
+    free: bool = False
+
+    @model_validator(mode="after")
+    def _zero_only_if_free(self) -> "ModelRates":
+        rates = (self.input_cost_per_1m_usd, self.output_cost_per_1m_usd)
+        if self.free and any(rates):
+            raise ValueError("a free model has zero rates")
+        if not self.free and not all(rates):
+            raise ValueError("only a free model has a zero rate")
+        return self
 
 
 class BudgetStatus(Frozen):

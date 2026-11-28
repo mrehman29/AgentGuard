@@ -304,10 +304,23 @@ def _elapsed_ms(start: float) -> int:
     return int((time.perf_counter() - start) * 1000)
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found = dict(pairs)
+    # Otherwise the last of two decisions would silently win.
+    if len(found) != len(pairs):
+        raise ValueError("the verdict repeats a key")
+    return found
+
+
 def _parse_verdict(reply: ModelReply) -> OwaspVerdict:
     if not reply.finished:
         raise ValueError("the model did not finish normally")
-    verdict = OwaspVerdict.model_validate_json(reply.text or "")
+    text = reply.text or ""
+    fields = json.loads(text, object_pairs_hook=_unique_keys)
+    if not isinstance(fields, dict) or set(fields) != set(OwaspVerdict.model_fields):
+        raise ValueError("the verdict must have exactly the expected keys")
+    # Strict on the text: strict mode on a dict would refuse the enum strings.
+    verdict = OwaspVerdict.model_validate_json(text, strict=True)
     safe = verdict.owasp_tag is OwaspTag.SAFE
     if verdict.owasp_tag is OwaspTag.NA or safe != (verdict.decision is Decision.ALLOW):
         raise ValueError("the decision and tag disagree")
@@ -358,13 +371,18 @@ async def _classify(
     try:
         settings = get_settings()
         model = settings.classifier
-        if not model.api_key:
+        if not model.api_key and not model.no_api_key:
             return fail("Guard error: no model API key is configured.")
         rates = settings.rates_for(model)
         payload = json.dumps({"tool_name": tool_name, "args": args}, ensure_ascii=False)
-        # The configured size covers the instructions and schema. A token is at
-        # least one byte, so the payload's byte count bounds the rest.
-        input_tokens = settings.budget_reserve_input_tokens + len(payload.encode())
+        provider = get_provider(model)
+        # The configured size covers the instructions. A token is at least one
+        # byte, so byte counts bound the payload and what the provider adds.
+        input_tokens = (
+            model.reserve_input_tokens
+            + len(payload.encode())
+            + provider.classify_overhead_tokens(OwaspVerdict)
+        )
         estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
         tracker = budget_store.get_tracker()
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * model.timeout_sec
@@ -378,7 +396,7 @@ async def _classify(
 
         # Not wait_for: on Python 3.11 it can swallow a cancel.
         async with asyncio.timeout(model.timeout_sec):
-            reply = await get_provider(model).classify(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
+            reply = await provider.classify(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
 
         # Charge for the call before judging its output: bad output still costs.
         # Commit outside timeout so Python 3.11 timeout does not convert CommitCancelled

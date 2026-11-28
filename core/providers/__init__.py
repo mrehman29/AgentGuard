@@ -3,9 +3,13 @@
 from core.config import ModelSettings
 from core.providers.base import ModelError, ModelProvider, ModelReply, ToolCall, ToolSpec
 from core.providers.gemini import GeminiProvider
+from core.providers.openai import OpenAIProvider
 
 # Keys must match core.config.PROVIDER_NAMES.
-PROVIDERS: dict[str, type[ModelProvider]] = {"gemini": GeminiProvider}
+PROVIDERS: dict[str, type[ModelProvider]] = {
+    "gemini": GeminiProvider,
+    "openai": OpenAIProvider,
+}
 
 __all__ = [
     "PROVIDERS",

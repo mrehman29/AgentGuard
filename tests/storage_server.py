@@ -54,6 +54,9 @@ class FakeModel:
     def __init__(self, settings):
         self.settings = settings
 
+    def classify_overhead_tokens(self, schema):
+        return 0
+
     async def classify(self, system, payload, schema):
         await asyncio.sleep(0.5)
         if "fail-classify" in payload:

@@ -140,7 +140,7 @@ Settings come from `.env` in the project root; real environment variables overri
 | `PRESET3_SESSION_CAP_GBP` | `0.0017` | Session cap for the runaway loop preset. An older `.env` may still set `0.002`. |
 | `PRESET3_MAX_STEPS` | `6` | Most steps the loop preset attempts. |
 
-Rates, timeouts, reserve sizes and output limits must be above zero; a cap may be zero. The server does not start with an invalid setting. Restart it after changing `.env`.
+Rates, timeouts, reserve sizes and output limits must be above zero (except the rates of a model [declared free](#openai-compatible-services)); a cap may be zero. The server does not start with an invalid setting. Restart it after changing `.env`.
 
 ### Model per role
 
@@ -148,13 +148,14 @@ The classifier and the demo agent can be set separately. All of these are option
 
 | Variable (`CLASSIFIER_` or `AGENT_` prefix) | Meaning |
 |---|---|
-| `_PROVIDER` | Only `gemini` is available. |
-| `_BASE_URL` | API address. Empty: the provider's default. `https`, or `http` for a loopback host only. No credentials, query or fragment. |
+| `_PROVIDER` | `gemini` or `openai` (any [OpenAI-compatible service](#openai-compatible-services)). |
+| `_BASE_URL` | API address. Empty: the provider's default (`openai` has none). `https`, or `http` for a loopback host only. No credentials, query or fragment. |
 | `_MODEL` | Model name. |
 | `_API_KEY` | API key. Required if the role's URL differs from the one it would otherwise use, so a key is never sent elsewhere. |
 | `_INPUT_COST_PER_1M_USD`, `_OUTPUT_COST_PER_1M_USD` | Rates used to cost this role's calls. Both are required if the role's model or URL differs from the one it would otherwise use. |
 | `_TIMEOUT_SEC` | Time limit for a call. |
 | `_MAX_OUTPUT_TOKENS` | Output limit, also the output size reserved. |
+| `_RESERVE_INPUT_TOKENS` | Input tokens assumed when reserving, besides the content. Unset: the classifier's, then `BUDGET_RESERVE_INPUT_TOKENS`. |
 
 Model calls:
 
@@ -163,6 +164,74 @@ Model calls:
 - `GOOGLE_GEMINI_BASE_URL`, if set in the process environment, replaces an empty URL and must pass the same rule. Vertex AI variables such as `GOOGLE_GENAI_USE_VERTEXAI` are ignored.
 - The classifier asks Gemini for the thinking level `MINIMAL`. With a model that does not support it, every classification fails and the action is blocked.
 - The demo agent runs a tool call only from a reply that finished normally. An empty reply is an error. Both are still charged. Partial text is shown as it is.
+- A classifier verdict must be a JSON object with exactly the four expected keys, none repeated, and values of the right JSON types. A reply such as `"risk_score": 5.0` or one with an extra key is blocked, for either provider.
+- The HTTP libraries' loggers (`httpx2`, `httpcore2`) are held at `WARNING` or stricter, because they log what a server sends, which could echo the key.
+
+### OpenAI-compatible services
+
+`openai` calls `{BASE_URL}/chat/completions`, once, without streaming. `_BASE_URL` is the API root, such as `https://api.openai.com/v1`, and is required, as is `_MODEL`. These settings apply to `openai` only (the server does not start if one is set on a `gemini` role). Except for the model condition on `_FREE_MODEL`, an agent inherits them only when its provider and URL equal the classifier's.
+
+| Variable (`CLASSIFIER_` or `AGENT_` prefix) | Default | Meaning |
+|---|---|---|
+| `_STRUCTURED_OUTPUT` | `json_schema` | `json_object` for a service with JSON mode only. Classifier only; `AGENT_STRUCTURED_OUTPUT` is refused. |
+| `_OUTPUT_LIMIT_PARAM` | `max_completion_tokens` | Name of the output limit field: `max_completion_tokens` or `max_tokens`. |
+| `_TEMPERATURE` | `0` | 0 to 2, or `omit` to send none. |
+| `_REASONING_EFFORT` | `omit` | Sent as `reasoning_effort` if set: lower-case letters or underscores. `omit` also cancels the classifier's value. |
+| `_NO_API_KEY` | `false` | `true`: send no key. Loopback URL only. Without it, an empty key stops startup. |
+| `_FREE_MODEL` | `false` | `true`: the model costs nothing and both rates are `0`. Loopback URL only. Inherited only for the same provider, URL and model. |
+
+Calls:
+
+- A loopback host is never reached through a proxy, over `http` or `https`. Other hosts follow the same certificate and proxy rules as above.
+- A reply is refused (blocked, or nothing runs) and still charged if it uses more output tokens than `_MAX_OUTPUT_TOKENS`, carries a refusal, has a malformed tool call, or contains the API key. To make room for reasoning tokens, raise `_MAX_OUTPUT_TOKENS`.
+- A larger output limit raises the reservation. At 4096 output tokens and 0.80 GBP per USD, an output rate above about $15 per million tokens exceeds the default £0.05 session cap, so every call is refused, and one above about $0.52 makes the runaway loop preset stop at step 1.
+- With a free classifier the runaway loop preset never blocks on budget: it runs all `PRESET3_MAX_STEPS`, although the console says it expects a budget `BLOCK`. A cap already used up still blocks free calls.
+- `_NO_API_KEY` and `_FREE_MODEL` trust your statement about the service. A local relay to a paid service declared free is **not capped**. LAN addresses and `host.docker.internal` are not loopback and are refused.
+
+The examples below are **unverified: none has been run against a live service**. Replace everything in `<angle brackets>`, taking rates from the service's current price list.
+
+Hosted OpenAI for both roles. Choose a model that accepts tool calls on Chat Completions (some need the Responses API, which is not supported); some also need `AGENT_REASONING_EFFORT=none`. Add `CLASSIFIER_TEMPERATURE=omit` if the model refuses a temperature.
+
+```ini
+CLASSIFIER_PROVIDER=openai
+CLASSIFIER_BASE_URL=https://api.openai.com/v1
+CLASSIFIER_MODEL=<model>
+CLASSIFIER_API_KEY=<key>
+CLASSIFIER_INPUT_COST_PER_1M_USD=<input rate>
+CLASSIFIER_OUTPUT_COST_PER_1M_USD=<output rate>
+CLASSIFIER_MAX_OUTPUT_TOKENS=4096
+CLASSIFIER_TIMEOUT_SEC=60
+```
+
+Gemini classifier with a free local [Ollama](https://ollama.com) agent:
+
+```ini
+AGENT_PROVIDER=openai
+AGENT_BASE_URL=http://127.0.0.1:11434/v1
+AGENT_MODEL=<model>
+AGENT_NO_API_KEY=true
+AGENT_FREE_MODEL=true
+AGENT_INPUT_COST_PER_1M_USD=0
+AGENT_OUTPUT_COST_PER_1M_USD=0
+AGENT_OUTPUT_LIMIT_PARAM=max_tokens
+AGENT_MAX_OUTPUT_TOKENS=4096
+AGENT_TIMEOUT_SEC=120
+```
+
+A service with JSON object mode only, such as [DeepSeek](https://api-docs.deepseek.com/guides/json_mode/):
+
+```ini
+CLASSIFIER_PROVIDER=openai
+CLASSIFIER_BASE_URL=<API root>
+CLASSIFIER_MODEL=<model>
+CLASSIFIER_API_KEY=<key>
+CLASSIFIER_INPUT_COST_PER_1M_USD=<input rate>
+CLASSIFIER_OUTPUT_COST_PER_1M_USD=<output rate>
+CLASSIFIER_STRUCTURED_OUTPUT=json_object
+CLASSIFIER_OUTPUT_LIMIT_PARAM=max_tokens
+CLASSIFIER_MAX_OUTPUT_TOKENS=4096
+CLASSIFIER_TIMEOUT_SEC=60
+```
 
 ## Tests
 
@@ -170,9 +239,9 @@ Model calls:
 .venv/bin/pytest
 ```
 
-The suite has 448 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 1251 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image (without a daemon: 418 passed, 30 skipped). Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
+Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
 ## Demo
 
@@ -246,6 +315,10 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 - The budget covers only AgentGuard's own classifier and demo agent calls recorded in the ledger, not an external client's model spend.
 - **Spend can go unrecorded.** On a timeout, cancellation, transport error or failed ledger write, the reservation is released although the provider may bill the call. The caps limit recorded spend only.
 - Reservations are estimates. A call that uses more input than reserved can take spend past a cap.
+- A reservation bounds output only if the service honours the limit. An `openai` reply over the limit is charged and refused, but that first call can already pass a cap, and later calls can repeat it while spend is under the cap.
+- A successful (`200`) reply with missing or invalid token usage is released uncharged, although the service may bill it.
+- If an `openai` service leaves reasoning tokens out of `completion_tokens` and sends no `total_tokens`, they can be under-counted. A warning is logged.
+- The check for an echoed key covers `openai` replies only and skips keys under 8 characters. An encoded or split key is not detected.
 
 **Sandbox and deployment**
 - **Cloud Run is not deployed**, so that provider has not run against a real service.

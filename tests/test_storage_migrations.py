@@ -6,12 +6,11 @@ import subprocess
 import sys
 
 import pytest
-from pydantic import ValidationError
 
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
-    USAGE, create_ledger, create_v1_database, dump, query, reserve, use_database, write_lock,
+    RATES, USAGE, create_ledger, create_v1_database, dump, query, use_database, write_lock,
 )
 
 RATE_COLUMNS = ("input_cost_per_1m_usd", "output_cost_per_1m_usd", "usd_to_gbp")
@@ -81,21 +80,14 @@ def test_a_reservation_with_null_rates_is_charged_its_amount(v1):
 
 
 def test_a_zero_rate_is_not_taken_for_a_pre_v2_reservation(v1):
-    """Pricing free rates is #30's; here they must never be charged as the amount."""
     tracker = budget_store.get_tracker()
-    held = reserve(tracker, "free", 0.002)
-    conn = sqlite3.connect(v1)
-    conn.execute(
-        "UPDATE reservations SET input_cost_per_1m_usd = 0, output_cost_per_1m_usd = 0,"
-        " usd_to_gbp = 0 WHERE id = ?", (held,)
+    free = RATES.model_copy(
+        update={"input_cost_per_1m_usd": 0, "output_cost_per_1m_usd": 0, "free": True}
     )
-    conn.commit()
-    conn.close()
-    try:
-        charged = tracker.commit(held, USAGE).cost_gbp
-    except ValidationError:
-        charged = 0
-    assert charged == tracker.check_budget("free").spent_gbp == 0
+    held = tracker.reserve("free", 0.002, rates=free, ttl_sec=60)
+    assert tracker.commit(held, USAGE).cost_gbp == 0
+    status = tracker.check_budget("free")
+    assert (status.spent_gbp, status.reserved_gbp, status.total_tokens) == (0, 0, 480)
 
 
 def test_a_failed_upgrade_changes_nothing_and_can_be_retried(v1, monkeypatch):
