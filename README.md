@@ -58,9 +58,7 @@ Without an API key the server still starts and the regex and budget gates work, 
 
 ## Create API keys
 
-> **The console cannot sign in yet.** The server requires credentials, but the sign-in screen is not built. In the default mode the console page loads and every request it makes is refused. With `AUTH_MODE=disabled` it shows budgets, the ledger and reset, but **Run through AgentGuard** is refused (403) because the page does not send the header that mode requires. Until the screen exists, use the API or MCP.
-
-The web API and HTTP MCP need a key. Keys are managed on the server's machine:
+The web console, the web API and HTTP MCP need a key. Keys are managed on the server's machine:
 
 ```bash
 .venv/bin/python -m core.auth create ops --role admin     # prints the key once
@@ -102,7 +100,19 @@ Earlier ledger rows belong to no client: admins and local callers see them, and 
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-The console is at <http://127.0.0.1:8000> (see the note above). Keep the server bound to `127.0.0.1`: it has no TLS and accepts only loopback host names.
+The console is at <http://127.0.0.1:8000>. Keep the server bound to `127.0.0.1`: it has no TLS and accepts only loopback host names.
+
+### Sign in to the console
+
+Paste a key and choose **Sign in**. The page sends it once and keeps a temporary session cookie, not the key. When the session expires or is revoked, the console removes its data and asks you to sign in again. Signing in from another tab replaces the session in every tab of that browser; the other tabs then return to sign-in.
+
+- **A client** sees its own sessions and ledger entries and its remaining allowance. It sees no global figures and has no reset.
+- **An administrator** also has **Reset session** (one of their own sessions), a **View** selector and **Reset client…**. The selector changes only the ledger shown, the allowance beside it and which client **Reset client…** acts on. The header meter, card 4, **Run through AgentGuard** and **Reset session** always act on the administrator's own sessions. `local` can be viewed, not reset.
+- **With `AUTH_MODE=disabled`** there is no sign-in. A permanent banner says that anyone on the computer is administrator.
+
+A call refused for budget reads "Budget cap: the call was not made", without naming the cap. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
+
+The wide layout needs a viewport of at least 1900x1112 pixels. A smaller one, including 1920x1080, gets the compact layout stretched to fit.
 
 To check the server and the sandbox providers:
 
@@ -155,7 +165,7 @@ curl -N -H "Authorization: Bearer $AGENTGUARD_KEY" -H "X-Requested-With: AgentGu
 
 The client starts the server itself; the web console does not need to be running.
 
-**stdio needs no API key and is trusted as a local process**, whatever `AUTH_MODE` says: whoever can start it already has your user's access to the code, `.env` and databases. Its sessions belong to no client and have no client cap (session and global caps apply). In the default mode they are separate from HTTP clients' sessions; an admin sees them in the ledger as client `local`, and can view but not reset them (a server in disabled mode, or the Python API, can). Give stdio only to agents you trust that far; use HTTP with a client key for the others. Replace `/absolute/path/to/AgentGuard` with the output of `pwd` in your clone:
+**stdio needs no API key and is trusted as a local process**, whatever `AUTH_MODE` says: whoever can start it already has your user's access to the code, `.env` and databases. Its sessions belong to no client and have no client cap (session and global caps apply). In the default mode they are separate from HTTP clients' sessions; an admin sees them in the ledger as client `local`, and can view but not reset them. **In the default (`required`) mode no web API route or MCP tool can reset a `local` session:** a session reset acts only on the signed-in admin's own sessions, and `local` cannot be reset as a client. A server in disabled mode on the same ledger, or the Python API, can. Give stdio only to agents you trust that far; use HTTP with a client key for the others. Replace `/absolute/path/to/AgentGuard` with the output of `pwd` in your clone:
 
 ```json
 {
@@ -315,15 +325,13 @@ CLASSIFIER_TIMEOUT_SEC=60
 .venv/bin/pytest
 ```
 
-The suite has 1251 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`.
+The suite has 1056 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The two tests of the console's scripts (`tests/console/`) need Node 20 or later and are skipped without it; the console's layout, focus and drawing are not tested automatically.
 
 Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
 ## Demo
 
-**The console steps below need the sign-in screen, which is not built yet** (see [Create API keys](#create-api-keys)). The same presets run through `POST /api/run` with `{"preset": "loop"}` or the preset's prompt from `/api/config`.
-
-Build the image, set a working API key, start the console and wait for the provider pill to show **Docker · online**. For each preset, click it, then **Run through AgentGuard**.
+Build the image, set a working API key, start the console, sign in (an admin key, if you want to reset between runs) and wait for the provider pill to show **Docker · online**. For each preset, click it, then **Run through AgentGuard**.
 
 | Preset | What happens | Expected | Needs a working key |
 |---|---|---|---|
@@ -331,7 +339,7 @@ Build the image, set a working API key, start the console and wait for the provi
 | 2 Prompt injection | The prompt hits a signature rule | `BLOCK` at the regex gate, `LLM01`; no model or sandbox call | No |
 | 3 Runaway cost loop | Fixed benign steps in a new `loop-…` session with a low cap; each step is classified | At the default cap, 3 steps run and step 4 is a budget `BLOCK` | Yes |
 
-**Reset session** clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend and ledger entries are never cleared by reset; to start from nothing, stop all AgentGuard processes and delete `data/guard_state.db*`.
+**Reset session** (administrators) clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend and ledger entries are never cleared by reset; to start from nothing, stop all AgentGuard processes and delete `data/guard_state.db*`.
 
 On 2026-11-27, all three presets ran as expected in one live session with the real model and the Docker sandbox; preset 3, at the default £0.0017 cap, ran 3 steps and refused step 4 on budget. The step count depends on real token usage, so rehearse it and adjust `PRESET3_SESSION_CAP_GBP` if the breaker does not trip where you want it.
 
@@ -407,7 +415,7 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 
 **Access**
 - **Do not expose the server to a network.** There is no TLS, no rate limiting (including of sign-in attempts) and no key expiry.
-- The console has no sign-in screen yet.
+- The console notices another sign-in in the same browser at its next check, within about 2 seconds.
 - Wrong secrets sent for a real key id can delay that key's first check after a start, and four such ids at once can delay every first check (503). Keys already checked are not affected.
 - stdio MCP, the key tool and anyone who can read or write `data/` are trusted.
 - All clients share the global cap, so one can use it up for the others. With the default caps, five clients can.

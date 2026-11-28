@@ -1116,6 +1116,22 @@ def test_a_session_reset_acts_only_on_the_callers_own_sessions(web, keys, model)
     assert (last["label"], last["client"], last["session_id"]) == ("reset", "root", "demo")
 
 
+def test_no_api_resets_a_local_session_in_required_mode(web, keys, model):
+    spend("demo")  # a stdio session: no client
+    before = budget(web, keys["root"], client="local")["spent_gbp"]
+    admin = writes(keys["root"])
+    assert before > 0
+    # Naming local is refused; leaving it out resets the admin's own "demo".
+    assert web.post("/api/budget/demo/reset?client=local", headers=admin).status_code == 422
+    assert web.post("/api/budget/demo/reset", headers=admin).status_code == 200
+    assert web.post("/api/budget/local:demo/reset", headers=admin).status_code == 422
+    assert web.post("/api/clients/local/reset", headers=admin).status_code == 422
+    # A run that names the session and sets its cap acts on the admin's own.
+    run(web, keys["root"], "demo", budget_cap_gbp=1.0)
+    after = budget(web, keys["root"], client="local")
+    assert (after["spent_gbp"], after["cap_gbp"]) == (before, 0.05)
+
+
 def test_a_run_always_acts_in_the_callers_own_sessions(web, keys, model):
     response = web.post(
         "/api/run?client=bob", headers=writes(keys["root"]), json={"prompt": "Add."}
