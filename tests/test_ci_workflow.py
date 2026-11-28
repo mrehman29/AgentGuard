@@ -489,6 +489,48 @@ def test_an_incomplete_report_is_rejected(tmp_path, cases, counts, floor, requir
     assert check_junit.problems(report(tmp_path, cases, counts), floor=floor, required=required)
 
 
+GVISOR = "tests.test_sandboxes::test_the_guest_is_gvisor"
+GVISOR_REASON = check_junit.ALLOWED_SKIPS[GVISOR]
+
+
+def skipped(name: str, reason: str) -> tuple[str, str, str]:
+    return (*name.split("::"), f'<skipped message="{reason}"/>')
+
+
+def test_the_gvisor_test_may_be_skipped_for_its_own_reason(tmp_path):
+    cases = [*PASSED, skipped(GVISOR, GVISOR_REASON)]
+    path = report(tmp_path, cases, (1, 0, 0))
+    assert check_junit.problems(path, floor=2, required=NEEDED) == []
+    # The skipped test does not count towards the floor.
+    assert check_junit.problems(path, floor=3, required=NEEDED)
+
+
+@pytest.mark.parametrize(
+    "name,reason,count",
+    [
+        (GVISOR, "no Docker daemon or sandbox image", 1),
+        ("tests.test_sandboxes::test_docker_runs_code", GVISOR_REASON, 1),
+        ("tests.test_sandboxes::test_image_starts_from_the_pinned_base",
+         "the registry cannot supply the pinned base: dial tcp", 1),
+        (GVISOR, GVISOR_REASON, 2),
+        (GVISOR, GVISOR_REASON, 0),
+    ],
+    ids=["no-docker", "another-test", "base-image", "an-unlisted-skip", "count-too-low"],
+)  # fmt: skip
+def test_any_other_skip_fails_the_report(tmp_path, name, reason, count):
+    path = report(tmp_path, [*PASSED, skipped(name, reason)], (count, 0, 0))
+    assert check_junit.problems(path, floor=2, required=NEEDED)
+
+
+def test_each_allowed_skip_names_a_test_and_its_reason():
+    assert set(check_junit.ALLOWED_SKIPS) == {GVISOR}
+    for name, reason in check_junit.ALLOWED_SKIPS.items():
+        module, test = name.split("::")
+        source = (ROOT / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8")
+        assert f"def {test}(" in source and f'reason="{reason}"' in source
+    assert not set(check_junit.ALLOWED_SKIPS) & set(check_junit.REQUIRED)
+
+
 @pytest.mark.parametrize("content", [None, "", "<testsuites>"])
 def test_an_unreadable_report_is_rejected(tmp_path, content):
     path = tmp_path / "junit.xml"
@@ -507,12 +549,13 @@ def test_a_real_report_with_a_skip_is_rejected(tmp_path):
         cwd=tmp_path, check=True, capture_output=True, timeout=60,
     )  # fmt: skip
     found = check_junit.problems(str(tmp_path / "r.xml"), floor=2, required=())
-    assert "skipped: test_sample::test_b" in found
+    assert "skipped: test_sample::test_b: no daemon" in found
 
 
 def test_the_floor_and_required_tests_are_set():
     assert check_junit.FLOOR > 695
-    assert "tests.test_e2e_presets::test_provider_contract[docker]" in check_junit.REQUIRED
+    for name in ("test_e2e_presets::test_provider_contract[docker]", "test_sandboxes::test_image_is_current"):
+        assert f"tests.{name}" in check_junit.REQUIRED
 
 
 # --- audit exceptions ---
