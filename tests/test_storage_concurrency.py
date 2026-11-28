@@ -91,7 +91,7 @@ async def run(client: httpx.AsyncClient, **body) -> list[dict]:
 
 
 async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_exact(
-    database, tmp_path
+    database, tmp_path, timing_scale
 ):
     admitted, calls = 5, 15
     web_args = {"prompt": "add the numbers"}
@@ -157,7 +157,7 @@ async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_e
 
     assert min(finished) >= released, "a call finished without waiting for the write lock"
     print(f"max loop lag under load: {loaded['max_lag_ms']:.1f} ms")
-    assert loaded["max_lag_ms"] < LAG_BOUND_MS
+    assert loaded["max_lag_ms"] < LAG_BOUND_MS * timing_scale
     assert final["violations"] == []
     for method in (
         "_create_schema", "check_budget", "reserve", "commit", "release",
@@ -215,7 +215,7 @@ def test_server_does_not_start_on_a_newer_schema(database, tmp_path):
     assert "newer than supported" in process.stderr
 
 
-async def test_startup_opens_the_ledger_once_and_off_the_loop(database, monkeypatch):
+async def test_startup_opens_the_ledger_once_and_off_the_loop(database, monkeypatch, timing_scale):
     create_ledger(database, "s")
     threads = []
     real = budget_store.SessionBudgetTracker._create_schema
@@ -251,7 +251,7 @@ async def test_startup_opens_the_ledger_once_and_off_the_loop(database, monkeypa
             watcher.cancel()
         holder.join()
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
-    assert lag < LAG_BOUND_MS / 1000
+    assert lag < LAG_BOUND_MS / 1000 * timing_scale
 
 
 async def test_startup_fails_when_the_ledger_cannot_open(database, monkeypatch):
