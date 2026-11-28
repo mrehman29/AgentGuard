@@ -157,8 +157,12 @@ _V3_INDEXES = (
     # (written_off_at only so that the index alone answers the search for doubles.)
     " ON usage (session_id, cleared, client_id, estimated, written_off_at)"
     " WHERE summary = 1 AND written_off_at IS NULL",
-    # What a write-off may mark, so that it holds the write lock only briefly.
-    "CREATE INDEX IF NOT EXISTS usage_estimated ON usage (created_at)"
+    # The global total, read for every status: summed from this narrow index.
+    "CREATE INDEX IF NOT EXISTS usage_counted ON usage (cost_nano)"
+    " WHERE written_off_at IS NULL",
+    # What a write-off may mark, so that it holds the write lock only briefly, and
+    # the estimated part of the global total.
+    "CREATE INDEX IF NOT EXISTS usage_estimated ON usage (created_at, cost_nano)"
     " WHERE estimated = 1 AND written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
     " WHERE cleared_at IS NULL",

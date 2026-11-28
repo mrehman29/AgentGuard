@@ -47,7 +47,8 @@ def work(session: str, results) -> None:
     while time.perf_counter() < end:
         start = time.perf_counter()
         try:
-            held = tracker.reserve(f"{session}-{len(times)}", 1e-6, rates=RATES, ttl_sec=60)
+            # At least the cost: a charge above it would block the model.
+            held = tracker.reserve(f"{session}-{len(times)}", 1e-5, rates=RATES, ttl_sec=60)
             tracker.commit(held, TokenUsage(prompt_tokens=1, candidates_tokens=1))
         except sqlite3.OperationalError:
             failures += 1
