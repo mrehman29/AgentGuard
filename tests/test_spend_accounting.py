@@ -1,6 +1,7 @@
 """Spend accounting that cannot silently under-count (#38). No live model calls."""
 
 import asyncio
+import importlib.util
 import json
 import logging
 import math
@@ -1985,3 +1986,42 @@ def test_the_console_notes_a_block_while_no_breaker_is_open():
     assert render(None, blocked_models=BLOCKED, is_exceeded=True)["note"]["text"] == (
         "Budget cap reached"
     )
+
+
+# --- the owner's live check (8.2), against fake services only ---
+
+
+def load_check_script():
+    spec = importlib.util.spec_from_file_location(
+        "check_input_bound", PROJECT_ROOT / "scripts" / "check_input_bound.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("prompt_tokens,status", [(100, 0), (10**6, 1)])
+async def test_the_bound_check_script(
+    contract, server, monkeypatch, capsys, prompt_tokens, status
+):
+    server.body = contract.reply(text="hello")
+    if contract is FakeGemini:
+        server.body["usageMetadata"]["promptTokenCount"] = prompt_tokens
+        server.body["usageMetadata"].pop("totalTokenCount", None)
+    else:
+        server.body["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 1}
+    script = load_check_script()
+    # Without --run nothing is sent or reserved.
+    assert await asyncio.to_thread(script.main, []) == 0
+    assert server.requests == [] and "Nothing was called" in capsys.readouterr().out
+    monkeypatch.setenv("SESSION_BUDGET_CAP_GBP", "100")
+    monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", "100")
+    result = await asyncio.to_thread(script.main, ["--run"])
+    output = capsys.readouterr().out
+    assert result == status, output
+    if status == 0:
+        assert len(server.requests) == 4 and output.count("PASS") == 4
+        assert budget_store.get_tracker().check_budget("bound-check").spent_gbp > 0
+    else:
+        # The first call over its bound is charged and blocks its model.
+        assert "FAIL: prompt_tokens 1000000" in output and "NOT RUN: Budget: model blocked" in output
