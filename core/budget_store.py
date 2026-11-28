@@ -7,7 +7,7 @@ billed. Signatures, including get_tracker(), are frozen.
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 import logging
@@ -39,11 +39,15 @@ from core.schemas import (
     TokenUsage,
 )
 from core.storage import (
+    EstimatedTotals,
     RetentionStats,
+    WriteOff,
     apply_retention,
     backup_database,
+    estimated_report,
     open_current_ledger,
     prepare_database,
+    write_off_estimated,
 )
 
 logger = logging.getLogger(__name__)
@@ -583,6 +587,15 @@ class SessionBudgetTracker:
             return apply_retention(connection, retention_days, stop=stop)
         finally:
             connection.close()
+
+    def estimated_report(self) -> list[EstimatedTotals]:
+        with closing(self._connect()) as connection:
+            return estimated_report(connection)
+
+    def write_off_estimated(self, *, before: float | None = None, apply: bool = False) -> WriteOff:
+        """The operator's act, never a request's: see core.storage."""
+        with closing(self._connect()) as connection:
+            return write_off_estimated(connection, before=before, apply=apply)
 
     def backup(self, dest_backup_path: Path | str) -> Path:
         return backup_database(self._path, dest_backup_path)

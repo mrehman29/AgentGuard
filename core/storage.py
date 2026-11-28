@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -821,6 +821,113 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
     )
 
 
+@dataclass(frozen=True)
+class EstimatedTotals:
+    """One session's estimated spend, in nano-pounds, cleared by a reset or not."""
+
+    client_id: str | None
+    session_id: str
+    counted_nano: int  # counts against caps (cleared spend: the global one only)
+    written_off_nano: int
+
+
+@dataclass(frozen=True)
+class WriteOff:
+    """What a write-off marked, or would mark."""
+
+    records: int  # usage rows and expired reservations
+    total_nano: int
+    time: float  # when this was read or written
+    applied: bool
+
+
+def estimated_report(conn: sqlite3.Connection) -> list[EstimatedTotals]:
+    """Counted and written-off estimated spend per session. Changes nothing."""
+    conn.execute("BEGIN")
+    with _commit_or_roll_back(conn):
+        now = time.time()
+        rows = conn.execute(
+            "SELECT client_id, session_id,"
+            " COALESCE(SUM(amount) FILTER (WHERE written_off_at IS NULL), 0),"
+            " COALESCE(SUM(amount) FILTER (WHERE written_off_at IS NOT NULL), 0) FROM ("
+            "  SELECT client_id, session_id, cost_nano AS amount, written_off_at"
+            "   FROM usage WHERE estimated = 1"
+            "  UNION ALL"
+            "  SELECT client_id, session_id, amount_nano - COALESCE(measured_nano, 0),"
+            "   written_off_at FROM reservations WHERE expires_at <= ?"
+            ") GROUP BY client_id, session_id ORDER BY client_id, session_id",
+            (now,),
+        ).fetchall()
+    return [EstimatedTotals(*row) for row in rows]
+
+
+def write_off_estimated(
+    conn: sqlite3.Connection, *, before: float | None = None, apply: bool = False
+) -> WriteOff:
+    """Stop counting estimated spend: estimated usage, and the estimated part of
+    expired reservations, of every session and client.
+
+    Measured spend and live reservations are never touched. Rows are kept and
+    marked with the time. Without apply nothing is changed. before limits it to
+    usage settled, and reservations expired, before that time; retention
+    summaries carry no time, so they are then left out.
+
+    The operator does this after checking the provider's bill.
+    """
+    conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+    with _commit_or_roll_back(conn):
+        now = time.time()
+        usage = "estimated = 1 AND written_off_at IS NULL"
+        usage_args: tuple = ()
+        held = (
+            "expires_at <= ? AND written_off_at IS NULL"
+            " AND amount_nano > COALESCE(measured_nano, 0)"
+        )
+        held_args: tuple = (now,)
+        if before is not None:
+            usage += " AND created_at > 0 AND created_at < ?"
+            usage_args = (before,)
+            held += " AND expires_at < ?"
+            held_args = (now, before)
+        rows, row_nano = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(cost_nano), 0) FROM usage WHERE {usage}", usage_args
+        ).fetchone()
+        reservations, held_nano = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
+            f" FROM reservations WHERE {held}",
+            held_args,
+        ).fetchone()
+        if apply:
+            conn.execute(f"UPDATE usage SET written_off_at = ? WHERE {usage}", (now, *usage_args))
+            conn.execute(
+                f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *held_args)
+            )
+    result = WriteOff(rows + reservations, row_nano + held_nano, now, apply)
+    if apply:
+        logger.warning(
+            "wrote off estimated spend at %s (before: %s): %d records, %.9f GBP",
+            _iso(now), "no limit" if before is None else _iso(before),
+            result.records, result.total_nano / NANO_PER_GBP,
+        )
+    return result
+
+
+def _iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).isoformat()
+
+
+def _zoned_time(text: str) -> float:
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
+        raise argparse.ArgumentTypeError(
+            "must be an ISO-8601 time with a zone, such as 2026-11-28T14:00:00+00:00"
+        )
+    return moment.timestamp()
+
+
 def backup_database(src_db_path: Path | str, dest_backup_path: Path | str) -> Path:
     """Perform an online hot backup using SQLite's backup API.
 
@@ -1000,6 +1107,63 @@ def _open_ledger(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def _operator_ledger(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """A current ledger, shared with running servers. Never migrates."""
+    _open_ledger(db_path).close()  # a mistyped path gets no lock file
+    with ledger_lock(db_path, timeout=10.0):
+        conn = _open_ledger(db_path)
+        try:
+            version = get_schema_version(conn)
+            if version != CURRENT_SCHEMA_VERSION:
+                raise ValueError(
+                    f"This command needs schema version {CURRENT_SCHEMA_VERSION}, and the"
+                    f" ledger has {version}: upgrade it first (python -m core.storage migrate)"
+                )
+            yield conn
+        finally:
+            conn.close()
+
+
+def _print_estimated(conn: sqlite3.Connection) -> None:
+    rows = estimated_report(conn)
+    print(f"{'client':<20} {'session':<40} {'counted GBP':>16} {'written off GBP':>16}")
+    for row in rows:
+        print(
+            f"{row.client_id or '-':<20} {row.session_id:<40}"
+            f" {row.counted_nano / NANO_PER_GBP:>16.9f}"
+            f" {row.written_off_nano / NANO_PER_GBP:>16.9f}"
+        )
+    for client in sorted({row.client_id for row in rows if row.client_id}):
+        counted = sum(r.counted_nano for r in rows if r.client_id == client)
+        written = sum(r.written_off_nano for r in rows if r.client_id == client)
+        print(
+            f"client {client}: counted {counted / NANO_PER_GBP:.9f} GBP,"
+            f" written off {written / NANO_PER_GBP:.9f} GBP"
+        )
+    print(
+        f"All sessions: counted {sum(r.counted_nano for r in rows) / NANO_PER_GBP:.9f} GBP,"
+        f" written off {sum(r.written_off_nano for r in rows) / NANO_PER_GBP:.9f} GBP"
+    )
+
+
+def _print_write_off(result: WriteOff, before: float | None) -> None:
+    amount = f"{result.records} records, {result.total_nano / NANO_PER_GBP:.9f} GBP"
+    if result.applied:
+        print(f"Wrote off {amount} at {_iso(result.time)}")
+    else:
+        print(f"Would write off {amount}. Nothing was changed.")
+    if before is not None:
+        print("Retention summaries carry no time and are not included with --before.")
+    else:
+        print("This includes retention summaries, which carry no time.")
+        if not result.applied:
+            print(
+                "To write off no more than was shown, add: --apply --before"
+                f" {_iso(result.time)} (which leaves out retention summaries)"
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AgentGuard Storage CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1023,6 +1187,19 @@ def main() -> None:
     restore_parser.add_argument("src", help="Source backup file path")
     restore_parser.add_argument("dest", help="Target SQLite DB path")
     restore_parser.add_argument("--force", action="store_true", help="Force overwrite existing target")
+
+    # operator commands: estimated spend
+    estimated_parser = subparsers.add_parser("estimated", help="Report estimated spend (read only)")
+    write_off_parser = subparsers.add_parser(
+        "write-off-estimated", help="Stop counting estimated spend (lists it unless --apply)"
+    )
+    write_off_parser.add_argument(
+        "--before", type=_zoned_time, default=None,
+        help="Only what was settled or expired before this ISO-8601 time with a zone",
+    )
+    write_off_parser.add_argument("--apply", action="store_true", help="Write it off")
+    for operator_parser in (estimated_parser, write_off_parser):
+        operator_parser.add_argument("--db", default=None, help="SQLite DB path (default from settings)")
 
     args = parser.parse_args()
 
@@ -1054,6 +1231,15 @@ def main() -> None:
                     conn.close()
             finally:
                 os.close(fd)
+
+        elif args.command in ("estimated", "write-off-estimated"):
+            db_path = Path(args.db) if args.db else get_settings().sqlite_db_path
+            with _operator_ledger(db_path) as conn:
+                if args.command == "estimated":
+                    _print_estimated(conn)
+                else:
+                    result = write_off_estimated(conn, before=args.before, apply=args.apply)
+                    _print_write_off(result, args.before)
 
         elif args.command == "backup":
             dest = backup_database(args.src, args.dest)

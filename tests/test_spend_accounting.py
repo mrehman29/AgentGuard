@@ -8,6 +8,7 @@ import random
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from fractions import Fraction
 from types import SimpleNamespace
@@ -314,7 +315,7 @@ def test_a_start_waits_for_another_ones_upgrade_longer_than_the_refusal_time(
     create_v1_database(database, V2_DUMP)
     monkeypatch.setattr(storage, "UPGRADE_REFUSE_SEC", 0.05)
     upgrading = storage.acquire_ledger_lock(database, exclusive=True)
-    release = __import__("threading").Timer(0.5, os.close, (upgrading,))
+    release = threading.Timer(0.5, os.close, (upgrading,))
     release.start()
     try:
         assert budget_store.get_tracker().check_budget("v2-sess").prompt_tokens == 500
@@ -976,3 +977,322 @@ async def test_an_empty_gemini_reply_with_no_output_is_charged_its_prompt(monkey
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     server.body = {"candidates": [], "usageMetadata": gemini_usage(prompt=10)}
     assert (await agent_turn()).usage == TokenUsage(prompt_tokens=10)
+
+
+# --- the operator's write-off (2.6) and retention (5.3) ---
+
+
+def estimate_row(tracker, session="s", amount=0.001):
+    tracker.charge_estimated(reserve(tracker, session, amount))
+
+
+def expired(tracker, path, session="s", amount=0.001):
+    held = reserve(tracker, session, amount)
+    expire(path, f"id = '{held}'")
+    return held
+
+
+def money(path):
+    """Every amount in the ledger and whether it is written off."""
+    return (
+        query(path, "SELECT session_id, estimated, cost_nano, written_off_at IS NOT NULL"
+                    " FROM usage ORDER BY 1, 2, 3, 4"),
+        query(path, "SELECT session_id, amount_nano, measured_nano, written_off_at IS NOT NULL"
+                    " FROM reservations ORDER BY 1, 2"),
+    )
+
+
+def mixed_spend(tracker, path):
+    """Measured and estimated spend, and reservations expired, part measured and live."""
+    tracker.commit(reserve(tracker, "k:a", 0.001), USAGE)
+    estimate_row(tracker, "k:a", 0.002)
+    estimate_row(tracker, "k:b", 0.003)
+    expired(tracker, path, "s", 0.004)
+    part = reserve(tracker, "k:b", 0.005)
+    tracker.record_unsettled(part, USAGE)
+    expire(path, f"id = '{part}'")
+    reserve(tracker, "s", 0.006)  # live
+    return part
+
+
+MEASURED = config.token_cost_nano(RATES, 400, 80)
+WRITABLE = 2_000_000 + 3_000_000 + 4_000_000 + 5_000_000 - MEASURED
+
+
+def test_a_dry_run_changes_nothing(tracker, database):
+    mixed_spend(tracker, database)
+    before = dump(database)
+    result = tracker.write_off_estimated()
+    assert (result.records, result.total_nano, result.applied) == (4, WRITABLE, False)
+    assert dump(database) == before
+
+
+def test_a_write_off_frees_the_caps_and_keeps_every_row(tracker, database, monkeypatch, caplog):
+    mixed_spend(tracker, database)
+    monkeypatch.setenv("SESSION_BUDGET_CAP_GBP", "0.008")
+    monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.008")
+    monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", "0.014")
+    for key in ("k:a", "k:b", "s", "other"):
+        assert reserve(tracker, key, 0.001) is None, key
+    rows_before = query(database, "SELECT COUNT(*) FROM usage")
+    result = tracker.write_off_estimated(apply=True)
+    assert (result.records, result.total_nano) == (4, WRITABLE)
+    assert query(database, "SELECT COUNT(*) FROM usage") == rows_before
+    assert query(database, "SELECT DISTINCT written_off_at FROM usage WHERE written_off_at") == [
+        (result.time,)
+    ]
+    status = tracker.check_budget("k:b")
+    # Measured spend, the measured part of a reservation and live ones still count.
+    assert status.spent_gbp == MEASURED / GBP and status.estimated_gbp == 0
+    assert status.client_spent_gbp == 2 * MEASURED / GBP
+    assert status.global_spent_gbp == 2 * MEASURED / GBP
+    assert tracker.check_budget("s").reserved_gbp == 0.006
+    for key in ("k:a", "k:b", "other"):
+        assert reserve(tracker, key, 0.001) is not None, key
+    assert (
+        f"4 records, {WRITABLE / GBP:.9f} GBP" in caplog.text
+        and "before: no limit" in caplog.text
+    )
+    again = tracker.write_off_estimated(apply=True)
+    assert (again.records, again.total_nano) == (0, 0)
+
+
+def test_before_limits_a_write_off(tracker, database):
+    estimate_row(tracker, "old", 0.001)
+    expired(tracker, database, "old-held", 0.002)  # expires_at = 1
+    execute(database, "UPDATE usage SET created_at = 100")
+    cut = time.time()
+    time.sleep(0.01)
+    estimate_row(tracker, "new", 0.004)
+    recent = expired(tracker, database, "new-held", 0.008)
+    execute(database, "UPDATE reservations SET expires_at = ? WHERE id = ?", (cut + 0.005, recent))
+    execute(database, "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens,"
+                      " thoughts_tokens, cost_nano, estimated, summary)"
+                      " VALUES ('summary', 0, 0, 0, 16000000, 1, 1)")
+    result = tracker.write_off_estimated(before=cut, apply=True)
+    assert (result.records, result.total_nano) == (2, 3_000_000)
+    left = tracker.write_off_estimated()
+    assert (left.records, left.total_nano) == (3, 28_000_000)
+    assert tracker.write_off_estimated(apply=True).total_nano == 28_000_000  # the summary too
+    assert tracker.check_budget("summary").spent_gbp == 0
+
+
+def test_the_estimated_report(tracker, database):
+    mixed_spend(tracker, database)
+    tracker.write_off_estimated(before=time.time() - 3600, apply=True)  # the reservations only
+    totals = {r.session_id: (r.client_id, r.counted_nano, r.written_off_nano)
+              for r in tracker.estimated_report()}
+    assert totals == {
+        "k:a": ("k", 2_000_000, 0),
+        "k:b": ("k", 3_000_000, 5_000_000 - MEASURED),
+        "s": (None, 0, 4_000_000),
+    }
+    before = dump(database)
+    result = cli("estimated", "--db", database)
+    assert result.returncode == 0, result.stderr
+    assert "client k: counted 0.005000000 GBP" in result.stdout
+    assert "All sessions: counted 0.005000000 GBP" in result.stdout
+    assert dump(database) == before
+
+
+def test_the_write_off_command(tracker, database):
+    mixed_spend(tracker, database)
+    before = dump(database)
+    shown = cli("write-off-estimated", "--db", database)
+    assert shown.returncode == 0 and "Would write off 4 records" in shown.stdout, shown.stderr
+    assert "add: --apply --before 2" in shown.stdout and dump(database) == before
+    stamp = shown.stdout.split("--apply --before ")[1].split()[0]
+    estimate_row(tracker, "later", 0.001)  # not shown by the dry run
+    applied = cli("write-off-estimated", "--db", database, "--apply", "--before", stamp)
+    assert f"Wrote off 4 records, {WRITABLE / GBP:.9f} GBP" in applied.stdout, applied.stderr
+    assert "wrote off estimated spend" in applied.stderr
+    assert tracker.check_budget("later").estimated_gbp == 0.001
+    for bad in ("2026-11-28T10:00:00", "yesterday"):
+        refused = cli("write-off-estimated", "--db", database, "--before", bad)
+        assert refused.returncode == 2 and "with a zone" in refused.stderr
+
+
+@pytest.mark.parametrize("command", [["estimated"], ["write-off-estimated", "--apply"]])
+def test_operator_commands_need_schema_3_and_never_migrate(database, tmp_path, command):
+    create_v1_database(database, V2_DUMP)
+    before = dump(database)
+    result = cli(*command, "--db", database)
+    assert result.returncode == 1 and "needs schema version 3" in result.stderr
+    assert dump(database) == before
+    missing = cli(*command, "--db", tmp_path / "mistyped.db")
+    assert missing.returncode == 1 and not list(tmp_path.glob("mistyped*"))
+
+
+# Note D1: every late settlement of a written-off reservation.
+
+
+@pytest.mark.parametrize(
+    "late", ["commit", "charge_estimated", "release", "record_unsettled", "unconfirmed"]
+)
+@pytest.mark.parametrize("cleared", [False, True])
+def test_a_late_settlement_keeps_what_was_written_off(tracker, database, late, cleared):
+    held = expired(tracker, database, "s", 0.001)
+    if cleared:
+        tracker.reset("s")
+    tracker.write_off_estimated(apply=True)
+    usage = BIG if late == "record_unsettled" else USAGE
+    if late == "unconfirmed":
+        usage = USAGE.model_copy(update={"unconfirmed_output_tokens": 1000})
+        tracker.commit(held, usage)
+    else:
+        getattr(tracker, late)(*((held,) if late in ("charge_estimated", "release") else
+                                 (held, usage)))
+    measured = 0
+    if late in ("commit", "unconfirmed"):
+        measured = MEASURED
+    elif late == "record_unsettled":
+        measured = config.token_cost_nano(RATES, 100_000, 500)
+    status = tracker.check_budget("s")
+    # Written-off spend never counts again; measured cost always does.
+    assert status.global_spent_gbp == measured / GBP
+    assert status.spent_gbp == (0 if cleared else measured / GBP)
+    assert status.estimated_gbp == 0
+    [totals] = tracker.estimated_report()
+    written = {
+        "commit": 1_000_000,
+        "charge_estimated": 1_000_000,
+        "release": 1_000_000,
+        "record_unsettled": 0 if measured > 1_000_000 else 1_000_000 - measured,
+        "unconfirmed": 1_000_000 + config.token_cost_nano(RATES, 400, 1080) - MEASURED,
+    }[late]
+    assert (totals.counted_nano, totals.written_off_nano) == (0, written)
+    if cleared:
+        assert query(database, "SELECT DISTINCT cleared FROM usage") in ([], [(1,)])
+
+
+def test_concurrent_write_offs_and_calls_stay_exact(tracker, database, monkeypatch):
+    monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", "100")
+    stop = threading.Event()
+    marked = []
+
+    def writer():
+        while not stop.is_set():
+            marked.append(tracker.write_off_estimated(apply=True).total_nano)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        for index in range(60):
+            estimate_row(tracker, f"e{index}")
+            tracker.commit(reserve(tracker, f"m{index}", 0.001), USAGE)
+    finally:
+        stop.set()
+        thread.join(timeout=30)
+    marked.append(tracker.write_off_estimated(apply=True).total_nano)
+    assert sum(marked) == 60 * 1_000_000
+    assert tracker.check_budget("x").global_spent_gbp == 60 * MEASURED / GBP
+
+
+def test_no_route_or_tool_writes_off_or_unblocks():
+    sources = [p.read_text() for p in (PROJECT_ROOT / "app").glob("*.py")]
+    assert sources
+    for name in ("write_off", "estimated_report", "unblock"):
+        assert not any(name in text for text in sources), name
+
+
+def test_a_backup_keeps_write_off_marks(tracker, database, tmp_path):
+    mixed_spend(tracker, database)
+    tracker.write_off_estimated(apply=True)
+    status = tracker.check_budget("k:b")
+    backup = tracker.backup(tmp_path / "copy.bak")
+    restored = tmp_path / "restored.db"
+    storage.restore_database(backup, restored)
+    assert money(restored) == money(database) and dump(restored) == dump(database)
+    assert status.global_spent_gbp == 2 * MEASURED / GBP
+
+
+def age(path, seconds=10 * 86400):
+    execute(path, "UPDATE usage SET created_at = created_at - ? WHERE created_at > 0", (seconds,))
+
+
+def caps(tracker, keys=("k:a", "k:b", "s", "x")):
+    return [tracker.check_budget(key) for key in keys]
+
+
+GROUPED = (
+    "SELECT session_id, cleared, estimated, written_off_at IS NULL, SUM(cost_nano),"
+    " SUM(prompt_tokens) FROM usage GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
+)
+
+
+def test_retention_keeps_estimated_apart_and_leaves_written_off_rows(tracker, database, monkeypatch):
+    monkeypatch.setattr(storage, "RETENTION_BATCH_ROWS", 2)
+    for _ in range(3):
+        for key in ("k:a", "s"):
+            tracker.commit(reserve(tracker, key, 0.001), USAGE)
+            estimate_row(tracker, key)
+    tracker.write_off_estimated(apply=True)
+    for _ in range(3):
+        for key in ("k:a", "s"):
+            estimate_row(tracker, key)
+    age(database)
+    before, grouped = caps(tracker), query(database, GROUPED)
+    written = query(database, "SELECT * FROM usage WHERE written_off_at IS NOT NULL ORDER BY id")
+    seen = []
+
+    def check(stop):  # after every batch
+        assert caps(tracker) == before and query(database, GROUPED) == grouped
+        seen.append(None)
+
+    monkeypatch.setattr(storage, "_let_writers_in", check)
+    stats = tracker.apply_retention(5)
+    assert len(seen) >= 5 and stats.usage_pruned == 12
+    assert query(database, GROUPED) == grouped and caps(tracker) == before
+    assert query(
+        database, "SELECT * FROM usage WHERE written_off_at IS NOT NULL ORDER BY id"
+    ) == written
+    assert query(database, "SELECT session_id, estimated, COUNT(*) FROM usage WHERE summary = 1"
+                           " GROUP BY 1, 2 ORDER BY 1, 2") == [
+        ("k:a", 0, 1), ("k:a", 1, 1), ("s", 0, 1), ("s", 1, 1)
+    ]
+    # A summary of estimates can be written off, and stays as it is afterwards.
+    assert tracker.write_off_estimated(apply=True).records == 2
+    estimate_row(tracker, "s")
+    age(database)
+    after = caps(tracker)
+    tracker.apply_retention(5)
+    assert caps(tracker) == after
+    assert query(database, "SELECT COUNT(*) FROM usage WHERE summary = 1 AND session_id = 's'"
+                           " AND estimated = 1") == [(2,)]
+
+
+def test_a_prune_does_not_read_written_off_rows(database):
+    """They stay for ever: a batch that read them all would grow with the ledger."""
+    work = []
+    for count in (200, 4000):
+        path = database.with_name(f"{count}.db")
+        conn = connect(path)
+        storage.migrate_database(conn)
+        conn.execute("BEGIN")
+        conn.executemany(
+            "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
+            " cost_nano, estimated, written_off_at, created_at) VALUES ('w', 0, 0, 0, 1, 1, 2, ?)",
+            [(1.0 + n,) for n in range(count)],
+        )
+        conn.execute("COMMIT")
+        done = []
+        conn.set_progress_handler(lambda: done.append(None) or 0, 10)
+        assert storage.apply_retention(conn, 1).usage_pruned == 0
+        conn.close()
+        work.append(len(done))
+    assert work[1] <= 1.5 * work[0], work
+
+
+def test_a_write_off_reads_only_estimated_rows(database):
+    conn = connect(database)
+    storage.migrate_database(conn)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    storage.write_off_estimated(conn, apply=True)
+    conn.set_trace_callback(None)
+    touching = [s for s in statements if "usage" in s]
+    assert len(touching) == 2
+    for sql in touching:
+        plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        assert any("usage_estimated" in line for line in plan), plan
+    conn.close()
