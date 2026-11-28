@@ -1,11 +1,13 @@
-"""Retention works in short transactions (#41): bounded, exact, interruptible, shared.
+"""Retention works in short transactions (#41): bounded, exact, interruptible, one at a time.
 
 No test here depends on the speed of the disk: work is counted in SQLite's own
 instructions, and interleavings are placed in the gap between two transactions.
 """
 
 import asyncio
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -16,10 +18,11 @@ import pytest
 
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
-from storage_helpers import USAGE, query, reserve, use_database
+from storage_helpers import USAGE, dump, query, reserve, use_database
 
 DAYS = 5
 PAUSE = getattr(storage, "RETENTION_PAUSE_SEC", 0)  # the product's own value
+REFUSED = getattr(storage, "PruneRunning", ())  # nothing is refused without it
 OLD_USAGE = "SELECT COUNT(*) FROM usage WHERE summary = 0 AND created_at > 0 AND created_at < ?"
 
 
@@ -288,28 +291,6 @@ def test_summaries_doubled_by_resets_are_merged_without_old_rows(tmp_path):
     prune(path)
     assert query(path, "SELECT COUNT(*) FROM usage") == [(2,)]
     assert totals(path) == before
-
-
-def test_another_prune_may_run_between_any_two_transactions(tmp_path, monkeypatch):
-    for turn in range(30):
-        path = mixed(tmp_path / f"{turn}.db")
-        expected, pauses, other = totals(path), [], []
-
-        def overlap(stop):
-            pauses.append(None)
-            if len(pauses) == turn + 1:
-                between_transactions(monkeypatch, lambda stop: None)
-                other.append(prune(path))
-
-        between_transactions(monkeypatch, overlap)
-        first = prune(path)
-        assert totals(path) == expected
-        assert_finished(path)
-        if not other:
-            break
-        assert first.usage_pruned + other[0].usage_pruned == 22
-        assert first.entries_pruned + other[0].entries_pruned == 5
-    assert turn > 7  # reached the merging of doubled summaries
 
 
 def test_a_backup_between_any_two_transactions_is_exact(tmp_path, monkeypatch):
@@ -608,27 +589,165 @@ def test_a_killed_prune_keeps_what_it_committed_and_the_next_run_finishes(tmp_pa
     assert_finished(path)
 
 
-def test_two_prune_commands_and_a_backup_at_once(tmp_path):
+# --- One prune at a time ---
+
+
+def assert_refused(attempt):
+    """Refused, and at once. In a thread, so that a prune which waits fails the test."""
+    errors = []
+
+    def run():
+        try:
+            attempt()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "the second prune waited"
+    assert errors and isinstance(errors[0], REFUSED), errors
+    assert "already running" in str(errors[0])
+
+
+def test_a_second_prune_in_this_process_is_refused_between_any_batches(tmp_path, monkeypatch):
+    path = mixed(tmp_path / "ledger.db")
+    use_database(monkeypatch, path)
+    tracker = budget_store.get_tracker()
+    expected, refusals = totals(path), []
+
+    def second(stop):
+        between_transactions(monkeypatch, lambda stop: None)  # in case it is let in
+        before = dump(path)
+        for attempt in (lambda: prune(path), lambda: tracker.apply_retention(DAYS)):
+            assert_refused(attempt)
+        assert tracker.apply_retention(0).usage_pruned == 0  # retention off: nothing to refuse
+        assert dump(path) == before
+        refusals.append(None)
+        between_transactions(monkeypatch, second)
+
+    between_transactions(monkeypatch, second)
+    stats = prune(path)
+    assert len(refusals) > 7  # the batches, and the merging of doubled summaries
+    assert (stats.usage_pruned, stats.entries_pruned) == (22, 5)
+    assert totals(path) == expected
+    assert_finished(path)
+    between_transactions(monkeypatch, lambda stop: None)
+    assert prune(path).usage_pruned == 0  # the next one is let in
+
+
+async def test_a_second_async_prune_is_refused_and_the_first_finishes(tmp_path, monkeypatch):
+    path = mixed(tmp_path / "ledger.db")
+    use_database(monkeypatch, path)
+    tracker = budget_store.get_tracker()
+    reached, go_on = threading.Event(), threading.Event()
+
+    def hold(stop):
+        reached.set()
+        assert go_on.wait(10)
+
+    between_transactions(monkeypatch, hold)
+    first = asyncio.create_task(tracker.aapply_retention(DAYS))
+    try:
+        async with asyncio.timeout(10):
+            while not reached.is_set():
+                await asyncio.sleep(0.005)
+        # More than there are writer threads: a refused prune does not keep one.
+        others = [asyncio.create_task(tracker.aapply_retention(DAYS)) for _ in range(12)]
+        done, waiting = await asyncio.wait(others, timeout=5)
+        assert not waiting, "a second prune was not refused at once"
+        assert all(isinstance(task.exception(), REFUSED) for task in done)
+        assert old_rows(path) == 19
+    finally:
+        go_on.set()
+    assert (await first).usage_pruned == 22
+    assert (await tracker.aapply_retention(DAYS)).usage_pruned == 0
+
+
+def test_a_second_prune_command_is_refused_and_changes_nothing(tmp_path, monkeypatch):
+    path = mixed(tmp_path / "ledger.db")
+    results = []
+
+    def second(stop):
+        if results:
+            return
+        before = dump(path)
+        results.append(subprocess.run(
+            [sys.executable, "-m", "core.storage", "prune", "--db", str(path), "--days", str(DAYS)],
+            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+        ))
+        assert dump(path) == before
+
+    between_transactions(monkeypatch, second)
+    assert prune(path).usage_pruned == 22
+    (result,) = results
+    assert result.returncode == 1 and result.stdout == "", result.stdout
+    assert "A prune is already running" in result.stderr
+
+
+def test_a_prune_beside_a_prune_command_is_refused_until_the_command_is_killed(tmp_path):
     path = many_batches(tmp_path / "ledger.db")
     expected = totals(path)
-    command = ("prune", "--db", str(path), "--days", str(DAYS))
-    running = [cli(*command), cli(*command)]
+    process = cli("prune", "--db", str(path), "--days", str(DAYS))
     try:
         deadline = time.monotonic() + 30
         while old_rows(path) == 10000:
-            assert time.monotonic() < deadline
+            assert process.poll() is None and time.monotonic() < deadline
             time.sleep(0.01)
-        backup = cli("backup", str(path), str(tmp_path / "copy.bak"))
-        running.append(backup)
-        outputs = [process.communicate(timeout=60) for process in running]
+        process.send_signal(signal.SIGSTOP)  # part way, and it stays there
+        before = dump(path)
+        assert 0 < old_rows(path) < 10000
+        assert_refused(lambda: prune(path))
+        assert dump(path) == before
+        # Backup does not take the prune's lock.
+        storage.backup_database(path, tmp_path / "copy.bak")
+        assert totals(tmp_path / "copy.bak") == expected
     finally:
-        for process in running:
-            process.kill()
-    assert [process.returncode for process in running] == [0, 0, 0], outputs
-    pruned = [int(out.split(" usage rows")[0].split()[-1]) for out, _ in outputs[:2]]
-    assert sum(pruned) == 10000
-    assert totals(path) == totals(tmp_path / "copy.bak") == expected
+        process.kill()
+        process.communicate(timeout=30)
+    prune(path)
+    assert totals(path) == expected
     assert_finished(path)
+
+
+def test_the_prune_lock_file_is_private_and_kept(tmp_path):
+    path = mixed(tmp_path / "ledger.db")
+    lock = tmp_path / "ledger.db.prune.lock"
+    link = tmp_path / "link.db"
+    link.symlink_to(path)
+    prune(path)
+    first = lock.stat()
+    assert stat.S_IMODE(first.st_mode) == 0o600
+    prune(link)  # another name for the same ledger uses the same lock
+    assert lock.stat().st_ino == first.st_ino
+    assert list(tmp_path.glob("*.prune.lock")) == [lock]
+
+
+def test_a_ledger_in_memory_can_be_pruned():
+    conn = connect(":memory:")
+    storage.migrate_database(conn)
+    conn.execute("INSERT INTO usage (session_id, prompt_tokens, candidates_tokens,"
+                 " thoughts_tokens, cost_gbp, created_at) VALUES ('s', 1, 1, 1, 0.1, 1.0)")
+    assert storage.apply_retention(conn, DAYS).usage_pruned == 1
+    conn.close()
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_the_smallest_batches_finish_doubled_summaries(tmp_path, monkeypatch, batch):
+    path = fill(tmp_path / "ledger.db", [("s", None, 1, 3, 10)],
+                summaries=[("s", None, 1)] * 5 + [("k:s", "k", 0)] * 3)
+    expected = totals(path)
+    small(monkeypatch, batch=batch)
+    pauses = []
+
+    def bounded(stop):
+        pauses.append(None)
+        assert len(pauses) < 50, "retention does not end"
+
+    between_transactions(monkeypatch, bounded)
+    prune(path)
+    assert totals(path) == expected
+    assert query(path, "SELECT COUNT(*) FROM usage") == [(2,)]
 
 
 def test_a_ledger_from_before_gains_the_summary_index(tmp_path, monkeypatch):

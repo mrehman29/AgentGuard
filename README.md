@@ -214,7 +214,7 @@ The storage management CLI (`python -m core.storage`) handles migrations, backup
 .venv/bin/python -m core.storage restore data/backups/guard_state.bak data/guard_state.db --force
 ```
 
-Stop old server processes before the first start of a new version. `migrate` and `prune` refuse a path that is not an existing ledger. Only an administrator should reset budgets: a session reset also lowers its client's spend.
+Stop old server processes before the first start of a new version. `migrate` and `prune` refuse a path that is not an existing ledger. Only one prune runs on a ledger at a time; a second one fails and changes nothing. Only an administrator should reset budgets: a session reset also lowers its client's spend.
 
 For retention policy and server database scale analysis, see:
 - [Backup and Restore Guide](docs/backup_and_restore.md)

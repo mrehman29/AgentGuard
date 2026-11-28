@@ -35,14 +35,23 @@ A prune is **not one transaction**. It is a series of short ones, so that calls 
 - After each one the prune waits 0.125 s. That is longer than the longest sleep of a waiting SQLite writer (0.1 s), so waiting calls get the lock in the gap.
 - **Every committed transaction leaves session, client and global totals as they were.** While a prune runs, and after one that stopped early, some old rows are summarised and others not yet.
 - **Stopping is safe.** After an error, a cancelled `aapply_retention` (it stops after the transaction in progress) or a killed process, committed work stays. Run the prune again to finish it. The command prints counts only when it completes.
-- Two prunes at once are safe: each row is summarised once. So is a backup during a prune: it copies the ledger as of one committed transaction. Restore refuses while a prune runs.
+- **One prune runs on a ledger at a time.** A second one (command, cron job, `apply_retention` or `aapply_retention`, in any process) fails at once with `A prune is already running` and changes nothing; the command exits with status 1. Two prunes would take turns at the write lock and leave calls no gap. The lock is on `<db>.prune.lock`, created like `<db>.lock` (mode `0600`, same account), and ends with the prune, also after an error, a cancellation or a kill. Never delete the file.
+- A backup during a prune is safe: it copies the ledger as of one committed transaction. Restore refuses while a prune runs.
 - While calls keep the ledger busy, the prune asks for the write lock every millisecond. It stops with `database is locked` only after 60 s without getting it once. Run it again.
 
 It takes time: the pauses alone are 0.125 s for every 500 rows (about 2 minutes for 500,000). Measured on a local ext4 disk with one audit entry per usage row: 100,000 usage rows in 20,000 sessions took 32 s, with no single lock over 0.08 s; 500,000 rows took 2 to 5 minutes depending on the number of sessions and the load, with no single lock over 0.41 s. Another disk will differ.
 
-On a large ledger, calls can fail with `database is locked` when several processes write without pause, **with or without a prune**: every reservation adds up the whole `usage` table under the write lock (see the [server database decision](server_database_decision.md)). A completed prune shrinks that table.
-
 The first start of this version on an existing ledger builds the index that finds summaries, in one transaction that grows with the ledger (0.25 s with 500,000 usage rows).
+
+### Known limit: a large ledger under sustained writing
+
+Every reservation and every commit adds up the whole `usage` table under the write lock. On a large ledger, sustained writing can therefore make calls fail with `database is locked`, **with or without a prune**. At 500,000 usage rows, two threads writing without pause were enough.
+
+- A refused reservation blocks the call.
+- **A commit can fail too (it is tried twice). The charge of that billed call is then lost: once its reservation expires, it counts against no cap.**
+- A prune does not always help. It shrinks the table only where a group (session, client, reset or not) has several old rows; with one row per session the table stays the same size. A running prune also takes part of the lock time, so failures can start at a lower load.
+
+Tracked in [issue #59](https://github.com/mrehman29/AgentGuard/issues/59); see also the [server database decision](server_database_decision.md).
 
 ### Running Retention Pruning
 

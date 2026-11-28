@@ -107,6 +107,10 @@ class LedgerInUse(RuntimeError):
     """Another process holds the ledger, or it is being restored."""
 
 
+class PruneRunning(RuntimeError):
+    """A prune of this ledger is already running."""
+
+
 @dataclass(frozen=True)
 class RetentionStats:
     entries_pruned: int
@@ -150,6 +154,36 @@ def acquire_ledger_lock(db_path: Path | str, *, exclusive: bool = False, timeout
 def ledger_lock(db_path: Path | str, *, exclusive: bool = False, timeout: float = 0.0) -> Iterator[None]:
     fd = acquire_ledger_lock(db_path, exclusive=exclusive, timeout=timeout)
     try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def prune_lock_path(db_path: Path | str) -> Path:
+    path = Path(db_path).resolve()
+    return path.with_name(f"{path.name}.prune.lock")
+
+
+@contextmanager
+def _only_prune(conn: sqlite3.Connection) -> Iterator[None]:
+    """Hold the ledger's prune lock, or raise PruneRunning at once.
+
+    Two prunes would take turns at the write lock and leave callers no gap. Like
+    the ledger's lock file, this one is never deleted. Its lock ends with the
+    descriptor, so also when the process is killed.
+    """
+    db_file = _get_db_file_path(conn)
+    if db_file is None:  # in memory: no other connection can reach it
+        yield
+        return
+    fd = os.open(prune_lock_path(db_file), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PruneRunning(
+                f"A prune is already running on this ledger; this one changed nothing: {db_file}"
+            ) from None
         yield
     finally:
         os.close(fd)
@@ -444,9 +478,9 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
         if not _begin_retention(conn, stop):
             return
         with _commit_or_roll_back(conn):
-            room = RETENTION_BATCH_ROWS
+            room = max(RETENTION_BATCH_ROWS, 2)  # merging takes two rows at a time
             while groups and room >= 2:
-                # Read again under the lock: another prune may have merged them.
+                # Read again under the lock: a reset may have changed them.
                 summaries = _summary_rows(conn, groups[-1], room)
                 if len(summaries) >= 2:
                     _delete_usage(conn, _fold(conn, groups[-1], summaries, []))
@@ -496,12 +530,18 @@ def apply_retention(
     The work is a series of short transactions, each of which leaves every total as
     it was. After an error or a kill, what was committed stays and the next run does
     the rest. Setting stop ends the run before its next transaction.
+
+    One prune runs on a ledger at a time: raises PruneRunning if another does.
     """
     if retention_days <= 0:
         return RetentionStats(0, 0, 0.0)
 
+    with _only_prune(conn):
+        return _prune(conn, retention_days, stop or threading.Event())
+
+
+def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event) -> RetentionStats:
     cutoff = time.time() - (retention_days * 86400)
-    stop = stop or threading.Event()
     entries_pruned = usage_pruned = 0
     cost_archived_gbp = 0.0
 
