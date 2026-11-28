@@ -12,7 +12,7 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
-    USAGE, create_ledger, create_v1_database, dump, query, reserve, use_database,
+    USAGE, V2_DUMP, create_ledger, create_v1_database, dump, query, reserve, use_database,
 )
 
 
@@ -210,10 +210,12 @@ def test_restore_over_a_file_that_is_not_a_database(tmp_path):
     assert pre.read_text().startswith("not a database") and mode(pre) == 0o600
 
 
-@pytest.mark.parametrize("version", [0, 1, 2])
-def test_restore_accepts_versions_0_1_2(tmp_path, version):
-    if version == 2:
+@pytest.mark.parametrize("version", [0, 1, 2, 3])
+def test_restore_accepts_versions_0_to_3(tmp_path, version):
+    if version == 3:
         backup = create_ledger(tmp_path / "v.bak", "s")
+    elif version == 2:
+        backup = create_v1_database(tmp_path / "v.bak", V2_DUMP)
     else:
         backup = create_v1_database(tmp_path / "v.bak")
         conn = sqlite3.connect(backup)
@@ -230,6 +232,8 @@ def test_restore_accepts_versions_0_1_2(tmp_path, version):
         ("ALTER TABLE usage DROP COLUMN thoughts_tokens", "missing columns: thoughts_tokens"),
         ("ALTER TABLE reservations DROP COLUMN usd_to_gbp", "missing columns: usd_to_gbp"),
         ("PRAGMA user_version = 9", "Unsupported backup schema version"),
+        ("DROP TABLE model_blocks", "missing required table: model_blocks"),
+        ("ALTER TABLE reservations DROP COLUMN measured_nano", "missing columns: measured_nano"),
     ],
 )
 def test_restore_rejects_an_unusable_backup(ledgers, sql, message):

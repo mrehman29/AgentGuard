@@ -48,11 +48,12 @@ def age(path, seconds=OLD):
 
 
 def add_usage(path, rows):
-    """rows: (session_id, client_id, cost, created_at)"""
+    """rows: (session_id, client_id, cost in GBP, created_at)"""
     conn = sqlite3.connect(path)
     conn.executemany(
         "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens,"
-        " thoughts_tokens, cost_gbp, created_at) VALUES (?, ?, 1, 1, 1, ?, ?)", rows
+        " thoughts_tokens, cost_nano, created_at) VALUES (?, ?, 1, 1, 1, ?, ?)",
+        [(s, c, budget_store.to_nano(cost), at) for s, c, cost, at in rows],
     )
     conn.commit()
     conn.close()
@@ -119,7 +120,7 @@ def test_repeated_pruning_keeps_one_summary_per_group_and_legacy_rows(tracker, d
         assert stats.usage_pruned == 2 and stats.cost_archived_gbp > 0
         assert (tracker.check_budget("s"), tracker.check_budget("k:s")) == before
         assert query(database, "SELECT COUNT(*) FROM usage WHERE summary = 1") == [(2,)]
-    assert query(database, "SELECT cost_gbp FROM usage WHERE summary = 0") == [(0.01,)]
+    assert query(database, "SELECT cost_nano FROM usage WHERE summary = 0") == [(10_000_000,)]
     assert tracker.apply_retention(5).usage_pruned == 0
     # A reset clears the summary; the next prune keeps cleared spend global only.
     tracker.reset("s")

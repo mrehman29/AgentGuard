@@ -21,7 +21,13 @@ import weakref
 
 import anyio
 
-from core.config import get_settings, token_cost_gbp
+from core.config import (
+    MAX_AMOUNT_NANO,
+    NANO_PER_GBP,
+    amount_nano,
+    get_settings,
+    token_cost_nano,
+)
 from core.schemas import (
     BudgetStatus,
     CommitCancelled,
@@ -32,10 +38,10 @@ from core.schemas import (
 )
 from core.storage import (
     RetentionStats,
-    acquire_ledger_lock,
     apply_retention,
     backup_database,
-    migrate_database,
+    open_current_ledger,
+    prepare_database,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,6 +49,8 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 BUSY_TIMEOUT_MS = 5000
+# Far above any real count, and small enough to be stored and added up.
+MAX_STORED_TOKENS = 10**15
 # A reservation left by a process that died stops counting after this many
 # of the longer model timeouts. It can still be committed if its call finishes late.
 RESERVATION_TTL_TIMEOUTS = 12
@@ -64,8 +72,8 @@ def split_session_key(key: str) -> tuple[str | None, str]:
 
 
 def to_nano(val: float) -> int:
-    """Convert GBP float to integer nano-pounds to eliminate float summation drift."""
-    return round(val * 1_000_000_000)
+    """The nano-pounds of a GBP float that was made from nano-pounds."""
+    return round(val * NANO_PER_GBP)
 
 
 def _check_amount(value: float) -> None:
@@ -101,8 +109,8 @@ class SessionBudgetTracker:
     def __init__(self) -> None:
         self._path = get_settings().sqlite_db_path
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        # Held shared while this tracker exists, so restore can refuse.
-        lock_fd = acquire_ledger_lock(self._path, timeout=BUSY_TIMEOUT_MS / 1000)
+        # Held shared while this tracker exists, so restore and upgrades can refuse.
+        lock_fd = open_current_ledger(self._path, timeout=BUSY_TIMEOUT_MS / 1000)
         weakref.finalize(self, os.close, lock_fd)
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="agentguard-db")
         # Reads take no write lock, so they must not queue behind blocked writes.
@@ -119,21 +127,7 @@ class SessionBudgetTracker:
         return connection
 
     def _create_schema(self) -> None:
-        # Switching to WAL can report "locked" at once, ignoring busy_timeout,
-        # when two processes open a new database together.
-        deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
-        while True:
-            connection = self._connect()
-            try:
-                connection.execute("PRAGMA journal_mode=WAL")
-                migrate_database(connection)
-                return
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-            finally:
-                connection.close()
+        prepare_database(self._path)  # adds anything missing from a current ledger
 
     @contextmanager
     def _transaction(self, mode: str = "IMMEDIATE") -> Iterator[sqlite3.Connection]:
@@ -152,78 +146,67 @@ class SessionBudgetTracker:
 
         prompt, candidates, thoughts, spent = db.execute(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
-            " COALESCE(SUM(thoughts_tokens), 0), TOTAL(cost_gbp)"
+            " COALESCE(SUM(thoughts_tokens), 0), COALESCE(SUM(cost_nano), 0)"
             " FROM usage WHERE session_id = ? AND cleared = 0",
             (session_key_str,),
         ).fetchone()
 
         (reserved,) = db.execute(
-            "SELECT TOTAL(amount_gbp) FROM reservations WHERE session_id = ? AND expires_at > ?",
+            "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations"
+            " WHERE session_id = ? AND expires_at > ?",
             (session_key_str, time.time()),
         ).fetchone()
 
-        (global_spent,) = db.execute("SELECT TOTAL(cost_gbp) FROM usage").fetchone()
+        (global_spent,) = db.execute("SELECT COALESCE(SUM(cost_nano), 0) FROM usage").fetchone()
 
         row = db.execute(
-            "SELECT cap_gbp FROM session_caps WHERE session_id = ?", (session_key_str,)
+            "SELECT cap_nano FROM session_caps WHERE session_id = ?", (session_key_str,)
         ).fetchone()
-        cap = settings.session_budget_cap_gbp
+        cap = amount_nano(settings.session_budget_cap_gbp, up=False)
         if row is not None:
             cap = min(cap, row[0])
+        global_cap = amount_nano(settings.global_budget_cap_gbp, up=False)
+        remaining = cap - spent - reserved
+        is_exceeded = spent >= cap or global_spent >= global_cap
 
         # Client-level accounting if client_id is present
-        client_spent_gbp: float | None = None
-        client_reserved_gbp: float | None = None
-        client_cap_gbp: float | None = None
-
+        client: dict[str, Any] = {}
         if client_id is not None:
             (c_spent,) = db.execute(
-                "SELECT TOTAL(cost_gbp) FROM usage WHERE client_id = ? AND cleared = 0",
+                "SELECT COALESCE(SUM(cost_nano), 0) FROM usage"
+                " WHERE client_id = ? AND cleared = 0",
                 (client_id,),
             ).fetchone()
-            (c_res,) = db.execute(
-                "SELECT TOTAL(amount_gbp) FROM reservations WHERE client_id = ? AND expires_at > ?",
+            (c_reserved,) = db.execute(
+                "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations"
+                " WHERE client_id = ? AND expires_at > ?",
                 (client_id, time.time()),
             ).fetchone()
-            client_spent_gbp = c_spent
-            client_reserved_gbp = c_res
-            client_cap_gbp = settings.client_budget_cap_gbp
+            client_cap = amount_nano(settings.client_budget_cap_gbp, up=False)
+            remaining = min(remaining, client_cap - c_spent - c_reserved)
+            is_exceeded = is_exceeded or c_spent >= client_cap
+            client = {
+                "client_spent_gbp": c_spent / NANO_PER_GBP,
+                "client_reserved_gbp": c_reserved / NANO_PER_GBP,
+                "client_cap_gbp": client_cap / NANO_PER_GBP,
+            }
 
-        # Integer comparisons for caps to prevent float rounding errors
-        session_remaining = max(0.0, cap - spent - reserved)
-        if client_id is not None and client_cap_gbp is not None and client_spent_gbp is not None and client_reserved_gbp is not None:
-            client_remaining = max(0.0, client_cap_gbp - client_spent_gbp - client_reserved_gbp)
-            remaining_gbp = min(session_remaining, client_remaining)
-        else:
-            remaining_gbp = session_remaining
-
-        session_exceeded = to_nano(spent) >= to_nano(cap)
-        global_exceeded = to_nano(global_spent) >= to_nano(settings.global_budget_cap_gbp)
-        client_exceeded = (
-            client_id is not None
-            and client_cap_gbp is not None
-            and client_spent_gbp is not None
-            and to_nano(client_spent_gbp) >= to_nano(client_cap_gbp)
-        )
-        is_exceeded = session_exceeded or global_exceeded or client_exceeded
-
+        # Integers up to here: each float is made once, from an exact sum.
         return BudgetStatus(
             session_id=session_key_str,
             prompt_tokens=prompt,
             candidates_tokens=candidates,
             thoughts_tokens=thoughts,
             total_tokens=prompt + candidates + thoughts,
-            spent_gbp=spent,
-            reserved_gbp=reserved,
-            cap_gbp=cap,
-            remaining_gbp=remaining_gbp,
-            global_spent_gbp=global_spent,
-            global_cap_gbp=settings.global_budget_cap_gbp,
+            spent_gbp=spent / NANO_PER_GBP,
+            reserved_gbp=reserved / NANO_PER_GBP,
+            cap_gbp=cap / NANO_PER_GBP,
+            remaining_gbp=max(0, remaining) / NANO_PER_GBP,
+            global_spent_gbp=global_spent / NANO_PER_GBP,
+            global_cap_gbp=global_cap / NANO_PER_GBP,
             is_exceeded=is_exceeded,
             client_id=client_id,
-            client_spent_gbp=client_spent_gbp,
-            client_reserved_gbp=client_reserved_gbp,
-            client_cap_gbp=client_cap_gbp,
+            **client,
         )
 
     def check_budget(self, session_id: str) -> BudgetStatus:
@@ -252,48 +235,43 @@ class SessionBudgetTracker:
             now = time.time()
             status = self._status(db, session_id)
             (global_reserved,) = db.execute(
-                "SELECT TOTAL(amount_gbp) FROM reservations WHERE expires_at > ?", (now,)
+                "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations WHERE expires_at > ?",
+                (now,),
             ).fetchone()
 
-            # Integer nano-pound comparison prevents float drift
-            est_nano = to_nano(estimate_gbp)
-            sess_overshoot = (
-                to_nano(status.spent_gbp) + to_nano(status.reserved_gbp) + est_nano
+            estimate = amount_nano(estimate_gbp, up=True)
+            refused = (
+                status.is_exceeded
+                or estimate_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP
+                or to_nano(status.spent_gbp) + to_nano(status.reserved_gbp) + estimate
                 > to_nano(status.cap_gbp)
-            )
-            glob_overshoot = (
-                to_nano(status.global_spent_gbp) + to_nano(global_reserved) + est_nano
+                or to_nano(status.global_spent_gbp) + global_reserved + estimate
                 > to_nano(status.global_cap_gbp)
-            )
-            client_overshoot = False
-            if (
-                client_id is not None
-                and status.client_cap_gbp is not None
-                and status.client_spent_gbp is not None
-                and status.client_reserved_gbp is not None
-            ):
-                client_overshoot = (
-                    to_nano(status.client_spent_gbp) + to_nano(status.client_reserved_gbp) + est_nano
-                    > to_nano(status.client_cap_gbp)
+                or (
+                    client_id is not None
+                    and to_nano(status.client_spent_gbp) + to_nano(status.client_reserved_gbp)
+                    + estimate > to_nano(status.client_cap_gbp)
                 )
-
-            if status.is_exceeded or sess_overshoot or glob_overshoot or client_overshoot:
+            )
+            if refused:
                 return None
 
             reservation_id = uuid.uuid4().hex
             db.execute(
-                "INSERT INTO reservations (id, session_id, amount_gbp, expires_at, client_id, "
-                "input_cost_per_1m_usd, output_cost_per_1m_usd, usd_to_gbp) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO reservations (id, session_id, amount_nano, expires_at, client_id, "
+                "input_cost_per_1m_usd, output_cost_per_1m_usd, usd_to_gbp, provider, model) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     reservation_id,
                     session_id,
-                    estimate_gbp,
+                    estimate,
                     now + ttl_sec,
                     client_id,
                     rates.input_cost_per_1m_usd,
                     rates.output_cost_per_1m_usd,
                     rates.usd_to_gbp,
+                    rates.provider,
+                    rates.model,
                 ),
             )
             return reservation_id
@@ -313,14 +291,14 @@ class SessionBudgetTracker:
     def _commit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         with self._transaction() as db:
             row = db.execute(
-                "SELECT session_id, client_id, amount_gbp, input_cost_per_1m_usd, "
+                "SELECT session_id, client_id, amount_nano, input_cost_per_1m_usd, "
                 "output_cost_per_1m_usd, usd_to_gbp FROM reservations WHERE id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
                 raise KeyError("unknown or already settled reservation")
 
-            session_id, client_id, amount_gbp, in_usd, out_usd, usd_gbp = row
+            session_id, client_id, amount, in_usd, out_usd, usd_gbp = row
 
             if (in_usd, out_usd, usd_gbp) != (None, None, None):
                 stored_rates = ModelRates(
@@ -332,30 +310,30 @@ class SessionBudgetTracker:
                     # Not stored: reserve only takes zero rates from a free model.
                     free=in_usd == 0 and out_usd == 0,
                 )
-                cost = token_cost_gbp(
+                cost = token_cost_nano(
                     stored_rates, usage.prompt_tokens, usage.candidates_tokens + usage.thoughts_tokens
                 )
             else:
                 # NULL rates: made before schema v2. Charge what was reserved.
-                cost = amount_gbp
+                cost = amount
 
             now = time.time()
             db.execute(
                 "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens, "
-                "thoughts_tokens, cost_gbp, cleared, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                "thoughts_tokens, cost_nano, cleared, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
                 (
                     session_id,
                     client_id,
-                    usage.prompt_tokens,
-                    usage.candidates_tokens,
-                    usage.thoughts_tokens,
+                    min(usage.prompt_tokens, MAX_STORED_TOKENS),
+                    min(usage.candidates_tokens, MAX_STORED_TOKENS),
+                    min(usage.thoughts_tokens, MAX_STORED_TOKENS),
                     cost,
                     now,
                 ),
             )
             db.execute("DELETE FROM reservations WHERE id = ?", (reservation_id,))
             budget = self._status(db, session_id)
-        return CommitResult(cost_gbp=cost, budget=budget)
+        return CommitResult(cost_gbp=cost / NANO_PER_GBP, budget=budget)
 
     def release(self, reservation_id: str) -> None:
         with self._transaction() as db:
@@ -365,9 +343,13 @@ class SessionBudgetTracker:
         """Can only lower the cap."""
         _check_amount(cap_gbp)
         with self._transaction() as db:
-            cap = min(cap_gbp, self._status(db, session_id).cap_gbp)
+            if cap_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP:
+                logger.warning("a session cap above the largest amount was lowered to it")
+            cap = min(
+                amount_nano(cap_gbp, up=False), to_nano(self._status(db, session_id).cap_gbp)
+            )
             db.execute(
-                "INSERT OR REPLACE INTO session_caps (session_id, cap_gbp) VALUES (?, ?)",
+                "INSERT OR REPLACE INTO session_caps (session_id, cap_nano) VALUES (?, ?)",
                 (session_id, cap),
             )
             return self._status(db, session_id)
