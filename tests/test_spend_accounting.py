@@ -745,14 +745,20 @@ def test_one_clock_reading_decides_whether_a_reservation_is_live(
     reserve(tracker, "k:s", 0.001)
     now = time.time() + 100
     execute(database, "UPDATE reservations SET expires_at = ?", (now,))
-    ticks = iter(range(1000))
-    monkeypatch.setattr(budget_store.time, "time", lambda: now - step / 2 + step * next(ticks))
-    for _ in range(3):
+    # The expiry falls between a different pair of clock readings each time.
+    for crossing in range(12):
+        ticks = iter(range(1000))
+        start = now - step * (crossing + 0.5)
+        monkeypatch.setattr(
+            budget_store.time, "time", lambda: start + step * next(ticks)  # noqa: B023
+        )
         status = tracker.check_budget("k:s")
         # Live or spend: never both, never neither.
         assert status.spent_gbp + status.reserved_gbp == 0.001
         assert status.client_spent_gbp + status.client_reserved_gbp == 0.001
-    assert reserve(tracker, "k:s", 0.000001) is None
+        assert status.global_spent_gbp in (0, 0.001)
+        ticks = iter(range(1000))
+        assert reserve(tracker, "k:s", 0.000001) is None
 
 
 # --- billable or not ---
