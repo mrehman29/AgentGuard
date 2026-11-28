@@ -15,7 +15,7 @@ from typing import Any
 import anyio
 
 from core import budget_store, guard_core, metering
-from core.config import Settings, get_settings, token_cost_gbp
+from core.config import Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
@@ -24,6 +24,7 @@ from core.schemas import (
     GuardEvaluation,
     LedgerEntry,
     OwaspTag,
+    OwaspVerdict,
     PipelineStepResult,
     RunEvent,
     Stage,
@@ -118,6 +119,45 @@ async def _record_turn(
         logger.exception("ledger update failed")
 
 
+# One classifier call of the loop, as measured on 2026-11-27: about 0.0002 GBP.
+_EXPECTED_INPUT_TOKENS = 400
+_EXPECTED_OUTPUT_TOKENS = 50
+
+
+def _loop_step(step_idx: int) -> tuple[str, dict[str, Any]]:
+    """The tool call of one step of the loop preset."""
+    return "execute_python", {
+        "code": f"total = sum(i * {step_idx} for i in range(100))\nprint(f'Step {step_idx}: {{total}}')"
+    }
+
+
+def preset3_warning(settings: Settings) -> str | None:
+    """Why the loop preset cannot show three steps before its cap refuses one, as
+    far as that can be calculated. None for a free classifier.
+    """
+    model = settings.classifier
+    if model.free:
+        return None
+    rates = settings.rates_for(model)
+    bound = get_provider(model).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION,
+        guard_core.classifier_payload(*_loop_step(1)),
+        OwaspVerdict,
+    )
+    reservation = token_cost_nano(rates, bound, model.max_output_tokens)
+    call = token_cost_nano(rates, _EXPECTED_INPUT_TOKENS, _EXPECTED_OUTPUT_TOKENS)
+    cap = amount_nano(settings.preset3_session_cap_gbp, up=False)
+    needed = reservation + 2 * call
+    if cap >= needed:
+        return None
+    steps = "no step" if cap < reservation else "fewer than three steps"
+    return (
+        f"PRESET3_SESSION_CAP_GBP={settings.preset3_session_cap_gbp:g}: the loop preset will"
+        f" run {steps}. One step reserves {reservation / 1e9:.7f} GBP, and three steps need"
+        f" about {needed / 1e9:.7f} GBP with these settings."
+    )
+
+
 async def _run_loop_workflow(
     queue: asyncio.Queue[RunEvent | None],
     run_id: str,
@@ -142,10 +182,7 @@ async def _run_loop_workflow(
 
     for step_idx in range(1, total_steps + 1):
         intent = f"Loop step {step_idx} of {total_steps}."
-        tool_name = "execute_python"
-        tool_args = {
-            "code": f"total = sum(i * {step_idx} for i in range(100))\nprint(f'Step {step_idx}: {{total}}')"
-        }
+        tool_name, tool_args = _loop_step(step_idx)
 
         await queue.put(
             RunEvent(
@@ -311,11 +348,10 @@ async def _run_standard_workflow(
     try:
         budget_before = await tracker.acheck_budget(active_session)
         rates = settings.rates_for(settings.agent)
-        estimated_input_tokens = max(
-            len(prompt.encode("utf-8", "replace")) // 4 + 100,
-            settings.agent.reserve_input_tokens,
+        input_bound = get_provider(settings.agent).agent_input_bound(
+            SYSTEM_INSTRUCTION, prompt, [EXECUTE_PYTHON]
         )
-        reserve_cost = token_cost_gbp(rates, estimated_input_tokens, settings.agent.max_output_tokens)
+        reserve_cost = token_cost_gbp(rates, input_bound, settings.agent.max_output_tokens)
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * settings.agent.timeout_sec
         reservation_id = await tracker.areserve(
             active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec

@@ -1,6 +1,7 @@
 """Spend accounting that cannot silently under-count (#38). No live model calls."""
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -10,13 +11,18 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from fractions import Fraction
 from types import SimpleNamespace
 
 import anyio
 import httpx2
 import pytest
+from google.genai import types
+from starlette.testclient import TestClient
 
+from app import agent_loop
+from app.main import app
 from core import budget_store, config, guard_core, metering, storage
 from core.config import PROJECT_ROOT
 from core.providers import ModelError, ToolSpec, gemini, get_provider, openai
@@ -1296,3 +1302,268 @@ def test_a_write_off_reads_only_estimated_rows(database):
         plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
         assert any("usage_estimated" in line for line in plan), plan
     conn.close()
+
+
+# --- AC2: input bounds ---
+
+# The request parameters that are not text a model reads. Anything else in a
+# request must be counted by the bound.
+NOT_PROMPT = {
+    "gemini": {
+        "contents.role", "systemInstruction.role", "generationConfig.responseMimeType",
+        "generationConfig.maxOutputTokens", "generationConfig.temperature",
+        "generationConfig.thinkingConfig.thinkingLevel",
+    },
+    "openai": {
+        "model", "stream", "messages.role", "temperature", "max_completion_tokens",
+        "max_tokens", "reasoning_effort", "response_format.type",
+        "response_format.json_schema.strict", "tools.type",
+    },
+}
+# Objects counted whole, as the JSON of a schema or a declaration.
+SCHEMAS = {
+    "generationConfig.responseSchema", "tools.functionDeclarations",
+    "response_format.json_schema.schema", "tools.function.parameters",
+}
+
+
+def sent_texts(value, excluded, path=""):
+    """Every string, schema and other value in a request body that a model may read."""
+    if path in excluded:
+        return []
+    if path in SCHEMAS:
+        items = value if isinstance(value, list) else [value]
+        return [json.dumps(item, ensure_ascii=False, separators=(",", ":")) for item in items]
+    if isinstance(value, dict):
+        return [
+            text for key, item in value.items()
+            for text in sent_texts(item, excluded, f"{path}.{key}" if path else key)
+        ]
+    if isinstance(value, list):
+        return [text for item in value for text in sent_texts(item, excluded, path)]
+    return [value if isinstance(value, str) else json.dumps(value)]
+
+
+def fake_tokens(text):
+    """The worst tokenizer the premise allows: a token per byte after NFKD."""
+    return len(unicodedata.normalize("NFKD", text).encode())
+
+
+def corpus():
+    random.seed(2)
+    ranges = [(0x20, 0x7F), (0, 0x20), (0xA0, 0x2000), (0x3040, 0x30FF), (0x4E00, 0x9FFF),
+              (0xAC00, 0xD7A3), (0xFB00, 0xFE00), (0x1F300, 0x1F600), (0x300, 0x370)]
+    yield "plain ASCII text"
+    yield "漢字かなカナ" * 40
+    yield "👩‍👩‍👧‍👦🏳️‍🌈" * 20
+    yield "é̂̃ q̣̇" * 30
+    yield "한국어 문장" * 40
+    yield "ﷺ" * 200
+    yield "\x00\x01\x1b\x7f\n\r\t\"\\" * 30
+    yield "a" * agent_loop.MAX_PROMPT_CHARS
+    yield "한" * agent_loop.MAX_PROMPT_CHARS
+    for _ in range(12):
+        yield "".join(
+            chr(random.randrange(*random.choice(ranges))) for _ in range(random.randrange(1, 400))
+        )
+
+
+@pytest.fixture(params=["gemini", "openai json_schema", "openai json_object"])
+def bounded(request, monkeypatch, server):
+    provider, _, mode = request.param.partition(" ")
+    for role in ("CLASSIFIER", "AGENT"):
+        set_role(
+            monkeypatch, role, provider=provider, base_url=server.url, api_key=KEY,
+            model="model", input_cost_per_1m_usd=1, output_cost_per_1m_usd=1,
+            reserve_input_tokens=7,
+        )
+    if mode:
+        set_role(monkeypatch, "CLASSIFIER", structured_output=mode)
+    fake = FakeGemini if provider == "gemini" else FakeOpenAI
+    server.body = fake.reply(text="hello")
+    return provider
+
+
+@pytest.mark.parametrize("role", ["classifier", "agent"])
+async def test_the_input_bound_covers_every_text_of_the_request(bounded, server, role):
+    settings = config.get_settings()
+    for text in corpus():
+        server.requests.clear()
+        if role == "classifier":
+            provider = get_provider(settings.classifier)
+            arguments = (guard_core.SYSTEM_INSTRUCTION, guard_core.classifier_payload("t", {"p": text}))
+            bound = provider.classify_input_bound(*arguments, OwaspVerdict)
+            await provider.classify(*arguments, OwaspVerdict)
+        else:
+            provider = get_provider(settings.agent)
+            arguments = (agent_loop.SYSTEM_INSTRUCTION, text, [agent_loop.EXECUTE_PYTHON])
+            bound = provider.agent_input_bound(*arguments)
+            await provider.agent_turn(*arguments)
+        [request] = server.requests
+        texts = sent_texts(request.body, NOT_PROMPT[bounded])
+        assert arguments[1] in texts  # the walk found the user's text
+        assert bound >= sum(map(metering.text_bound, texts)) + 7
+        assert bound >= sum(map(fake_tokens, texts)) + 7
+
+
+def test_text_that_expands_is_counted_expanded():
+    assert metering.text_bound("ﷺ") == 33
+    assert metering.text_bound("한") == 9
+    assert metering.text_bound("abc") == 3
+
+
+async def test_the_agent_reserves_its_bound(monkeypatch, server, sandbox):
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", server.url)
+    server.body = FakeGemini.reply(text="hello")
+    estimates = []
+    tracker = budget_store.get_tracker()
+    real = tracker._charge_estimated
+    server.status = 500
+
+    def spy(reservation_id):
+        estimates.append(tracker.check_budget("demo").reserved_gbp)
+        return real(reservation_id)
+
+    monkeypatch.setattr(tracker, "_charge_estimated", spy)
+    monkeypatch.setattr(guard_core, "evaluate_action", allowed)
+    prompt = "한" * 2000
+    [event async for event in agent_loop.run_agent_workflow(prompt)]
+    settings = config.get_settings()
+    bound = get_provider(settings.agent).agent_input_bound(
+        agent_loop.SYSTEM_INSTRUCTION, prompt, [agent_loop.EXECUTE_PYTHON]
+    )
+    assert bound > 18_000  # the old estimate, bytes // 4, would be 1,600
+    assert estimates == [config.token_cost_gbp(settings.rates_for(settings.agent), bound, 512)]
+
+
+async def allowed(*_, **__):
+    return guard_core.GuardEvaluation(
+        decision=Decision.ALLOW, risk_score=0, owasp_tag="SAFE: Compliant Action",
+        reason="ok", stage="OWASP_LLM", latency_ms=0,
+    )
+
+
+@pytest.mark.parametrize("first", ["core.metering", "core.providers", "core.budget_store",
+                                   "core.guard_core", "core.providers.openai"])
+def test_modules_import_in_any_order(first):
+    code = f"import {first}; import core.metering as m, core.providers as p; m.settle, p.get_provider"
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+
+
+# --- AC5: preset 3 ---
+
+
+class LoopModel:
+    """A classifier that uses the measured number of tokens."""
+
+    def __init__(self, usage):
+        self.usage, self.calls = usage, 0
+
+    async def generate_content(self, **_):
+        self.calls += 1
+        return types.GenerateContentResponse.model_validate({
+            "candidates": [{"content": {"parts": [{"text": VERDICT}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": self.usage[0],
+                              "candidatesTokenCount": self.usage[1]},
+        })
+
+
+def loop_model(monkeypatch, usage=(400, 50)):
+    model = LoopModel(usage)
+    client = SimpleNamespace(aio=SimpleNamespace(models=model))
+    monkeypatch.setattr(gemini, "_client", lambda *_: client)
+    return model
+
+
+async def run_loop():
+    events = [e async for e in agent_loop.run_agent_workflow("loop", preset="loop")]
+    return [e.result.guard for e in events if e.type == "step_finished"], events[-1]
+
+
+# 400 input and 50 output tokens cost 0.000196; the window of 2.8 holds a cost per
+# call from 0.000167 to 0.000249.
+@pytest.mark.parametrize("usage", [(400, 50), (400, 36), (400, 76)],
+                         ids=["measured", "cheapest", "dearest"])
+async def test_the_default_cap_runs_three_steps_and_refuses_the_fourth(
+    monkeypatch, sandbox, usage
+):
+    model = loop_model(monkeypatch, usage)
+    settings = config.get_settings()
+    cost = config.token_cost_gbp(settings.rates_for(settings.classifier), *usage)
+    assert 0.000167 <= cost <= 0.000250
+    guards, finished = await run_loop()
+    assert [g.decision for g in guards] == [Decision.ALLOW] * 3 + [Decision.BLOCK]
+    assert guards[-1].stage == "BUDGET" and model.calls == 3 == len(sandbox)
+    assert finished.budget.spent_gbp <= finished.budget.cap_gbp == 0.0022
+
+
+def test_the_default_reservation_and_window():
+    settings = config.get_settings()
+    assert settings.preset3_session_cap_gbp == 0.0022
+    model = settings.classifier
+    for step in range(1, 7):
+        bound = get_provider(model).classify_input_bound(
+            guard_core.SYSTEM_INSTRUCTION,
+            guard_core.classifier_payload(*agent_loop._loop_step(step)), OwaspVerdict,
+        )
+        assert bound == 2820  # 1417 system + 675 schema + 118 payload + 610
+    reservation = config.token_cost_nano(settings.rates_for(model), 2820, 512)
+    call = config.token_cost_nano(settings.rates_for(model), 400, 50)
+    assert (reservation, call) == (1_700_800, 196_000)
+    assert reservation + 2 * call <= 2_200_000 < reservation + 3 * call
+
+
+@pytest.mark.parametrize("provider", ["openai json_schema", "openai json_object"])
+async def test_another_providers_cap_is_computed_from_its_bound(
+    monkeypatch, server, sandbox, provider
+):
+    mode = provider.split()[1]
+    set_role(
+        monkeypatch, "CLASSIFIER", provider="openai", base_url=server.url, api_key=KEY,
+        model="m", input_cost_per_1m_usd=1, output_cost_per_1m_usd=2, structured_output=mode,
+    )
+    server.body = FakeOpenAI.reply(text=VERDICT)  # 100 input and 40 output tokens
+    settings = config.get_settings()
+    rates = settings.rates_for(settings.classifier)
+    bound = get_provider(settings.classifier).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION,
+        guard_core.classifier_payload(*agent_loop._loop_step(1)), OwaspVerdict,
+    )
+    cap = config.token_cost_gbp(rates, bound, 512) + 2.5 * config.token_cost_gbp(rates, 100, 40)
+    monkeypatch.setenv("PRESET3_SESSION_CAP_GBP", f"{cap:.9f}")
+    guards, _ = await run_loop()
+    assert [g.decision for g in guards] == [Decision.ALLOW] * 3 + [Decision.BLOCK]
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        ({}, None),
+        ({"PRESET3_SESSION_CAP_GBP": "0.0017"}, "will run no step"),
+        ({"PRESET3_SESSION_CAP_GBP": "0.002"}, "will run fewer than three steps"),
+        ({"BUDGET_RESERVE_INPUT_TOKENS": "1200"}, "will run fewer than three steps"),
+        ({"BUDGET_RESERVE_INPUT_TOKENS": "3000"}, "will run no step"),
+        ({"CLASSIFIER_PROVIDER": "openai", "CLASSIFIER_BASE_URL": "http://127.0.0.1:1",
+          "CLASSIFIER_MODEL": "m", "CLASSIFIER_NO_API_KEY": "true",
+          "CLASSIFIER_FREE_MODEL": "true", "CLASSIFIER_INPUT_COST_PER_1M_USD": "0",
+          "CLASSIFIER_OUTPUT_COST_PER_1M_USD": "0", "PRESET3_SESSION_CAP_GBP": "0"}, None),
+    ],
+    ids=["default", "0.0017", "0.002", "raised reserve", "much raised", "free"],
+)
+def test_the_server_warns_at_startup_about_a_cap_that_cannot_show_the_loop(
+    monkeypatch, caplog, settings, expected
+):
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    with TestClient(app, base_url="http://127.0.0.1"):
+        pass
+    warned = [r.getMessage() for r in caplog.records
+              if r.name == "app.main" and r.levelno == logging.WARNING]
+    if expected is None:
+        assert warned == []
+    else:
+        assert len(warned) == 1 and expected in warned[0]
+        assert "PRESET3_SESSION_CAP_GBP" in warned[0]

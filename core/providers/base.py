@@ -2,8 +2,8 @@
 
 A provider makes one request per call, with no retries and no redirects, and runs
 no tool. The caller sets the time limit, judges the output and settles the budget
-reservation. Text a provider adds to a request must be covered by the caller's
-input reserve, or counted by classify_overhead_tokens.
+reservation. Every text and schema a provider puts in a request must be counted by
+its input bound.
 """
 
 import re
@@ -88,11 +88,21 @@ class ModelProvider(ABC):
     def __init__(self, model: ModelSettings) -> None:
         self.model = model
 
-    def classify_overhead_tokens(self, schema: type[BaseModel]) -> int:
-        """At most how many input tokens classify adds beyond the system text and
-        payload, over what the configured input reserve covers.
+    def _input_bound(self, *texts: str) -> int:
+        """The bound on all the text of a request, plus the configured allowance
+        for what the service adds around it.
         """
-        return 0
+        from core import metering  # which imports this module
+
+        return self.model.reserve_input_tokens + sum(map(metering.text_bound, texts))
+
+    @abstractmethod
+    def classify_input_bound(self, system: str, payload: str, schema: type[BaseModel]) -> int:
+        """At most how many input tokens this classify call is billed."""
+
+    @abstractmethod
+    def agent_input_bound(self, system: str, prompt: str, tools: list[ToolSpec]) -> int:
+        """At most how many input tokens this agent turn is billed."""
 
     @abstractmethod
     async def classify(self, system: str, payload: str, schema: type[BaseModel]) -> ModelReply:

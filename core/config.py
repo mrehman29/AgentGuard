@@ -62,7 +62,8 @@ class ModelSettings:
     reasoning_effort: str | None = None  # None: not sent
     no_api_key: bool = False  # a loopback service that takes no key
     free: bool = False  # declared to cost nothing: both rates are zero
-    reserve_input_tokens: int = 610  # input size reserved besides the content
+    # Input reserved on top of the bound on all text sent: the service's framing.
+    reserve_input_tokens: int = 610
 
 
 @dataclass(frozen=True)
@@ -342,7 +343,7 @@ def get_settings() -> Settings:
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
         sqlite_db_path=db_path,
         budget_reserve_input_tokens=reserve_input_tokens,
-        preset3_session_cap_gbp=_cap("PRESET3_SESSION_CAP_GBP", 0.0017),
+        preset3_session_cap_gbp=_cap("PRESET3_SESSION_CAP_GBP", 0.0022),
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
         client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),

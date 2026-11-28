@@ -1,6 +1,7 @@
 """Gemini through google-genai. No other product module imports the SDK."""
 
 import asyncio
+import json
 import os
 from typing import Any
 from urllib.parse import urlsplit
@@ -119,7 +120,24 @@ def _error(exc: Exception) -> ModelError:
     return ModelError(type(exc).__name__, billable=transport.may_be_billed(exc))
 
 
+def _compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 class GeminiProvider(ModelProvider):
+    def classify_input_bound(self, system: str, payload: str, schema: type[BaseModel]) -> int:
+        # The SDK sends the schema in its own form, which is no longer than this.
+        return self._input_bound(system, payload, _compact(schema.model_json_schema()))
+
+    def agent_input_bound(self, system: str, prompt: str, tools: list[ToolSpec]) -> int:
+        declarations = [
+            _compact(
+                {"name": t.name, "description": t.description, "parameters": t.parameters}
+            )
+            for t in tools
+        ]
+        return self._input_bound(system, prompt, *declarations)
+
     async def classify(self, system: str, payload: str, schema: type[BaseModel]) -> ModelReply:
         response, usage = await self._generate(
             payload,

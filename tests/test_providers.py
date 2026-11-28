@@ -1206,10 +1206,11 @@ async def test_allowed_action_is_charged_at_classifier_rates(
 
     monkeypatch.setattr(tracker, "reserve", spy)
     result = await run_guarded()
-    payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
-    assert (added > 0) is (rates is FakeOpenAI)
-    reserved_input = 610 + len(payload) + added
+    payload = guard_core.classifier_payload("execute_python", {"code": "1"})
+    reserved_input = get_provider(get_settings().classifier).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION, payload, OwaspVerdict
+    )
+    assert reserved_input > 610 + len(guard_core.SYSTEM_INSTRUCTION) + len(payload)
     assert estimates == [pytest.approx((reserved_input * 1 + 512 * 2) / 1_000_000 * 0.8)]
     assert result.guard.decision is Decision.ALLOW and sandbox == ["1"]
     assert result.guard.cost_gbp == spent() == pytest.approx(CLASSIFIER_COST)
@@ -1292,7 +1293,11 @@ async def test_agent_is_reserved_and_charged_at_its_own_rates(rates, server, mon
 
     monkeypatch.setattr(tracker, "reserve", spy)
     await run_agent(monkeypatch)
-    assert estimates == [pytest.approx((610 * 10 + 1000 * 20) / 1_000_000 * 0.8)]
+    bound = get_provider(get_settings().agent).agent_input_bound(
+        agent_loop.SYSTEM_INSTRUCTION, "do it", [agent_loop.EXECUTE_PYTHON]
+    )
+    assert bound > 610
+    assert estimates == [pytest.approx((bound * 10 + 1000 * 20) / 1_000_000 * 0.8)]
     assert agent_entries() == [("OK", pytest.approx(AGENT_COST))]
     assert spent() == pytest.approx(AGENT_COST)
     assert rates.names_model(server.requests[0], "agent-model")

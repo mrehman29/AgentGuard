@@ -2,7 +2,7 @@ import os
 import pytest
 import core.config
 
-# Pin default PRESET3_SESSION_CAP_GBP of 0.0017 without reading any .env or ambient environment
+# The default PRESET3_SESSION_CAP_GBP, without reading any .env or ambient environment
 core.config.dotenv_values = lambda *args, **kwargs: {}
 os.environ.pop("PRESET3_SESSION_CAP_GBP", None)
 
@@ -17,16 +17,6 @@ ROLE_SETTINGS = tuple(
         "RESERVE_INPUT_TOKENS",
     )
 )
-
-
-# Sandbox settings from the shell would change what the sandbox tests prove. To run
-# the suite against another daemon or runtime, set AGENTGUARD_TEST_SANDBOX_<name>.
-for name in ("DOCKER_HOST", "DOCKER_RUNTIME", "REQUIRE_ROOTLESS", "RUNTIME_LIMITS_VERIFIED"):
-    chosen = os.environ.get(f"AGENTGUARD_TEST_SANDBOX_{name}")
-    if chosen is None:
-        os.environ.pop(f"SANDBOX_{name}", None)
-    else:
-        os.environ[f"SANDBOX_{name}"] = chosen
 
 
 @pytest.fixture(autouse=True)

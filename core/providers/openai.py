@@ -216,36 +216,48 @@ def _reply(
     return ModelReply(usage, text=content, finished=finish == "stop")
 
 
+def _wanted_schema(schema: type[BaseModel]) -> dict[str, Any]:
+    """What JSON schema mode sends."""
+    return {"name": schema.__name__, "strict": True, "schema": _verdict_schema(schema)}
+
+
+def _declared(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            },
+        }
+        for tool in tools
+    ]
+
+
 class OpenAIProvider(ModelProvider):
-    def classify_overhead_tokens(self, schema: type[BaseModel]) -> int:
-        """The bytes added to the request: a token is at least one byte."""
+    def classify_input_bound(self, system: str, payload: str, schema: type[BaseModel]) -> int:
         if self.model.structured_output == "json_object":
-            return len(_instruction(schema).encode())
-        return len(_dumps(_verdict_schema(schema)).encode())
+            added = _instruction(schema)
+        else:
+            added = _dumps(_wanted_schema(schema))
+        return self._input_bound(system, payload, added)
+
+    def agent_input_bound(self, system: str, prompt: str, tools: list[ToolSpec]) -> int:
+        return self._input_bound(system, prompt, _dumps(_declared(tools)))
 
     async def classify(self, system: str, payload: str, schema: type[BaseModel]) -> ModelReply:
         def request() -> tuple[str, dict[str, Any]]:
             if self.model.structured_output == "json_object":
                 return system + _instruction(schema), {"response_format": {"type": "json_object"}}
-            wanted = {"name": schema.__name__, "strict": True, "schema": _verdict_schema(schema)}
+            wanted = _wanted_schema(schema)
             return system, {"response_format": {"type": "json_schema", "json_schema": wanted}}
 
         return await self._complete(payload, request, classifying=True)
 
     async def agent_turn(self, system: str, prompt: str, tools: list[ToolSpec]) -> ModelReply:
         def request() -> tuple[str, dict[str, Any]]:
-            declared = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    },
-                }
-                for tool in tools
-            ]
-            return system, {"tools": declared}
+            return system, {"tools": _declared(tools)}
 
         return await self._complete(prompt, request, classifying=False)
 

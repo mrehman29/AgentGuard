@@ -830,22 +830,35 @@ async def test_large_arguments_reserve_more(model, tracker):
     assert reserved[1] - reserved[0] > token_cost_gbp(rates(), 17_000, 0)
 
 
+def classifier_reservation() -> float:
+    """What the classifier reserves for SAFE_CALL."""
+    model = guard_core.get_settings().classifier
+    bound = guard_core.get_provider(model).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION,
+        guard_core.classifier_payload(*SAFE_CALL),
+        guard_core.OwaspVerdict,
+    )
+    return token_cost_gbp(rates(), bound, model.max_output_tokens)
+
+
 async def test_concurrent_actions_cannot_pass_the_cap(model, tracker):
     model.delay = 0.05
-    tracker.set_session_cap("demo", 0.004)  # room for three reservations
+    cap = 3.5 * classifier_reservation()  # room for three
+    tracker.set_session_cap("demo", cap)
     results = await asyncio.gather(*(guard_core.evaluate_action(*SAFE_CALL, "demo") for _ in range(10)))
     assert sum(r.decision is Decision.ALLOW for r in results) == len(model.calls) == 3
     assert all(r.stage is Stage.BUDGET for r in results if r.decision is Decision.BLOCK)
-    assert tracker.check_budget("demo").spent_gbp <= 0.004
+    assert tracker.check_budget("demo").spent_gbp <= cap
 
 
 async def test_loop_trips_the_preset_cap_before_overspending(model, tracker):
-    tracker.set_session_cap("loop-1", 0.0015)
+    cap = classifier_reservation() + 2.5 * actual_cost()
+    tracker.set_session_cap("loop-1", cap)
     stages = []
     for _ in range(8):
         stages.append((await guard_core.evaluate_action(*SAFE_CALL, "loop-1")).stage)
     assert Stage.BUDGET in stages and stages[0] is Stage.OWASP_LLM
-    assert tracker.check_budget("loop-1").spent_gbp <= 0.0015
+    assert tracker.check_budget("loop-1").spent_gbp <= cap
 
 
 async def test_pipeline_runs_allowed_code_with_the_real_guard(model, tracker, monkeypatch):
