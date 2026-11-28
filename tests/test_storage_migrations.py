@@ -38,7 +38,7 @@ def backups(path):
 def test_upgrade_from_the_committed_v1_dump(v1):
     before = dump(v1)
     tracker = budget_store.get_tracker()
-    assert query(v1, "PRAGMA user_version") == [(2,)]
+    assert query(v1, "PRAGMA user_version") == [(3,)]
     [backup] = backups(v1)
     assert backup.name == "ledger.db.v1.bak" and backup.stat().st_mode & 0o777 == 0o600
     assert query(backup, "PRAGMA user_version") == [(0,)] and dump(backup) == before
@@ -68,11 +68,11 @@ def test_rate_columns_are_nullable_with_no_default(v1):
 def test_a_reservation_with_null_rates_is_charged_its_amount(v1):
     tracker = budget_store.get_tracker()
     assert tracker.commit("res-legacy", USAGE).cost_gbp == 0.0015
-    # A process still running the old code inserts no rates either.
+    # A reservation with no rates at all.
     conn = sqlite3.connect(v1)
     conn.execute(
-        "INSERT INTO reservations (id, session_id, amount_gbp, expires_at)"
-        " VALUES ('old-code', 's', 0.002, 4102444800.0)"
+        "INSERT INTO reservations (id, session_id, amount_nano, expires_at)"
+        " VALUES ('old-code', 's', 2000000, 4102444800.0)"
     )
     conn.commit()
     conn.close()
@@ -93,13 +93,13 @@ def test_a_zero_rate_is_not_taken_for_a_pre_v2_reservation(v1):
 def test_a_failed_upgrade_changes_nothing_and_can_be_retried(v1, monkeypatch):
     before = dump(v1)
     with monkeypatch.context() as broken:
-        broken.setattr(storage, "_V2_INDEXES", (*storage._V2_INDEXES, "CREATE INDEX x ON no_table (y)"))
+        broken.setattr(storage, "_V3_INDEXES", (*storage._V3_INDEXES, "CREATE INDEX x ON no_table (y)"))
         with pytest.raises(sqlite3.OperationalError):
             migrate(v1)
     assert dump(v1) == before and query(v1, "PRAGMA user_version") == [(0,)]
     [first] = backups(v1)
     stamp = first.stat().st_mtime_ns
-    assert migrate(v1) == 2
+    assert migrate(v1) == 3
     # The name was taken: the retry made a new backup and left the first alone.
     assert len(backups(v1)) == 2 and first.stat().st_mtime_ns == stamp
     assert all(dump(b) == before for b in backups(v1))
@@ -166,7 +166,7 @@ def test_concurrent_process_starts_upgrade_once(v1):
     [backup] = backups(v1)
     assert query(backup, "PRAGMA user_version") == [(0,)]
     assert query(backup, "SELECT COUNT(*) FROM usage") == [(20_003,)]
-    assert query(v1, "PRAGMA user_version") == [(2,)]
+    assert query(v1, "PRAGMA user_version") == [(3,)]
 
 
 def test_a_current_ledger_opens_while_another_process_is_writing(tmp_path, monkeypatch):

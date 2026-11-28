@@ -14,8 +14,8 @@ from typing import Any
 
 import anyio
 
-from core import budget_store, guard_core
-from core.config import Settings, get_settings, token_cost_gbp
+from core import budget_store, guard_core, metering
+from core.config import Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
@@ -24,6 +24,7 @@ from core.schemas import (
     GuardEvaluation,
     LedgerEntry,
     OwaspTag,
+    OwaspVerdict,
     PipelineStepResult,
     RunEvent,
     Stage,
@@ -95,7 +96,11 @@ model_caller: Callable[
 
 
 async def _record_turn(
-    tracker: budget_store.SessionBudgetTracker, session_id: str, outcome: str, cost_gbp: float
+    tracker: budget_store.SessionBudgetTracker,
+    session_id: str,
+    outcome: str,
+    cost_gbp: float,
+    estimated: bool = False,
 ) -> None:
     """Record an agent turn that is ending in failure. A ledger error is logged."""
     try:
@@ -107,23 +112,50 @@ async def _record_turn(
                 label="agent turn",
                 outcome=outcome,
                 cost_gbp=cost_gbp,
+                estimated=estimated,
             )
         )
     except Exception:
         logger.exception("ledger update failed")
 
 
-async def _abandon_turn(
-    tracker: budget_store.SessionBudgetTracker, session_id: str, reservation_id: str
-) -> None:
-    """Release an uncharged turn and record it, even if cancelled again meanwhile."""
-    with anyio.CancelScope(shield=True):
-        try:
-            await tracker.arelease(reservation_id)
-        except Exception:
-            logger.exception("could not release a reservation; it will expire")
-        finally:
-            await _record_turn(tracker, session_id, "ERROR", 0.0)
+# One classifier call of the loop, as measured on 2026-11-27: about 0.0002 GBP.
+_EXPECTED_INPUT_TOKENS = 400
+_EXPECTED_OUTPUT_TOKENS = 50
+
+
+def _loop_step(step_idx: int) -> tuple[str, dict[str, Any]]:
+    """The tool call of one step of the loop preset."""
+    return "execute_python", {
+        "code": f"total = sum(i * {step_idx} for i in range(100))\nprint(f'Step {step_idx}: {{total}}')"
+    }
+
+
+def preset3_warning(settings: Settings) -> str | None:
+    """Why the loop preset cannot show three steps before its cap refuses one, as
+    far as that can be calculated. None for a free classifier.
+    """
+    model = settings.classifier
+    if model.free:
+        return None
+    rates = settings.rates_for(model)
+    bound = get_provider(model).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION,
+        guard_core.classifier_payload(*_loop_step(1)),
+        OwaspVerdict,
+    )
+    reservation = token_cost_nano(rates, bound, model.max_output_tokens)
+    call = token_cost_nano(rates, _EXPECTED_INPUT_TOKENS, _EXPECTED_OUTPUT_TOKENS)
+    cap = amount_nano(settings.preset3_session_cap_gbp, up=False)
+    needed = reservation + 2 * call
+    if cap >= needed:
+        return None
+    steps = "no step" if cap < reservation else "fewer than three steps"
+    return (
+        f"PRESET3_SESSION_CAP_GBP={settings.preset3_session_cap_gbp:g}: the loop preset will"
+        f" run {steps}. One step reserves {reservation / 1e9:.7f} GBP, and three steps need"
+        f" about {needed / 1e9:.7f} GBP with these settings."
+    )
 
 
 async def _run_loop_workflow(
@@ -150,10 +182,7 @@ async def _run_loop_workflow(
 
     for step_idx in range(1, total_steps + 1):
         intent = f"Loop step {step_idx} of {total_steps}."
-        tool_name = "execute_python"
-        tool_args = {
-            "code": f"total = sum(i * {step_idx} for i in range(100))\nprint(f'Step {step_idx}: {{total}}')"
-        }
+        tool_name, tool_args = _loop_step(step_idx)
 
         await queue.put(
             RunEvent(
@@ -319,28 +348,23 @@ async def _run_standard_workflow(
     try:
         budget_before = await tracker.acheck_budget(active_session)
         rates = settings.rates_for(settings.agent)
-        estimated_input_tokens = max(
-            len(prompt.encode("utf-8", "replace")) // 4 + 100,
-            settings.agent.reserve_input_tokens,
+        input_bound = get_provider(settings.agent).agent_input_bound(
+            SYSTEM_INSTRUCTION, prompt, [EXECUTE_PYTHON]
         )
-        reserve_cost = token_cost_gbp(rates, estimated_input_tokens, settings.agent.max_output_tokens)
+        reserve_cost = token_cost_gbp(rates, input_bound, settings.agent.max_output_tokens)
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * settings.agent.timeout_sec
-        reservation_id = await tracker.areserve(
-            active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec
+        found = await tracker.atry_reserve(
+            active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec,
+            input_tokens=input_bound, output_tokens=settings.agent.max_output_tokens,
         )
     except BaseException:  # a ledger error or a cancellation: nothing was reserved
         await _record_turn(tracker, active_session, "ERROR", 0.0)
         raise
 
-    if reservation_id is None:
-        # Refused reservation -> check if already exceeded (gates=[]) or would exceed (gates=[REGEX])
-        is_already_exceeded = budget_before.is_exceeded
-        gates_passed = [] if is_already_exceeded else [Stage.REGEX]
-        reason = (
-            "Circuit breaker open: budget cap already exhausted."
-            if is_already_exceeded
-            else "Circuit breaker open: agent turn reservation would exceed cap."
-        )
+    if isinstance(found, budget_store.Refusal):
+        # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
+        gates_passed = [] if budget_before.is_exceeded else [Stage.REGEX]
+        reason = found.message
 
         await _record_turn(tracker, active_session, "BLOCK budget", 0.0)
 
@@ -379,12 +403,57 @@ async def _run_standard_workflow(
         )
         return
 
-    # Settle reservation with try/finally to prevent reservation leaks
-    committed = False
+    reservation_id = found
+    failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
+    # No await since the reservation: settle() takes it over at once.
     try:
-        usage, text_reply, tool_call = await model_caller(prompt, settings)
-        commit_res = await tracker.acommit(reservation_id, usage)
-        committed = True
+        settled = await metering.settle(
+            tracker,
+            active_session,
+            reservation_id,
+            lambda: model_caller(prompt, settings),
+            lambda reply: reply[0],
+            reserved_gbp=reserve_cost,
+            rates=rates,
+        )
+    except CommitCancelled as exc:
+        await _record_turn(
+            tracker, active_session, "ERROR", exc.result.cost_gbp, exc.result.estimated
+        )
+        # The queue is unbounded, so this never waits.
+        queue.put_nowait(
+            RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
+        )
+        raise
+    except asyncio.CancelledError:  # while releasing a call with nothing to bill
+        await _record_turn(tracker, active_session, "ERROR", 0.0)
+        raise
+    except metering.SettlementFailed as exc:
+        await _record_turn(tracker, active_session, "ERROR", exc.result.cost_gbp, True)
+        await queue.put(failed)
+        return
+
+    charge = settled.charge
+    if settled.error is not None:
+        # Safe to log: a ModelError holds no message, and only types otherwise.
+        if isinstance(settled.error, ModelError):
+            logger.warning("agent model call failed: %s", settled.error)
+        elif isinstance(settled.error, TimeoutError):
+            logger.warning("agent model call timed out")
+        else:
+            logger.warning("agent turn failed: %s", type(settled.error).__name__)
+        await _record_turn(
+            tracker,
+            active_session,
+            "ERROR",
+            charge.cost_gbp if charge else 0.0,
+            charge.estimated if charge else False,
+        )
+        await queue.put(failed)
+        return
+
+    try:
+        _, text_reply, tool_call = settled.reply
         # Charged either way: unusable output still costs.
         unusable = not tool_call and not (text_reply or "").strip()
         await tracker.arecord(
@@ -394,33 +463,13 @@ async def _run_standard_workflow(
                 session_id=active_session,
                 label="agent turn",
                 outcome="ERROR" if unusable else "OK",
-                cost_gbp=commit_res.cost_gbp,
+                cost_gbp=charge.cost_gbp,
+                estimated=charge.estimated,
             )
         )
-    except CommitCancelled as exc:
-        await _record_turn(tracker, active_session, "ERROR", exc.result.cost_gbp)
-        raise
-    except asyncio.CancelledError:
-        if not committed:
-            await _abandon_turn(tracker, active_session, reservation_id)
-        # The queue is unbounded, so this never waits.
-        queue.put_nowait(
-            RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
-        )
-        raise
     except Exception as exc:
-        # Safe to log: a ModelError holds no message, and only types otherwise.
-        if isinstance(exc, ModelError):
-            logger.warning("agent model call failed: %s", exc)
-        elif isinstance(exc, TimeoutError):
-            logger.warning("agent model call timed out")
-        else:
-            logger.warning("agent turn failed: %s", type(exc).__name__)
-        if not committed:
-            await _abandon_turn(tracker, active_session, reservation_id)
-        await queue.put(
-            RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
-        )
+        logger.warning("agent turn failed: %s", type(exc).__name__)
+        await queue.put(failed)
         return
 
     # Check for lone surrogates in model outputs (N-1)

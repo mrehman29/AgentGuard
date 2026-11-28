@@ -18,6 +18,7 @@ RATES = ModelRates(
 )
 USAGE = TokenUsage(prompt_tokens=400, candidates_tokens=60, thoughts_tokens=20)
 V1_DUMP = Path(__file__).parent / "data" / "ledger_v1.sql"
+V2_DUMP = Path(__file__).parent / "data" / "ledger_v2.sql"
 
 
 def use_database(monkeypatch, path: Path) -> None:
@@ -29,10 +30,10 @@ def reserve(tracker, session_id: str, amount: float, ttl_sec: float = 60.0) -> s
     return tracker.reserve(session_id, amount, rates=RATES, ttl_sec=ttl_sec)
 
 
-def create_v1_database(path: Path) -> Path:
+def create_v1_database(path: Path, dump_file: Path = V1_DUMP) -> Path:
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(V1_DUMP.read_text())
+    conn.executescript(dump_file.read_text())
     conn.close()
     return path
 
@@ -45,7 +46,7 @@ def create_ledger(path: Path, session_id: str, rows: int = 1) -> Path:
     conn.execute("BEGIN")
     conn.executemany(
         "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
-        " cost_gbp) VALUES (?, 1, 1, 0, 0.000001)",
+        " cost_nano) VALUES (?, 1, 1, 0, 1000)",
         [(session_id,)] * rows,
     )
     conn.execute("COMMIT")

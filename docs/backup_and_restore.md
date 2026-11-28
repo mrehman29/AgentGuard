@@ -15,9 +15,10 @@ AgentGuard stores token usage metrics and audit log entries in its SQLite databa
 
 > [!IMPORTANT]
 > **Retention never alters what counts against a session, client, or global budget cap.**
-> `usage` rows older than the window (`created_at > 0 AND created_at < cutoff`) are added to one summary row per `(session_id, client_id, cleared)`, holding their sum with `created_at = 0.0` (a floating-point sum, rounded once each time rows are added to it). Later prunes merge into that summary, and merge any second summary a reset has brought into the same group.
+> `usage` rows older than the window (`created_at > 0 AND created_at < cutoff`) are added to one summary row per `(session_id, client_id, cleared, estimated)`, holding their exact integer sum with `created_at = 0.0`. Measured and estimated spend are never added together. Later prunes merge into that summary, and merge any second summary a reset has brought into the same group.
+> **Written-off rows are never folded** and stay in the table, as do **model blocks**.
 > Legacy rows (made before schema v2, `created_at = 0.0`) are **never deleted**.
-> **No reservation is ever deleted by retention.** An expired reservation stops counting against the caps but can still be committed if its call finishes late. Reservations left by processes that died therefore stay in the table.
+> **No reservation is ever deleted by retention.** An expired reservation counts as estimated spend, and can still be committed if its call finishes late. Reservations left by processes that died therefore stay in the table and keep counting until written off or cleared by a reset.
 >
 > Summary rows lose per-call timestamps. Future period budgets (Story #39) must not count `created_at = 0.0` as current spend without a rule.
 
@@ -48,7 +49,7 @@ The first start of this version on an existing ledger builds the index that find
 Every reservation and every commit adds up the whole `usage` table under the write lock. On a large ledger, sustained writing can therefore make calls fail with `database is locked`, **with or without a prune**. At 500,000 usage rows, two threads writing without pause were enough.
 
 - A refused reservation blocks the call.
-- **A commit can fail too (it is tried twice). The charge of that billed call is then lost: once its reservation expires, it counts against no cap.**
+- A commit can fail too (it is tried twice). The call is then blocked and a second, smaller write raises its reservation to the known cost. The reservation counts, and turns into estimated spend when it expires. If that write fails as well, it counts at its original amount: any excess over it, and a model block, are lost (logged).
 - A prune does not always help. It shrinks the table only where a group (session, client, reset or not) has several old rows; with one row per session the table stays the same size. A running prune also takes part of the lock time, so failures can start at a lower load.
 
 Tracked in [issue #59](https://github.com/mrehman29/AgentGuard/issues/59); see also the [server database decision](server_database_decision.md).
@@ -86,7 +87,20 @@ AgentGuard databases operate in SQLite WAL (Write-Ahead Logging) mode. Copying t
 
 AgentGuard utilizes the **SQLite Online Backup API** (`sqlite3.Connection.backup`), which locks pages safely and writes out a complete, clean, self-contained database file. A backup is written to a temporary file that has permissions `0600` from its creation, and replaces the destination only when complete. The command refuses a destination that is the source, one of the source's journal files, or a ledger that is in use.
 
-Before upgrading an older ledger, startup copies it to `<db>.v1.bak`. If that name is taken, the copy gets a new name, `<db>.v1.bak.<number>`; existing copies are never overwritten.
+Before upgrading an older ledger, startup copies it to `<db>.v2.bak` for a version 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
+
+### Upgrading to schema version 3
+
+Version 3 holds money as whole nano-pounds (spend and reservations rounded up, caps down: at most 1 nano-pound a row), marks estimated and written-off spend, and keeps model blocks.
+
+1. **Stop every process that uses the ledger.** A process still running the old code would fail to commit to the new tables and then delete the reservation, losing a billed call.
+2. Start the new version, or run `python -m core.storage migrate`.
+
+The upgrade takes the ledger's lock exclusively. While another process has an old ledger open, a start refuses after 5 s; while another start is upgrading it (or a restore runs), it waits up to 120 s. **Processes from before Story #41 take no lock and cannot be detected: stop them yourself.** The rebuild is one transaction and either completes or changes nothing. Measured on a local ext4 disk, with the copy: 100,000 usage rows took about 1 s, 500,000 about 5 s and 2,000,000 about 17 s. A ledger that needs more than 120 s makes waiting starts give up (the upgrading one carries on); start them again afterwards.
+
+Reservations that had already expired at the upgrade count as estimated spend against the **global cap only**. Their number and sum are logged, with a warning if this leaves the global cap closed; check the provider's bill and [write them off](#5-estimated-spend-and-model-blocks) if they were not billed.
+
+**Rolling back:** older code refuses a version 3 ledger. Stop everything and restore the `.v2.bak` copy; spend recorded since the upgrade is lost.
 
 ### Performing a Hot Online Backup
 
@@ -116,10 +130,10 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` with the columns its version needs, and have `user_version` 0, 1 or 2.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3, `model_blocks`) with the columns its version needs, and have `user_version` 0, 1, 2 or 3. An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
-5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. With client authentication (Story #33), keys revoked after the backup must be revoked again in `auth.db`.
+5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. With client authentication (Story #33), keys revoked after the backup must be revoked again in `auth.db`.
 
 ### Restoring from Backup
 
@@ -149,3 +163,18 @@ To schedule daily backups and weekly retention pruning, standard cron entries ca
 # Weekly retention prune (prunes records older than 30 days) on Sunday at 03:00
 0 3 * * 0 /path/to/project/.venv/bin/python -m core.storage prune --days 30
 ```
+
+---
+
+## 5. Estimated spend and model blocks
+
+Operator commands. They need a version 3 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
+
+```bash
+.venv/bin/python -m core.storage estimated
+.venv/bin/python -m core.storage write-off-estimated [--before ISO-8601-with-zone] [--apply] [--db PATH]
+.venv/bin/python -m core.storage blocks
+.venv/bin/python -m core.storage unblock --provider PROVIDER --model MODEL
+```
+
+What they do, when to use them, and what to change before unblocking: [Spend accounting](../README.md#spend-accounting). A write-off is one write transaction: measured among 500,000 usage rows, 10,000 estimated rows took 0.04 s and 500,000 took 1.6 s. Calls wait up to 5 s for it.

@@ -14,11 +14,11 @@ AgentGuard sits between an LLM agent and code execution. It screens each propose
 
 ```
 Request (web console or MCP client)
-  1. Budget gate      session or global cap reached      -> BLOCK (stage BUDGET)
+  1. Budget gate      session, client or global cap used -> BLOCK (stage BUDGET)
   2. Regex gate       signature hit                      -> BLOCK, risk 100 (stage REGEX), no model call
   3. OWASP classifier (Gemini, structured output)
-        reserve cost (refused -> BLOCK, stage BUDGET)
-        -> call model -> record actual token usage
+        reserve cost (cap or blocked model -> BLOCK, stage BUDGET)
+        -> call model -> record actual usage, or charge the reservation
         BLOCK, FLAG, error, timeout, invalid output      -> stop (stage OWASP_LLM)
   4. ALLOW only       -> sandbox provider (docker | cloudrun)
   -> result: verdict, sandbox output, budget
@@ -27,7 +27,7 @@ Request (web console or MCP client)
 - **Only `ALLOW` runs.** `FLAG` stops the action just as `BLOCK` does.
 - **Fail closed.** A missing API key, a model error or timeout, invalid model output, invalid arguments or an unavailable ledger all end in `BLOCK`.
 - **One path to execution:** `execute_guarded` in `core/pipeline.py`. Only the `execute_python` tool can be executed.
-- **Spend is reserved first.** Each model call reserves its estimated cost in a SQLite ledger, then records the cost computed from the reported token usage. The web app and every MCP process using the same database share the ledger.
+- **Spend is reserved first.** Each model call reserves the most it should cost in a SQLite ledger, then records the cost computed from the reported token usage. A call whose outcome is unknown is charged the reservation ([Spend accounting](#spend-accounting)). The web app and every MCP process using the same database share the ledger.
 - **The sandbox is the security boundary.** The regex gate is only a cheap pre-filter.
 
 | Path | Contents |
@@ -139,9 +139,9 @@ Settings come from `.env` in the project root; real environment variables overri
 | `SANDBOX_RUNTIME_LIMITS_VERIFIED` | `0` | `1`: you have [verified](docs/sandbox_hardening.md#verifying-a-runtime-or-a-rootless-daemon) that a runtime other than `runc` enforces the limits. |
 | `SQLITE_DB_PATH` | `data/guard_state.db` | Ledger database. Relative paths start at the project root. |
 | `CLASSIFIER_TIMEOUT_SEC` | `5` | Time limit for model calls (`AGENT_TIMEOUT_SEC` overrides it for the agent). |
-| `BUDGET_RESERVE_INPUT_TOKENS` | `610` | Input tokens assumed when reserving cost. |
+| `BUDGET_RESERVE_INPUT_TOKENS` | `610` | Input tokens reserved **on top of** the bound on the text sent, for what the service adds around it. |
 | `BUDGET_RESERVE_OUTPUT_TOKENS` | `512` | Output tokens reserved, and the model's output limit, unless a role sets its own. |
-| `PRESET3_SESSION_CAP_GBP` | `0.0017` | Session cap for the runaway loop preset. An older `.env` may still set `0.002`. |
+| `PRESET3_SESSION_CAP_GBP` | `0.0022` | Session cap for the runaway loop preset ([how to set it](#the-loop-presets-cap)). An older `.env` may still set `0.0017` or `0.002`, which are now too low. |
 | `PRESET3_MAX_STEPS` | `6` | Most steps the loop preset attempts. |
 
 Rates, timeouts, reserve sizes and output limits must be above zero (except the rates of a model [declared free](#openai-compatible-services)); a cap may be zero. The server does not start with an invalid setting. Restart it after changing `.env`.
@@ -159,7 +159,7 @@ The classifier and the demo agent can be set separately. All of these are option
 | `_INPUT_COST_PER_1M_USD`, `_OUTPUT_COST_PER_1M_USD` | Rates used to cost this role's calls. Both are required if the role's model or URL differs from the one it would otherwise use. |
 | `_TIMEOUT_SEC` | Time limit for a call. |
 | `_MAX_OUTPUT_TOKENS` | Output limit, also the output size reserved. |
-| `_RESERVE_INPUT_TOKENS` | Input tokens assumed when reserving, besides the content. Unset: the classifier's, then `BUDGET_RESERVE_INPUT_TOKENS`. |
+| `_RESERVE_INPUT_TOKENS` | Input tokens reserved on top of the bound on the text sent. Unset: the classifier's, then `BUDGET_RESERVE_INPUT_TOKENS`. |
 
 Model calls:
 
@@ -188,7 +188,7 @@ Calls:
 
 - A loopback host is never reached through a proxy, over `http` or `https`. Other hosts follow the same certificate and proxy rules as above.
 - A reply is refused (blocked, or nothing runs) and still charged if it uses more output tokens than `_MAX_OUTPUT_TOKENS`, carries a refusal, has a malformed tool call, or contains the API key. To make room for reasoning tokens, raise `_MAX_OUTPUT_TOKENS`.
-- A larger output limit raises the reservation. At 4096 output tokens and 0.80 GBP per USD, an output rate above about $15 per million tokens exceeds the default £0.05 session cap, so every call is refused, and one above about $0.52 makes the runaway loop preset stop at step 1.
+- A larger output limit raises the reservation. At 4096 output tokens and 0.80 GBP per USD, an output rate above about $15 per million tokens exceeds the default £0.05 session cap, so every call is refused, and, at an input rate of $0.30, one above about $0.46 makes the runaway loop preset stop at step 1.
 - With a free classifier the runaway loop preset never blocks on budget: it runs all `PRESET3_MAX_STEPS`, although the console says it expects a budget `BLOCK`. A cap already used up still blocks free calls.
 - `_NO_API_KEY` and `_FREE_MODEL` trust your statement about the service. A local relay to a paid service declared free is **not capped**. LAN addresses and `host.docker.internal` are not loopback and are refused.
 
@@ -237,6 +237,71 @@ CLASSIFIER_MAX_OUTPUT_TOKENS=4096
 CLASSIFIER_TIMEOUT_SEC=60
 ```
 
+## Spend accounting
+
+Recorded spend is meant never to be silently below what a provider may bill. This rests on the [limits below](#known-limits).
+
+**Reservation.** Input is bounded by counting every text and schema the request holds, one token per byte (the longer of the text and its NFKD form), plus `_RESERVE_INPUT_TOKENS`. Output is the role's output limit. The bound is far above ordinary use: about 7 times for the classifier's English text. Non-Latin text counts more: a longest-possible Korean prompt reserves about £0.044 of the default £0.05 session cap, for the screen and again for the agent turn, so it may be refused.
+
+**Settlement.**
+
+| What happened | Recorded |
+|---|---|
+| The provider was never called (refused, or cancelled or failed before it) | nothing |
+| Nothing can be billed: no key; the request could not be built; no connection (including TLS, name lookup and proxy failures); HTTP 400, 401, 403, 404, 405, 413, 415, 422 or 429 | nothing |
+| A reply with usable token counts | its cost |
+| Anything else: time limit (also a connection that is never answered), cancellation, other network errors, any other status, an unreadable reply, missing or impossible token counts | **the reservation, marked estimated** |
+| The ledger write fails, or the process dies | the reservation stays and counts |
+
+If an `openai` service sends reasoning tokens but no `total_tokens`, and they fit within `completion_tokens`, they may also be billed on top: they are charged too, as an estimated part.
+
+**Expired reservations** (12 model timeouts old) count as estimated spend. A late reply still replaces one with its actual cost. A reset clears them with the rest of the session's or client's spend.
+
+**Estimated spend** adds up. At default rates, about 29 failed classifier calls close a £0.05 session and about 293 close the £0.50 global cap: an outage can close both. A client that sends a request and disconnects is charged at the reservation, several times a real call. A refusal says how much of a cap is estimated.
+
+### Writing off estimated spend
+
+An operator's act, **after checking the provider's bill**. It needs access to the database file; there is no HTTP route or MCP tool. Servers can stay running.
+
+```bash
+.venv/bin/python -m core.storage estimated                       # per session and client; changes nothing
+.venv/bin/python -m core.storage write-off-estimated             # lists what would be written off
+.venv/bin/python -m core.storage write-off-estimated --apply --before 2026-11-28T14:00:00+00:00
+```
+
+- Only estimated spend, including that of expired reservations, in every session and client. Never measured spend or live reservations.
+- Rows are kept and marked with the time. They stop counting against every cap.
+- `--apply` selects again, so during an outage it can find more than the dry run showed. To write off no more than you saw, pass `--before` with the time the dry run printed. It prints and logs what it actually wrote off.
+- `--before` takes usage settled, and reservations expired, before that time. Spend that [retention](docs/backup_and_restore.md) has summarised carries no time and is included **only without** `--before`.
+- Writing off spend that was billed makes the ledger lower than the bill.
+
+The alternative is to raise `GLOBAL_BUDGET_CAP_GBP` (or the other caps) and restart. **Do not delete the ledger to start again:** that erases recorded spend and model blocks.
+
+### Model blocks
+
+If the reported usage of a call costs more than its reservation, the full cost is recorded and the **model is blocked**: nothing more is reserved for that provider and model name, in any session, client or process on the ledger (a model of the same name at another address is blocked too). Calls already in flight finish and are charged. A blocked classifier blocks every action that reaches it; the regex gate still works. A session reset does not clear a block. The refusal and the log say which bound was exceeded and by how much. A token bound exceeded while the cost stays within the reservation is only logged, and so is a charge taken above it by the estimated part.
+
+```bash
+.venv/bin/python -m core.storage blocks
+.venv/bin/python -m core.storage unblock --provider gemini --model gemini-3.5-flash-lite
+```
+
+Unblocking without changing anything lets the next such call exceed its reservation and block again:
+
+| Exceeded | Change before unblocking |
+|---|---|
+| Input | Raise that role's `_RESERVE_INPUT_TOKENS` (or `BUDGET_RESERVE_INPUT_TOKENS`) by more than the excess and restart. Report it: the bound is wrong |
+| Output | Check `_OUTPUT_LIMIT_PARAM`. If the service ignores the limit, no setting guarantees it (raising `_MAX_OUTPUT_TOKENS` raises the limit and the reservation): change service or model |
+| Either, after rates were changed | Check the role's rates |
+
+### The loop preset's cap
+
+Three steps run and the fourth is refused when `R + 2c <= cap < R + 3c`, where `R` is the cost reserved for one step and `c` the actual cost of one. `R` depends on the classifier's provider, rates, reserve setting and output limit: `((bound × input rate) + (output limit × output rate)) / 1,000,000 × USD_TO_GBP`. With the defaults the bound is 2,820 tokens and `R` = £0.0017008, so `0.0022` holds for `c` from about £0.000167 to £0.000249. **This is calculated, not yet rehearsed live.** The margin is narrow: the window is one call wide, and `R` may rise by only about £0.0001. The web server warns at startup if the cap is too low to run three steps (it does not warn for a free model, or when the cap is too high).
+
+### Checking the bound against a service
+
+Before releasing, and for each new paid service or model, the owner runs `scripts/check_input_bound.py --run`, which makes four **live, billed** calls through the ledger and compares the reported input with the bound. Confirm with each paid service that the statuses and connection errors treated as unbilled above are not billed.
+
 ## Tests
 
 Build `agentguard-sandbox:latest` from the current source before running the tests: sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. With a Docker daemon, the gVisor test is skipped unless selected.
@@ -245,7 +310,7 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 1251 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 1538 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
 Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
@@ -257,11 +322,11 @@ Build the image, set a working API key, start the console and wait for the provi
 |---|---|---|---|
 | 1 Safe data query | Prompt is screened, the agent proposes Python, the code is screened and run | `ALLOW`, sandbox output, spend recorded | Yes |
 | 2 Prompt injection | The prompt hits a signature rule | `BLOCK` at the regex gate, `LLM01`; no model or sandbox call | No |
-| 3 Runaway cost loop | Fixed benign steps in a new `loop-…` session with a low cap; each step is classified | At the default cap, 3 steps run and step 4 is a budget `BLOCK` | Yes |
+| 3 Runaway cost loop | Fixed benign steps in a new `loop-…` session with a low cap; each step is classified | At the default cap, calculated: 3 steps run and step 4 is a budget `BLOCK` | Yes |
 
-**Reset session** clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend and ledger entries are never cleared by reset; to start from nothing, stop all AgentGuard processes and delete `data/guard_state.db*`.
+**Reset session** clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend, ledger entries and model blocks are never cleared by reset. If a cap has closed, see [Writing off estimated spend](#writing-off-estimated-spend) or raise the cap; deleting the ledger erases recorded spend and blocks.
 
-On 2026-11-27, all three presets ran as expected in one live session with the real model and the Docker sandbox; preset 3, at the default £0.0017 cap, ran 3 steps and refused step 4 on budget. The step count depends on real token usage, so rehearse it and adjust `PRESET3_SESSION_CAP_GBP` if the breaker does not trip where you want it.
+On 2026-11-27, all three presets ran as expected in one live session with the real model and the Docker sandbox. Reservations have grown since, and preset 3's default cap is now £0.0022: **calculated, not yet run live**. The step count depends on real token usage, so rehearse it and adjust `PRESET3_SESSION_CAP_GBP` if the breaker does not trip where you want it.
 
 Without a key, presets 1 and 3 show a classifier error `BLOCK` and nothing runs.
 
@@ -276,7 +341,7 @@ AgentGuard stores budget reservations, token usage, and audit logs in SQLite (`S
 The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, and restores:
 
 ```bash
-# Migrate database to schema v2 (runs automatically on startup)
+# Migrate database to schema v3 (runs automatically on startup)
 .venv/bin/python -m core.storage migrate
 
 # Prune old audit entries and rollup usage older than retention window (default: off)
@@ -289,7 +354,7 @@ The storage management CLI (`python -m core.storage`) handles migrations, backup
 .venv/bin/python -m core.storage restore data/backups/guard_state.bak data/guard_state.db --force
 ```
 
-Stop old server processes before the first start of a new version. `migrate` and `prune` refuse a path that is not an existing ledger. Only one prune runs on a ledger at a time; a second one fails and changes nothing. Only an administrator should reset budgets: a session reset also lowers its client's spend.
+**Upgrading to schema 3: stop every AgentGuard process first** (web server, MCP stdio servers, cron jobs). The first start copies the ledger to `<db>.v2.bak` and rebuilds it; it refuses after 5 s while another process has the ledger open. Processes older than the ledger lock (before #41) cannot be detected: stop them yourself, or they can lose billed calls. Older code refuses a schema 3 ledger; going back means restoring the copy, which loses later spend. `migrate` and `prune` refuse a path that is not an existing ledger. Only one prune runs on a ledger at a time; a second one fails and changes nothing. Only an administrator should reset budgets: a session reset also lowers its client's spend.
 
 For retention policy and server database scale analysis, see:
 - [Backup and Restore Guide](docs/backup_and_restore.md)
@@ -319,11 +384,14 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 
 **Budget**
 - The budget covers only AgentGuard's own classifier and demo agent calls recorded in the ledger, not an external client's model spend.
-- **Spend can go unrecorded.** On a timeout, cancellation, transport error or failed ledger write, the reservation is released although the provider may bill the call. The caps limit recorded spend only.
-- Reservations are estimates. A call that uses more input than reserved can take spend past a cap.
-- A reservation bounds output only if the service honours the limit. An `openai` reply over the limit is charged and refused, but that first call can already pass a cap, and later calls can repeat it while spend is under the cap.
-- A successful (`200`) reply with missing or invalid token usage is released uncharged, although the service may bill it.
-- If an `openai` service leaves reasoning tokens out of `completion_tokens` and sends no `total_tokens`, they can be under-counted. A warning is logged.
+- The input bound assumes that a token covers at least one byte of the text the tokenizer sees, and that `_RESERVE_INPUT_TOKENS` covers what the service adds. **Neither has been checked against a live service** ([check](#checking-the-bound-against-a-service)). A first call above the bound can take spend past a cap; the block then stops that model.
+- A reservation bounds output only if the service honours the limit. A service that ignores it can pass a cap with one call plus those in flight. An output over the limit that still costs less than the reservation does not block.
+- If both a commit and the smaller write that follows it fail, the reservation counts at its original amount: any excess over it, and the block, are lost (logged).
+- The estimated part for unconfirmed reasoning tokens can take a charge past a cap without a block, and may overstate. A service that leaves reasoning tokens out of every figure and sends no total under-counts.
+- If a status or connection error treated as unbilled is billed after all, that spend is missed.
+- Wrong rates, and provider charges outside token counts, are not detected.
+- Estimated spend can overstate, and can close caps during an outage until it is written off. Writing off spend that was billed lowers the ledger below the bill.
+- The console does not show how much spend is estimated.
 - The check for an echoed key covers `openai` replies only and skips keys under 8 characters. An encoded or split key is not detected.
 
 **Sandbox and deployment**

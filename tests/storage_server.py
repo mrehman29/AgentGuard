@@ -25,8 +25,9 @@ from core.providers import ModelReply, ToolCall
 from core.schemas import SandboxResult, TokenUsage
 
 SYNC_METHODS = (
-    "_create_schema", "check_budget", "reserve", "commit", "release", "set_session_cap",
+    "_create_schema", "check_budget", "reserve", "try_reserve", "budget_refusal", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "apply_retention", "backup",
+    "charge_estimated", "record_unsettled",
 )
 VERDICT = (
     '{"decision": "ALLOW", "risk_score": 1, "owasp_tag": "SAFE: Compliant Action",'
@@ -54,17 +55,19 @@ class FakeModel:
     def __init__(self, settings):
         self.settings = settings
 
-    def classify_overhead_tokens(self, schema):
-        return 0
+    def classify_input_bound(self, system, payload, schema):
+        return core.config.get_settings().budget_reserve_input_tokens + len(payload.encode())
+
+    def agent_input_bound(self, system, prompt, tools):
+        return 610
 
     async def classify(self, system, payload, schema):
         await asyncio.sleep(0.5)
         if "fail-classify" in payload:
             raise RuntimeError("fake classifier failure")
         # Exactly what was reserved, so spend plus holds never moves.
-        reserve_input = core.config.get_settings().budget_reserve_input_tokens
         usage = TokenUsage(
-            prompt_tokens=reserve_input + len(payload.encode()),
+            prompt_tokens=self.classify_input_bound(system, payload, schema),
             candidates_tokens=self.settings.max_output_tokens,
         )
         return ModelReply(usage, text=VERDICT, finished=True)

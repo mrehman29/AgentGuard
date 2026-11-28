@@ -91,6 +91,7 @@ async def _arecord(session_id: str, source: Source, label: str, guard: GuardEval
             label=label,
             outcome=ledger_outcome(guard),
             cost_gbp=guard.cost_gbp,
+            estimated=guard.cost_estimated,
         )
     )
 
@@ -141,7 +142,10 @@ async def execute_guarded(
             )
         except CommitCancelled as exc:
             cancelled = error_block(
-                "Guard error: cancelled.", latency_ms=_elapsed_ms(start), cost_gbp=exc.result.cost_gbp
+                "Guard error: cancelled.",
+                latency_ms=_elapsed_ms(start),
+                cost_gbp=exc.result.cost_gbp,
+                cost_estimated=exc.result.estimated,
             )
             try:
                 await _arecord(session_id, source, label, cancelled)
@@ -174,6 +178,7 @@ async def execute_guarded(
             gates_passed=list(previous.gates_passed),
             latency_ms=previous.latency_ms,
             cost_gbp=previous.cost_gbp,
+            cost_estimated=previous.cost_estimated,
         )
 
     try:

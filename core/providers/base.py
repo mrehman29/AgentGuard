@@ -2,8 +2,8 @@
 
 A provider makes one request per call, with no retries and no redirects, and runs
 no tool. The caller sets the time limit, judges the output and settles the budget
-reservation. Text a provider adds to a request must be covered by the caller's
-input reserve, or counted by classify_overhead_tokens.
+reservation. Every text and schema a provider puts in a request must be counted by
+its input bound.
 """
 
 import re
@@ -44,14 +44,24 @@ class ModelReply:
     finished: bool = False  # the model stopped normally
 
 
+# Above any real token count, and far below what would break the cost or the ledger.
+MAX_TOKEN_COUNT = 10**9
+
+
 class ModelError(Exception):
-    """A call that gave no billable reply.
+    """A call that gave no usable reply.
+
+    billable is False only where the service cannot have billed anything: the
+    caller then releases the reservation, and otherwise charges it.
 
     Holds only an error type, a numeric code and a status name, so it is safe to
     log: never a message, which could echo the request or the key.
     """
 
-    def __init__(self, kind: str, code: object = None, status: object = None) -> None:
+    def __init__(
+        self, kind: str, code: object = None, status: object = None, *, billable: bool = True
+    ) -> None:
+        self.billable = billable
         self.kind = kind if re.fullmatch(r"\w{1,64}", kind) else "Error"
         self.code = code if isinstance(code, int) else None
         safe = isinstance(status, str) and re.fullmatch(r"[A-Za-z_ ]{1,64}", status)
@@ -69,7 +79,8 @@ class ModelProvider(ABC):
     """Both operations raise ModelError, or TimeoutError, and let cancellation through.
 
     A reply without token usage is ModelError("MissingUsage"), and one with
-    impossible numbers ModelError("InvalidUsage"). Once usage is known, return a
+    impossible numbers ModelError("InvalidUsage"); both are billable. A failure
+    before the request is sent is not. Once usage is known, return a
     ModelReply even if the output is unusable, so that the call is charged, with
     nothing awaited between reading the response and returning.
     """
@@ -77,11 +88,21 @@ class ModelProvider(ABC):
     def __init__(self, model: ModelSettings) -> None:
         self.model = model
 
-    def classify_overhead_tokens(self, schema: type[BaseModel]) -> int:
-        """At most how many input tokens classify adds beyond the system text and
-        payload, over what the configured input reserve covers.
+    def _input_bound(self, *texts: str) -> int:
+        """The bound on all the text of a request, plus the configured allowance
+        for what the service adds around it.
         """
-        return 0
+        from core import metering  # which imports this module
+
+        return self.model.reserve_input_tokens + sum(map(metering.text_bound, texts))
+
+    @abstractmethod
+    def classify_input_bound(self, system: str, payload: str, schema: type[BaseModel]) -> int:
+        """At most how many input tokens this classify call is billed."""
+
+    @abstractmethod
+    def agent_input_bound(self, system: str, prompt: str, tools: list[ToolSpec]) -> int:
+        """At most how many input tokens this agent turn is billed."""
 
     @abstractmethod
     async def classify(self, system: str, payload: str, schema: type[BaseModel]) -> ModelReply:

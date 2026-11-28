@@ -67,14 +67,14 @@ def fill(path, usage, *, summaries=(), old_entries=0):
     conn.execute("BEGIN")
     insert = (
         "INSERT INTO usage (session_id, client_id, cleared, prompt_tokens, candidates_tokens,"
-        " thoughts_tokens, cost_gbp, created_at, summary) VALUES (?, ?, ?, 3, 2, 1, ?, ?, ?)"
+        " thoughts_tokens, cost_nano, created_at, summary) VALUES (?, ?, ?, 3, 2, 1, ?, ?, ?)"
     )
     for session, client, cleared, count, age in usage:
         conn.executemany(insert, (
-            (session, client, cleared, 0.0000137 * (1 + n % 7), now - age * 86400, 0)
+            (session, client, cleared, 13_700 * (1 + n % 7), now - age * 86400, 0)
             for n in range(count)
         ))
-    conn.executemany(insert, ((s, c, cleared, 0.0000091, 0.0, 1) for s, c, cleared in summaries))
+    conn.executemany(insert, ((s, c, cleared, 9_100, 0.0, 1) for s, c, cleared in summaries))
     conn.executemany(
         "INSERT INTO entries (entry, created_at) VALUES ('{}', ?)",
         [(now - 10 * 86400,)] * old_entries,
@@ -100,11 +100,10 @@ def totals(path):
     groups = query(
         path,
         "SELECT session_id, client_id, cleared, SUM(prompt_tokens), SUM(candidates_tokens),"
-        " SUM(thoughts_tokens), TOTAL(cost_gbp) FROM usage"
+        " SUM(thoughts_tokens), SUM(cost_nano) FROM usage"
         " GROUP BY session_id, client_id, cleared ORDER BY 1, 2, 3",
     )
-    overall = query(path, "SELECT TOTAL(cost_gbp) FROM usage")[0][0]
-    return [(*g[:6], budget_store.to_nano(g[6])) for g in groups], budget_store.to_nano(overall)
+    return groups, query(path, "SELECT COALESCE(SUM(cost_nano), 0) FROM usage")[0][0]
 
 
 def old_rows(path):
@@ -224,7 +223,8 @@ def test_every_retention_statement_has_a_bounded_plan(tmp_path):
             ("SCAN usage USING COVERING INDEX usage_summary",),
         },
         "SELECT id, prompt_tokens,": {
-            ("SEARCH usage USING INDEX usage_summary (session_id=? AND cleared=? AND client_id=?)",),
+            ("SEARCH usage USING INDEX usage_summary"
+             " (session_id=? AND cleared=? AND client_id=? AND estimated=? AND written_off_at=?)",),
         },
         "UPDATE usage SET": {by_rowid},
         "INSERT INTO usage": {()},
@@ -272,7 +272,7 @@ def test_calls_and_a_reset_between_batches_are_counted(tmp_path, monkeypatch):
     costs = []
 
     def work(stop):
-        costs.append(tracker.commit(reserve(tracker, "big", 0.00001), USAGE).cost_gbp)
+        costs.append(tracker.commit(reserve(tracker, "big", 0.001), USAGE).cost_gbp)
         if len(costs) == 2:
             tracker.reset("big")  # half of its old rows are summarised, half are not
 
@@ -335,7 +335,7 @@ def test_a_waiting_writer_gets_the_lock_between_batches(tmp_path, monkeypatch, w
     admitted = []
 
     def call(n):
-        held = reserve(tracker, f"w{n}", 0.00001)
+        held = reserve(tracker, f"w{n}", 0.001)
         admitted.append(len(started))
         tracker.commit(held, USAGE)
 
@@ -727,7 +727,7 @@ def test_a_ledger_in_memory_can_be_pruned():
     conn = connect(":memory:")
     storage.migrate_database(conn)
     conn.execute("INSERT INTO usage (session_id, prompt_tokens, candidates_tokens,"
-                 " thoughts_tokens, cost_gbp, created_at) VALUES ('s', 1, 1, 1, 0.1, 1.0)")
+                 " thoughts_tokens, cost_nano, created_at) VALUES ('s', 1, 1, 1, 100, 1.0)")
     assert storage.apply_retention(conn, DAYS).usage_pruned == 1
     conn.close()
 

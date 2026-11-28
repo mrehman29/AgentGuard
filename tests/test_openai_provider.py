@@ -5,6 +5,7 @@ this provider. No real model is called, and nothing leaves this machine.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -15,10 +16,10 @@ import pytest
 from dotenv import dotenv_values
 from starlette.testclient import TestClient
 
-from app import mcp_server
+from app import agent_loop, mcp_server
 from app.main import app
 from core import budget_store, guard_core
-from core.config import PROJECT_ROOT, ConfigError, get_settings
+from core.config import PROJECT_ROOT, ConfigError, get_settings, token_cost_gbp
 from core.providers import ModelError, gemini, get_provider, openai, transport
 from core.schemas import Decision, ModelRates, OwaspVerdict, TokenUsage
 from test_providers import (  # noqa: F401 (fixtures)
@@ -59,6 +60,27 @@ def local(monkeypatch, server):
         api_key=KEY, input_cost_per_1m_usd=1, output_cost_per_1m_usd=2,
     )
     return server
+
+
+def classifier_bound(allowance=None) -> int:
+    """The input bound of the guarded sum run_guarded() makes."""
+    model = get_settings().classifier
+    if allowance is not None:
+        model = dataclasses.replace(model, reserve_input_tokens=allowance)
+    payload = guard_core.classifier_payload("execute_python", {"code": "1"})
+    return get_provider(model).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION, payload, OwaspVerdict
+    )
+
+
+def agent_bound(allowance=None) -> int:
+    """The input bound of the agent turn run_agent() makes."""
+    model = get_settings().agent
+    if allowance is not None:
+        model = dataclasses.replace(model, reserve_input_tokens=allowance)
+    return get_provider(model).agent_input_bound(
+        agent_loop.SYSTEM_INSTRUCTION, "do it", [agent_loop.EXECUTE_PYTHON]
+    )
 
 
 def message(content=None, finish="stop", usage=None, **extra) -> dict:
@@ -106,8 +128,11 @@ async def test_classification_request_in_json_schema_mode(local):
     assert request.headers["Authorization"] == f"Bearer {KEY}"
     assert request.headers["Accept-Encoding"] == "identity"
     assert "Gemini" not in json.dumps(request.body)
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
-    assert added == len(json.dumps(schema, separators=(",", ":")).encode())
+    sent = {"name": "OwaspVerdict", "strict": True, "schema": schema}
+    bound = get_provider(get_settings().classifier).classify_input_bound(
+        "rules", "data", OwaspVerdict
+    )
+    assert bound == 610 + len("rules") + len("data") + len(json.dumps(sent, separators=(",", ":")))
 
 
 async def test_classification_request_in_json_object_mode(local, monkeypatch):
@@ -138,8 +163,10 @@ async def test_classification_request_in_json_object_mode(local, monkeypatch):
     assert '"additionalProperties":false' in system
     example = json.loads(system.split("Example JSON:\n")[1])
     assert OwaspVerdict.model_validate(example).decision is Decision.FLAG
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
-    assert added == len(system.encode()) - len("rules")
+    bound = get_provider(get_settings().classifier).classify_input_bound(
+        "rules", "data", OwaspVerdict
+    )
+    assert bound == 610 + len(system.encode()) + len("data")
 
 
 @pytest.mark.parametrize("effort", [None, "none"])
@@ -197,13 +224,13 @@ async def test_each_role_uses_its_own_provider_and_model(
         other.body = fakes[agent].reply(text="hello")
         tracker = budget_store.get_tracker()
         estimates = []
-        reserve = tracker.reserve
+        reserve = tracker.try_reserve
 
         def spy(session_id, estimate, **kwargs):
             estimates.append(estimate)
             return reserve(session_id, estimate, **kwargs)
 
-        monkeypatch.setattr(tracker, "reserve", spy)
+        monkeypatch.setattr(tracker, "try_reserve", spy)
         result = await run_guarded()
         events = await run_agent(monkeypatch)
 
@@ -217,10 +244,8 @@ async def test_each_role_uses_its_own_provider_and_model(
             )
     assert result.guard.cost_gbp == pytest.approx(140 * 1 / 1_000_000 * 0.8)
     assert agent_entries() == [("OK", pytest.approx(140 * 10 / 1_000_000 * 0.8))]
-    payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
     assert estimates == pytest.approx(
-        [(610 + len(payload) + added + 512) / 1_000_000 * 0.8, (610 + 512) * 10 / 1_000_000 * 0.8]
+        [(classifier_bound() + 512) / 1_000_000 * 0.8, (agent_bound() + 512) * 10 / 1_000_000 * 0.8]
     )
 
 
@@ -433,7 +458,7 @@ def counts(prompt=10, completion=20, total=None, reasoning=None, **extra) -> dic
         (counts(100, 40, 140, 15), (100, 25, 15)),  # reasoning inside completion
         (counts(32, 9, 135, 94), (32, 9, 94)),  # reasoning outside it
         (counts(10, 20), (10, 20, 0)),
-        (counts(10, 20, reasoning=5), (10, 15, 5)),
+        (counts(10, 20, reasoning=5), (10, 15, 5, 5)),  # no total: may be on top too
         (counts(10, 20, reasoning=30), (10, 20, 30)),
         (counts(10, 20, 30, 25), (10, 20, 25)),
         (counts(10, 20, 50), (10, 40, 0)),  # unexplained tokens count as output
@@ -448,17 +473,18 @@ def counts(prompt=10, completion=20, total=None, reasoning=None, **extra) -> dic
 async def test_usage_mapping(local, monkeypatch, usage, expected):
     set_role(monkeypatch, "CLASSIFIER", max_output_tokens=10**9)
     local.body = message("x", usage=usage)
-    prompt, candidates, thoughts = expected
+    prompt, candidates, thoughts, unconfirmed = (*expected, 0)[:4]
     assert (await agent_turn()).usage == TokenUsage(
-        prompt_tokens=prompt, candidates_tokens=candidates, thoughts_tokens=thoughts
+        prompt_tokens=prompt, candidates_tokens=candidates, thoughts_tokens=thoughts,
+        unconfirmed_output_tokens=unconfirmed,
     )
 
 
-@pytest.mark.parametrize("reasoning,warned", [(5, True), (30, True), (0, False)])
+@pytest.mark.parametrize("reasoning,warned", [(5, True), (20, True), (30, False), (0, False)])
 async def test_reasoning_without_a_total_is_warned_about(local, caplog, reasoning, warned):
     local.body = message("x", usage=counts(reasoning=reasoning))
     await agent_turn()
-    assert ("under-counted" in caplog.text) is warned
+    assert ("also charged as an estimate" in caplog.text) is warned
 
 
 MISSING = [{}, {"prompt_tokens": 1}, counts(None, 1), counts(1, None)]
@@ -478,14 +504,15 @@ INVALID = [
     "usage,kind",
     [(u, "MissingUsage") for u in MISSING] + [(u, "InvalidUsage") for u in INVALID],
 )
-async def test_bad_usage_releases_uncharged(local, sandbox, monkeypatch, usage, kind):
+async def test_bad_usage_is_charged_the_reservation(local, sandbox, monkeypatch, usage, kind):
     local.body = message(tool_calls=[call()], finish="tool_calls", usage=usage)
     with pytest.raises(ModelError) as caught:
         await agent_turn()
     assert caught.value.kind == kind
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error" and sandbox == []
-    assert agent_entries() == [("ERROR", 0)] and spent() == reserved() == 0
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and spent() == cost > 0 and reserved() == 0
 
 
 @pytest.mark.parametrize("absent", [True, False])
@@ -636,16 +663,18 @@ async def test_each_role_reserves_its_own_input_size(local, sandbox, monkeypatch
     estimates = []
     tracker = budget_store.get_tracker()
     monkeypatch.setattr(
-        tracker, "reserve", lambda session, estimate, **kwargs: estimates.append(estimate)
+        tracker, "try_reserve",
+        lambda session, estimate, **kwargs: estimates.append(estimate)
+        or budget_store.Refusal("session", "refused"),
     )
     await run_guarded()
     await run_agent(monkeypatch)
-    payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
+    assert classifier_bound() - classifier_bound(allowance=0) == 1000
+    assert agent_bound() - agent_bound(allowance=0) == 3000
     assert estimates == pytest.approx(
         [
-            (1000 + len(payload) + added + 512 * 2) / 1_000_000 * 0.8,
-            (3000 + 512 * 2) / 1_000_000 * 0.8,
+            (classifier_bound() + 512 * 2) / 1_000_000 * 0.8,
+            (agent_bound() + 512 * 2) / 1_000_000 * 0.8,
         ]
     )
     assert local.requests == []
@@ -823,7 +852,8 @@ def test_a_zero_estimate_passes_below_a_cap_and_is_refused_at_it(monkeypatch, ca
     )
     # One nano-pound under the cap, then exactly at it.
     for tokens, admitted in ((999, True), (1, False)):
-        held = tracker.reserve(key, 0, rates=paid, ttl_sec=60)
+        # Reserved in full: a charge above its reservation would block the model.
+        held = tracker.reserve(key, token_cost_gbp(paid, tokens, 0), rates=paid, ttl_sec=60)
         tracker.commit(held, TokenUsage(prompt_tokens=tokens, candidates_tokens=0))
         assert (tracker.reserve(key, 0, rates=FREE_RATES, ttl_sec=60) is not None) is admitted
 
