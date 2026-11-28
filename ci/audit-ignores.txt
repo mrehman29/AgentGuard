@@ -1,0 +1,13 @@
+# Advisories that the dependency audit ignores, one per line:
+#   target | advisory ID | package | review date | reason
+# Targets: requirements, tools, bootstrap, image. The audit fails after a review date.
+# The image rows come from tooling in the python:3.11-slim base image. The follow-up
+# story that removes that tooling from the sandbox image removes these rows.
+image | PYSEC-2026-1795 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-1796 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-196 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-2875 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-2876 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-3721 | pip | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | PYSEC-2026-3447 | setuptools | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
+image | GHSA-xmj3-9gf7-h52w | setuptools | 2027-02-28 | Base image tooling; the sandbox has no network and runs as non-root
