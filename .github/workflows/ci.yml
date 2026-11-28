@@ -1,0 +1,208 @@
+# Pull requests, forks included, run this with a read-only token and no secrets.
+# tests/test_ci_workflow.py holds the rules this file must keep.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1" # weekly: advisories published since the last change
+  workflow_dispatch:
+
+permissions: {}
+
+# A new push replaces the run of the same pull request. Other runs never replace each other.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.11"
+      - name: Install uv from its hashed lock
+        run: |
+          python --version
+          python -m venv "$RUNNER_TEMP/boot"
+          "$RUNNER_TEMP/boot/bin/python" -m pip install --only-binary :all: --require-hashes --no-deps -r ci/bootstrap.lock
+      - name: Install the application and test packages
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+        run: |
+          uv="$RUNNER_TEMP/boot/bin/uv"
+          "$uv" --no-config venv --python "$PYTHON_PATH" .venv
+          "$uv" --no-config pip install --python .venv/bin/python --only-binary :all: --require-hashes -r ci/requirements.lock
+      - name: Build the sandbox image
+        run: docker build -t agentguard-sandbox:latest sandbox
+      - name: Run the tests
+        env:
+          # Multiplies the speed bounds only; see timing_scale in tests/conftest.py.
+          AGENTGUARD_CI_TIMING_SCALE: "3"
+        run: .venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"
+      - name: Check that every test ran and passed
+        run: .venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.11"
+      - name: Install uv from its hashed lock
+        run: |
+          python --version
+          python -m venv "$RUNNER_TEMP/boot"
+          "$RUNNER_TEMP/boot/bin/python" -m pip install --only-binary :all: --require-hashes --no-deps -r ci/bootstrap.lock
+      - name: Install the application packages and the tools
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+        run: |
+          uv="$RUNNER_TEMP/boot/bin/uv"
+          "$uv" --no-config venv --python "$PYTHON_PATH" .venv
+          "$uv" --no-config pip install --python .venv/bin/python --only-binary :all: --require-hashes -r ci/requirements.lock
+          "$uv" --no-config pip install --python .venv/bin/python --only-binary :all: --require-hashes -r ci/tools.lock
+          "$uv" --no-config pip check --python .venv/bin/python
+      - name: Lint
+        run: .venv/bin/ruff check --config ruff.toml --ignore-noqa .
+      - name: Check that comments cannot hide lint findings
+        run: .venv/bin/python ci/check_suppressions.py .venv/bin/ruff
+      - name: Type check
+        run: .venv/bin/mypy --config-file mypy.ini
+      - name: Check the console JavaScript syntax
+        run: |
+          node --version
+          [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]
+          node --check app/static/console.js
+      - name: Download actionlint
+        env:
+          URL: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/actionlint.tar.gz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint"
+      - name: Lint the workflows
+        # shellcheck and pyflakes come from the runner image, whose versions move.
+        run: '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes='
+      - name: Audit the workflows
+        run: .venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download gitleaks
+        env:
+          URL: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/gitleaks.tar.gz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks"
+      - name: Scan the history and the files
+        run: bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.11"
+      - name: Install uv from its hashed lock
+        run: |
+          python --version
+          python -m venv "$RUNNER_TEMP/boot"
+          "$RUNNER_TEMP/boot/bin/python" -m pip install --only-binary :all: --require-hashes --no-deps -r ci/bootstrap.lock
+      - name: Install the application packages and the tools
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+        run: |
+          uv="$RUNNER_TEMP/boot/bin/uv"
+          "$uv" --no-config venv --python "$PYTHON_PATH" .venv
+          "$uv" --no-config pip install --python .venv/bin/python --only-binary :all: --require-hashes -r ci/requirements.lock
+          "$uv" --no-config pip install --python .venv/bin/python --only-binary :all: --require-hashes -r ci/tools.lock
+          "$uv" --no-config pip check --python .venv/bin/python
+      - name: Check that the lock files match their sources
+        env:
+          UV_PYTHON_DOWNLOADS: never
+        run: bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"
+      - name: Audit the locked packages
+        run: |
+          for target in requirements tools bootstrap; do
+            ignores=$(.venv/bin/python ci/audit_ignores.py "$target")
+            read -ra flags <<<"$ignores"
+            .venv/bin/pip-audit --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
+          done
+      - name: List the packages in the sandbox image
+        run: |
+          docker build -t agentguard-sandbox:audit sandbox
+          docker run --rm --name agentguard-audit-freeze --network none agentguard-sandbox:audit \
+            python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"
+      - name: Check that the list holds the pinned packages
+        run: |
+          pins=$(grep -E '^[A-Za-z0-9]' sandbox/requirements.txt)
+          while read -r pin; do
+            grep -qxF -- "$pin" "$RUNNER_TEMP/image.txt" || { echo "missing from the image list: $pin" >&2; exit 1; }
+          done <<<"$pins"
+      - name: Audit the sandbox image packages
+        run: |
+          ignores=$(.venv/bin/python ci/audit_ignores.py image)
+          read -ra flags <<<"$ignores"
+          .venv/bin/pip-audit --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
+
+  # The one check to require before merging. It must run even when a job above fails,
+  # because a skipped required check counts as passed.
+  ci-ok:
+    needs: [test, lint, secrets, audit]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          read -ra r <<<"$RESULTS"
+          [ "${#r[@]}" -eq 4 ]
+          for x in "${r[@]}"; do [ "$x" = success ] || exit 1; done
