@@ -171,9 +171,9 @@ Model calls:
 .venv/bin/pytest
 ```
 
-The suite has 822 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 823 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image (without a daemon: 792 passed, 30 skipped). Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+Docker tests are skipped without a daemon or sandbox image (without a daemon: 793 passed, 30 skipped). Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ## Continuous integration
 
