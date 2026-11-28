@@ -297,16 +297,28 @@ def _totals(db: sqlite3.Connection, now: float, column: str | None, value: str =
     expired, spend: never neither, as now is the same throughout.
     """
     where, uncleared, args = "", "", ()
-    if column is not None:
+    prompt = candidates = thoughts = 0  # not totalled for the whole ledger
+    if column is None:
+        # Both from their indexes: this reads every row, in every call.
+        (spent,) = db.execute(
+            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_counted"
+            " WHERE written_off_at IS NULL"
+        ).fetchone()
+        (estimated,) = db.execute(
+            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
+            " WHERE estimated = 1 AND written_off_at IS NULL"
+        ).fetchone()
+    else:
         where, uncleared, args = f" WHERE {column} = ?", " AND cleared = 0", (value,)
-    prompt, candidates, thoughts, spent, estimated = db.execute(
-        "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
-        " COALESCE(SUM(thoughts_tokens), 0),"
-        " COALESCE(SUM(cost_nano) FILTER (WHERE written_off_at IS NULL), 0),"
-        " COALESCE(SUM(cost_nano) FILTER (WHERE estimated = 1 AND written_off_at IS NULL), 0)"
-        f" FROM usage{where}{uncleared}",
-        args,
-    ).fetchone()
+        prompt, candidates, thoughts, spent, estimated = db.execute(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
+            " COALESCE(SUM(thoughts_tokens), 0),"
+            " COALESCE(SUM(cost_nano) FILTER (WHERE written_off_at IS NULL), 0),"
+            " COALESCE(SUM(cost_nano)"
+            " FILTER (WHERE estimated = 1 AND written_off_at IS NULL), 0)"
+            f" FROM usage{where}{uncleared}",
+            args,
+        ).fetchone()
     expired = f"expires_at <= ?{uncleared}"
     reserved, measured, unsettled = db.execute(
         "SELECT COALESCE(SUM(amount_nano) FILTER (WHERE expires_at > ?), 0),"
