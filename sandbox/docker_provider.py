@@ -36,7 +36,7 @@ DEFAULT_RUNTIMES = ("runc", "io.containerd.runc.v2")
 ROOTLESS_OPTION = "name=rootless"
 REQUIRED_LIMITS = ("MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit")
 
-# Run in the container as: timeout --signal=KILL <seconds> python3 -I -u -c
+# Run in the container as: timeout --signal=KILL <seconds> python3 -I -S -u -c
 # <script> <marker>. The script reports the marker and then becomes the
 # interpreter that reads the code. So the marker shows that the container and the
 # interpreter started, and a start failure is never reported as a result.
@@ -325,7 +325,8 @@ class DockerSandboxProvider(SandboxProvider):
                 *BLANK_PROXY_FLAGS,
                 "-i", settings.sandbox_docker_image,
                 *START_COMMAND, str(request.timeout_sec + BACKSTOP_GRACE_SEC),
-                "python3", "-I", "-u", "-c", START_SCRIPT, marker,
+                # -S: the first interpreter needs no site packages; the code's own does.
+                "python3", "-I", "-S", "-u", "-c", START_SCRIPT, marker,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

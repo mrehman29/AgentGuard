@@ -174,9 +174,9 @@ Model calls:
 .venv/bin/pytest
 ```
 
-The suite has 1012 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 1021 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image (without a daemon: 942 passed, 70 skipped; with one, the gVisor test is skipped unless selected). Build `agentguard-sandbox:latest` from the current source first: the end-to-end tests look for that tag, and sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
+Docker tests are skipped without a daemon or sandbox image (without a daemon: 949 passed, 72 skipped; with one, the gVisor test is skipped unless selected). Build `agentguard-sandbox:latest` from the current source first: the end-to-end tests look for that tag, and sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
 ## Demo
 

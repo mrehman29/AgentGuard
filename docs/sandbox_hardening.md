@@ -148,6 +148,7 @@ After each run, once every process of the code is dead:
 
 - the run's directory is removed. In the image, also at startup, every entry of `/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm` and `/dev/mqueue` that the worker's user owns is removed, with everything in it;
 - in the image, also at startup, other users' entries there are kept and checked, at any depth that can be reached. The worker **does not start**, or stops, if one of them is a directory or file its user can write to, belongs to its user (inside another user's directory), or is a directory it can enter but not list. Symbolic links are not followed;
+- in the image, the entries kept in those directories at startup are recorded by name and file. The worker stops if a later run leaves one that was not there, or a different file under a recorded name, even a read-only one: a hard link the code makes to another user's file looks just like that. At startup the worker **does not start** if a kept entry other than a directory has more than one name, which is how such a link from an earlier worker process on the same filesystem would show;
 - every thread of the worker is compared with the limits, nice value, I/O priority, CPU affinity and scheduling recorded at startup.
 
 The purge covers these five directories only. A failed removal or check (image), any difference, or any error while ending the code's processes or comparing the state stops the worker. A legitimate outside change, for example of CPU affinity, also restarts it. Code can force a restart by making cleanup exceed its deadline; that costs its own request.
@@ -162,15 +163,16 @@ The purge covers these five directories only. A failed removal or check (image),
 | Processes | 128 |
 | Core dumps | 0 |
 
-They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those.
+They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
 
-**The data limit does not cover shared memory.** It counts the heap and private writable mappings (observed on Linux 7.0; Linux 4.7 and later document this). Code can map shared memory beyond it, and Python's `mmap.mmap(-1, size)` is shared by default. Only the instance's memory limit bounds that: in local Docker the kernel kills the code (`test_image_worker_shared_memory_is_bounded_only_by_the_instance`). No address-space limit is added: 50 ordinary threads reached about 3.7 GB of address space on an 8-CPU host, so a limit that spares them would exceed the instance's memory and bound nothing. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
+**The data limit does not cover shared memory.** It counts the heap and private writable mappings (observed on Linux 7.0; Linux 4.7 and later document this). Code can map shared memory beyond it, and Python's `mmap.mmap(-1, size)` is shared by default. Only the instance's memory limit bounds that: in local Docker the kernel kills the code (`test_image_worker_shared_memory_is_bounded_only_by_the_instance`). No address-space limit is added: 50 ordinary threads reached about 3.7 GB of address space on an 8-CPU host, so a limit that spares them would exceed the instance's memory and bound nothing.
 
 ### Residual risks
 
 - **Signals:** the code has the worker's user id and the filter does not block signals. With the worker as process 1 in local Docker, `SIGTERM` or `SIGINT` from the code let that request answer, then the container **exited with status 0** and the next request failed to connect. A restart policy that acts only on failures leaves such a worker down. `SIGSTOP`, `SIGKILL`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` and `SIGQUIT` had no effect there. Where the worker is not process 1 (a developer machine, or a platform that adds an init process), `SIGKILL` or `SIGSTOP` may work, and a stopped worker hangs instead of restarting; not probed.
 - Other ways for a process to alter another of the same user may exist. The tests cover the known calls, and the state check only the attributes it records.
 - `AF_UNIX` stays available: a platform socket would be reachable, whether on disk or in the abstract namespace (no file; listed in `/proc/net/unix` with a name starting with `@`).
+- Entries present at startup are trusted. A link the code made before an earlier worker process ended is accepted if its target has since lost its other names. In a purged directory without the sticky bit that the worker can write to (none in the local image), code could remove a recorded entry, which a later request could notice.
 - A place the code can write to **outside** the five purged directories would carry files to the next request. The local image has none; the platform is unverified.
 - The kernel is shared (under `runc`, rootless or not).
 
@@ -182,7 +184,8 @@ For the owner, at deployment (#14). All unverified.
 - [ ] No `AGENTGUARD_WORKER_ALLOW_*` variable on the service, and `AGENTGUARD_WORKER_IMAGE` not overridden.
 - [ ] Is the worker process 1 in the instance? If not, see the signal risk above.
 - [ ] After code sends the worker `SIGTERM` (`os.kill(os.getppid(), 15)`), which ends it with status 0, the service serves the next request from a new instance.
-- [ ] The worker does not restart after ordinary requests (the state check is stable there).
+- [ ] The worker does not restart after ordinary requests (the state check is stable there, and the platform adds or replaces no entry in the purged directories after startup; the log then says `appeared after startup`).
+- [ ] List the five purged directories on a fresh instance, before any request: every entry present from startup is trusted. Record where each comes from. For information, record `/proc/sys/fs/protected_hardlinks` (with `1` the kernel refuses code's links to other users' files; the worker does not depend on it).
 - [ ] The egress probe (`EGRESS` in `tests/test_sandboxes.py`) gives only refusals on the service.
 - [ ] The scan (`SCAN` in `tests/test_sandboxes.py`, part of `WORKER_ESCAPES`) run on the service finds no writable path outside the purged directories, none inside them that the purge would keep, and no socket file. Run it on a fresh instance, as that instance's first request. The service's filesystem may differ from the local image.
 - [ ] `/proc/net/unix` on the service lists no name starting with `@` (the scan's `abstract-sockets` line).

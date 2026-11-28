@@ -1441,6 +1441,36 @@ async def test_code_runs_as_a_script_from_standard_input(containers):
     ]
 
 
+# What code can observe of the interpreter that runs it.
+INTERPRETER = """
+import os, sys
+import fastapi  # from the site packages
+print(__name__, sys.argv, sys.orig_argv, sys.executable)
+print(sys.flags)
+print(sys.path)
+print(sorted(item for item in os.environ.items() if item[0] != 'HOSTNAME'))
+print('site' in sys.modules, type(exit).__name__, type(help).__name__, sys.stdout.encoding)
+"""
+
+
+@needs_docker
+async def test_code_sees_the_same_interpreter_as_a_direct_start(containers):
+    """The start script runs without site packages; that must not reach the code."""
+    name = f"agentguard-test-direct-{os.urandom(4).hex()}"
+    try:
+        direct = subprocess.run(
+            ["docker", "run", "--rm", "--name", name, *docker_provider.ISOLATION_FLAGS,
+             *docker_provider.BLANK_PROXY_FLAGS, "-i", get_settings().sandbox_docker_image,
+             "timeout", "--signal=KILL", "10", "python3", "-I", "-u", "-"],
+            input=INTERPRETER, capture_output=True, text=True, check=True, timeout=30,
+        )  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    result = await docker_run(INTERPRETER)
+    assert (result.exit_code, result.stdout) == (0, direct.stdout), result.stderr
+    assert "no_site=0" in result.stdout and "True Quitter _Helper" in result.stdout
+
+
 @needs_docker
 async def test_unregistered_runtime_is_unavailable(containers, monkeypatch):
     monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "agentguard-nosuch")
@@ -2028,6 +2058,10 @@ def test_image_worker_stops_when_a_shared_place_appears():
     for make in (
         "os.mkdir('/tmp/late'); os.chmod('/tmp/late', 0o1777)",
         "open('/dev/shm/late', 'w').close(); os.chmod('/dev/shm/late', 0o666)",
+        # Nothing the worker can write: only that it was not there at startup.
+        "open('/tmp/late', 'w').close()",
+        # What code could do itself where the kernel allows such links.
+        "os.link('/etc/passwd', '/tmp/SECRET-from-request-1')",
     ):
         # Another user's directory that the worker cannot change is accepted.
         with container_worker("--tmpfs", "/tmp/fixed:mode=755") as (url, name):
@@ -2040,6 +2074,103 @@ def test_image_worker_stops_when_a_shared_place_appears():
             with pytest.raises(httpx.HTTPError):
                 post(url, "print(1)")
             assert gone(name)
+
+
+@needs_docker
+def test_image_worker_does_not_restart_over_a_link_left_in_its_files():
+    """A link that outlives the worker process must not pass as present from the start."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    name = f"agentguard-test-restart-{os.urandom(4).hex()}"
+
+    def docker(*args):
+        return subprocess.run(
+            ["docker", *args], check=True, capture_output=True, text=True, timeout=30
+        )
+
+    try:
+        # No --rm: the container's files survive the end of the worker.
+        docker("run", "-d", "--pull", "never", "--network", "none", "--name", name,
+               get_settings().sandbox_docker_image)  # fmt: skip
+        time.sleep(2)
+        assert running(name)
+        docker("exec", "--user", "0", name, "python3", "-c",
+               "import os; os.link('/etc/passwd', '/tmp/left-by-code')")  # fmt: skip
+        docker("restart", "--time", "1", name)
+        assert gone(name)
+        logs = docker("logs", name)
+        assert "/tmp/left-by-code has more than one name" in logs.stdout + logs.stderr
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+@pytest.fixture
+def others_root(monkeypatch, tmp_path):
+    """An image worker's purge root in which this user's files count as another user's."""
+    if os.getuid() == 0:
+        pytest.skip("root may write anywhere")
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    for path in (root / "platform", elsewhere / "target"):
+        path.write_text("x")
+        path.chmod(0o444)
+    uid = os.getuid() + 1
+    monkeypatch.setattr(worker.os, "getuid", lambda: uid)
+    monkeypatch.setattr(worker, "PURGE_ROOTS", (str(root),))
+    monkeypatch.setattr(worker, "_kept", frozenset())
+    monkeypatch.setattr(worker, "_mode", worker._Mode(True, True, {}))
+    return root, elsewhere
+
+
+def replace_entry(root, elsewhere):
+    (elsewhere / "new").write_text("y")
+    (elsewhere / "new").chmod(0o444)
+    (elsewhere / "new").rename(root / "platform")
+
+
+@pytest.mark.parametrize(
+    "change,named",
+    [
+        pytest.param(lambda root, elsewhere: None, None, id="unchanged"),
+        pytest.param(lambda root, elsewhere: (root / "platform").unlink(), None, id="removed"),
+        pytest.param(
+            lambda root, elsewhere: os.link(elsewhere / "target", root / "linked"),
+            "linked",
+            id="link",
+        ),
+        pytest.param(
+            lambda root, elsewhere: (root / "platform").rename(root / "renamed"),
+            "renamed",
+            id="renamed",
+        ),
+        pytest.param(replace_entry, "platform", id="replaced"),
+        pytest.param(
+            lambda root, elsewhere: (root / "directory").mkdir(mode=0o555),
+            "directory",
+            id="directory",
+        ),
+    ],
+)
+def test_only_entries_present_at_startup_may_remain(others_root, monkeypatch, caplog, change, named):
+    root, elsewhere = others_root
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+    worker._first_purge()
+    change(root, elsewhere)
+    worker._clean(None)
+    assert bool(stopped) is (named is not None)
+    if named:
+        assert f"{root}/{named} appeared after startup" in caplog.text
+
+
+def test_startup_refuses_a_kept_file_with_several_names(others_root):
+    root, elsewhere = others_root
+    (root / "directory").mkdir(mode=0o555)  # directories always have several
+    worker._first_purge()
+    os.link(elsewhere / "target", root / "linked")
+    with pytest.raises(OSError, match="linked has more than one name"):
+        worker._first_purge()
 
 
 def test_host_worker_removes_its_run_directory_and_nothing_else(tmp_path):

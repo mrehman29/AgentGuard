@@ -564,12 +564,15 @@ def _refuse_writable(
                 os.close(inside)
 
 
-def _purge(roots: tuple[str, ...], uid: int, deadline: float) -> None:
+def _purge(
+    roots: tuple[str, ...], uid: int, deadline: float
+) -> dict[str, dict[str, os.stat_result]]:
     """Remove every entry owned by uid from each root.
 
     Raises if one remains, or if another user's entry there could carry something
-    to a later run.
+    to a later run. Returns the entries kept in each root, by name.
     """
+    kept = {}
     for root in roots:
         try:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -589,8 +592,41 @@ def _purge(roots: tuple[str, ...], uid: int, deadline: float) -> None:
             if owned():
                 raise OSError(f"entries remain in {root}")
             _refuse_writable(root, directory, os.listdir(directory), uid, deadline)
+            entries = kept[root] = {}
+            for name in os.listdir(directory):
+                with suppress(FileNotFoundError):
+                    entries[name] = os.stat(name, dir_fd=directory, follow_symlinks=False)
         finally:
             os.close(directory)
+    return kept
+
+
+# Other users' entries of the purge roots at startup: (root, name, device, inode).
+_kept: frozenset[tuple[str, str, int, int]] = frozenset()
+
+
+def _identities(kept: dict[str, dict[str, os.stat_result]]) -> frozenset[tuple[str, str, int, int]]:
+    return frozenset(
+        (root, name, info.st_dev, info.st_ino)
+        for root, entries in kept.items()
+        for name, info in entries.items()
+    )
+
+
+def _first_purge() -> None:
+    """The image's purge at startup; records what it keeps.
+
+    The code can give another user's file a new name by linking to it, where the
+    kernel allows that. Later runs therefore may add no entry (_clean). A link
+    that outlived an earlier worker process shows as a file with several names.
+    """
+    global _kept
+    kept = _purge(PURGE_ROOTS, os.getuid(), time.monotonic() + PURGE_DEADLINE_SEC)
+    for root, entries in kept.items():
+        for name, info in entries.items():
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+                raise OSError(f"{root}/{name} has more than one name: it may be a link left by code")
+    _kept = _identities(kept)
 
 
 def _clean(workdir: str | None) -> None:
@@ -605,7 +641,10 @@ def _clean(workdir: str | None) -> None:
             finally:
                 os.close(parent)
         if _mode.image:
-            _purge(PURGE_ROOTS, os.getuid(), deadline)
+            added = _identities(_purge(PURGE_ROOTS, os.getuid(), deadline)) - _kept
+            if added:
+                root, name = min(added)[:2]
+                raise OSError(f"{root}/{name} appeared after startup")
     except BaseException as error:
         logger.exception("could not remove the files of a run")
         if _mode.image:
@@ -793,7 +832,7 @@ def _startup() -> None:
     mode = _select_mode()
     _mode = mode
     if mode.image:
-        _purge(PURGE_ROOTS, os.getuid(), time.monotonic() + PURGE_DEADLINE_SEC)
+        _first_purge()
     if mode.filtered:
         _self_test(mode)
     _baseline = _thread_state(os.getpid())  # the main thread: its id is the pid
