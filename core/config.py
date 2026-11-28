@@ -4,16 +4,26 @@ Every estimate (rates, caps, timeouts, reserve sizes) comes from here.
 """
 
 import ipaddress
+import logging
 import math
 import os
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
 from core.schemas import ModelRates
+
+logger = logging.getLogger(__name__)
+
+# Money is held in whole nano-pounds. No amount may exceed this (1,000,000 GBP),
+# so that adding thousands of them still fits SQLite's integers.
+NANO_PER_GBP = 10**9
+MAX_AMOUNT_NANO = 10**15
+_clamped: set[str] = set()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_NAMES = ("gemini", "openai")
@@ -65,10 +75,6 @@ class Settings:
     sandbox_provider: str
     sandbox_docker_image: str
     cloudrun_sandbox_url: str
-    sandbox_docker_host: str  # empty: the docker client's own default
-    sandbox_docker_runtime: str  # empty: the daemon's default
-    sandbox_require_rootless: bool
-    sandbox_runtime_limits_verified: bool
     sqlite_db_path: Path
     budget_reserve_input_tokens: int
     preset3_session_cap_gbp: float
@@ -143,25 +149,6 @@ def get_settings() -> Settings:
         if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
             raise ConfigError(f"{name} must be a finite number above zero")
         return value
-
-    def _switch(name: str) -> bool:
-        raw = _text(name, "0")
-        if raw not in ("0", "1"):
-            raise ConfigError(f"{name} must be 0 or 1")
-        return raw == "1"
-
-    def _docker_host() -> str:
-        host = _text("SANDBOX_DOCKER_HOST", "")
-        # A network address would expose the daemon. The message omits the value.
-        if host and not (host.startswith("unix:///") and all("!" <= c <= "~" for c in host)):
-            raise ConfigError("SANDBOX_DOCKER_HOST must be a unix:///path address")
-        return host
-
-    def _docker_runtime() -> str:
-        runtime = _text("SANDBOX_DOCKER_RUNTIME", "")
-        if runtime and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", runtime):
-            raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
-        return runtime
 
     def _api_key(name: str) -> str:
         key = _text(name, "")
@@ -335,31 +322,54 @@ def get_settings() -> Settings:
     db_path = Path(_text("SQLITE_DB_PATH", "data/guard_state.db"))
     if not db_path.is_absolute():
         db_path = PROJECT_ROOT / db_path
+    def _cap(name: str, default: float) -> float:
+        value = _number(name, default, allow_zero=True)
+        if value <= MAX_AMOUNT_NANO / NANO_PER_GBP:
+            return value
+        if name not in _clamped:
+            _clamped.add(name)
+            logger.warning("%s is above the largest amount; using %d", name, MAX_AMOUNT_NANO // NANO_PER_GBP)
+        return MAX_AMOUNT_NANO / NANO_PER_GBP
+
     return Settings(
         classifier=classifier,
         agent=_model("AGENT", classifier),
         usd_to_gbp=_number("USD_TO_GBP", 0.80),
-        session_budget_cap_gbp=_number("SESSION_BUDGET_CAP_GBP", 0.05, allow_zero=True),
-        global_budget_cap_gbp=_number("GLOBAL_BUDGET_CAP_GBP", 0.50, allow_zero=True),
+        session_budget_cap_gbp=_cap("SESSION_BUDGET_CAP_GBP", 0.05),
+        global_budget_cap_gbp=_cap("GLOBAL_BUDGET_CAP_GBP", 0.50),
         sandbox_provider=_text("SANDBOX_PROVIDER", "docker"),
         sandbox_docker_image=_text("SANDBOX_DOCKER_IMAGE", "agentguard-sandbox:latest"),
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
-        sandbox_docker_host=_docker_host(),
-        sandbox_docker_runtime=_docker_runtime(),
-        sandbox_require_rootless=_switch("SANDBOX_REQUIRE_ROOTLESS"),
-        sandbox_runtime_limits_verified=_switch("SANDBOX_RUNTIME_LIMITS_VERIFIED"),
         sqlite_db_path=db_path,
         budget_reserve_input_tokens=reserve_input_tokens,
-        preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),
+        preset3_session_cap_gbp=_cap("PRESET3_SESSION_CAP_GBP", 0.0017),
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
-        client_budget_cap_gbp=_number("CLIENT_BUDGET_CAP_GBP", 0.10, allow_zero=True),
+        client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),
     )
 
 
+def amount_nano(gbp: float, *, up: bool) -> int:
+    """A GBP amount of zero or more in nano-pounds: up for spend, down for caps."""
+    if gbp >= MAX_AMOUNT_NANO / NANO_PER_GBP:
+        return MAX_AMOUNT_NANO
+    # From the shortest decimal form, so that 0.3 is 300,000,000 and no more.
+    exact = Fraction(repr(float(gbp))) * NANO_PER_GBP
+    return max(0, math.ceil(exact) if up else math.floor(exact))
+
+
+def token_cost_nano(rates: ModelRates, input_tokens: int, output_tokens: int) -> int:
+    """Cost of a model call, rounded up. output_tokens includes thought tokens.
+
+    A cost above the largest amount is that amount.
+    """
+    exact = (
+        input_tokens * Fraction(repr(rates.input_cost_per_1m_usd))
+        + output_tokens * Fraction(repr(rates.output_cost_per_1m_usd))
+    ) * Fraction(repr(rates.usd_to_gbp)) * (NANO_PER_GBP // 1_000_000)
+    return min(math.ceil(exact), MAX_AMOUNT_NANO)
+
+
 def token_cost_gbp(rates: ModelRates, input_tokens: int, output_tokens: int) -> float:
-    """Cost of a model call. output_tokens includes thought tokens."""
-    usd = (
-        input_tokens * rates.input_cost_per_1m_usd + output_tokens * rates.output_cost_per_1m_usd
-    ) / 1_000_000
-    return usd * rates.usd_to_gbp
+    """token_cost_nano in pounds, for callers of the API."""
+    return token_cost_nano(rates, input_tokens, output_tokens) / NANO_PER_GBP

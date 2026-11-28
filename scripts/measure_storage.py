@@ -33,7 +33,7 @@ def fill(path: Path, rows: int) -> None:
     conn = sqlite3.connect(path)
     conn.executemany(
         "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
-        " cost_gbp, created_at) VALUES (?, 1, 1, 0, 1e-9, 1)",
+        " cost_nano, created_at) VALUES (?, 1, 1, 0, 1, 1)",
         ((f"old-{i % 1000}",) for i in range(rows)),
     )
     conn.commit()

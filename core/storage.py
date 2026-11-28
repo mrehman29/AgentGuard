@@ -4,8 +4,8 @@ import argparse
 import fcntl
 import json
 import logging
-import math
 import os
+import random
 import shutil
 import sqlite3
 import sys
@@ -17,9 +17,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
+from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings
+
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
+
+# An upgrade needs the ledger to itself. A starting process refuses after this long
+# if others keep the ledger open, and waits this long for another one's upgrade
+# or restore to end.
+UPGRADE_REFUSE_SEC = 5.0
+UPGRADE_WAIT_SEC = 120.0
 
 # One retention transaction removes at most this many entries and this many usage
 # rows, so how long it holds the write lock does not grow with the ledger.
@@ -76,17 +84,84 @@ _V2_COLUMNS = (
 
 _RATE_COLUMNS = ("input_cost_per_1m_usd", "output_cost_per_1m_usd", "usd_to_gbp")
 
-_V2_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS usage_session ON usage (session_id, cleared)",
+# Schema v3: money in whole nano-pounds, estimated and written-off spend, and
+# model blocks. The tables are rebuilt, because their money columns change type.
+_V3_TABLES = {
+    "usage": """CREATE TABLE {name} (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        candidates_tokens INTEGER NOT NULL,
+        thoughts_tokens INTEGER NOT NULL,
+        cost_nano INTEGER NOT NULL,
+        cleared INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL DEFAULT 0.0,
+        client_id TEXT DEFAULT NULL,
+        summary INTEGER NOT NULL DEFAULT 0,
+        estimated INTEGER NOT NULL DEFAULT 0,
+        written_off_at REAL
+    )""",
+    # measured_nano: the part of an unsettled amount that the provider reported.
+    "reservations": """CREATE TABLE {name} (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        amount_nano INTEGER NOT NULL,
+        expires_at REAL NOT NULL,
+        client_id TEXT DEFAULT NULL,
+        input_cost_per_1m_usd REAL,
+        output_cost_per_1m_usd REAL,
+        usd_to_gbp REAL,
+        cleared INTEGER NOT NULL DEFAULT 0,
+        provider TEXT,
+        model TEXT,
+        input_bound_tokens INTEGER,
+        output_bound_tokens INTEGER,
+        measured_nano INTEGER,
+        written_off_at REAL
+    )""",
+    "session_caps": """CREATE TABLE {name} (
+        session_id TEXT PRIMARY KEY,
+        cap_nano INTEGER NOT NULL
+    )""",
+}
+
+_MODEL_BLOCKS = """CREATE TABLE IF NOT EXISTS model_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reservation_id TEXT NOT NULL,
+    reserved_nano INTEGER NOT NULL,
+    charged_nano INTEGER NOT NULL,
+    input_bound_tokens INTEGER,
+    input_tokens INTEGER NOT NULL,
+    output_bound_tokens INTEGER,
+    output_tokens INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    cleared_at REAL
+)"""
+
+_V3_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS usage_session ON usage (session_id, cleared, estimated)",
     "CREATE INDEX IF NOT EXISTS usage_client ON usage (client_id, cleared)",
-    "CREATE INDEX IF NOT EXISTS usage_created_at ON usage (created_at)",
+    # What retention may fold. Written-off rows stay for ever, so they are left out:
+    # a prune would otherwise read all of them again in every batch.
+    "CREATE INDEX IF NOT EXISTS usage_created_at ON usage (created_at)"
+    " WHERE written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS entries_client_id ON entries (client_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS entries_created_at ON entries (created_at)",
+    "CREATE INDEX IF NOT EXISTS reservations_session ON reservations (session_id)",
     "CREATE INDEX IF NOT EXISTS reservations_client_id ON reservations (client_id)",
     "CREATE INDEX IF NOT EXISTS reservations_expires_at ON reservations (expires_at)",
     # Finds a group's summary row without reading the group's other rows.
-    "CREATE INDEX IF NOT EXISTS usage_summary ON usage (session_id, cleared, client_id)"
-    " WHERE summary = 1",
+    "CREATE INDEX IF NOT EXISTS usage_summary"
+    # (written_off_at only so that the index alone answers the search for doubles.)
+    " ON usage (session_id, cleared, client_id, estimated, written_off_at)"
+    " WHERE summary = 1 AND written_off_at IS NULL",
+    # What a write-off may mark, so that it holds the write lock only briefly.
+    "CREATE INDEX IF NOT EXISTS usage_estimated ON usage (created_at)"
+    " WHERE estimated = 1 AND written_off_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
+    " WHERE cleared_at IS NULL",
 )
 
 # What a restorable backup must hold. Version 0 and 1 are the v1.0 layout.
@@ -289,16 +364,18 @@ def _snapshot(source: sqlite3.Connection, dest: Path, *, overwrite: bool) -> Non
         _remove_sidecars(tmp)
 
 
-def _backup_before_upgrade(db_file: Path) -> Path:
-    """Copy the database to <db>.v1.bak, or to a new name if that one is taken."""
-    bak_path = db_file.with_name(f"{db_file.name}.v1.bak")
+def _backup_before_upgrade(db_file: Path, version: int) -> Path:
+    """Copy the database to <db>.v2.bak (.v1.bak for an older ledger), or to a
+    new name if that one is taken.
+    """
+    bak_path = db_file.with_name(f"{db_file.name}.v{2 if version == 2 else 1}.bak")
     # A second connection: backing up from the one holding BEGIN IMMEDIATE deadlocks.
     source = sqlite3.connect(db_file, timeout=10.0)
     try:
         try:
             _snapshot(source, bak_path, overwrite=False)
         except FileExistsError:
-            bak_path = db_file.with_name(f"{db_file.name}.v1.bak.{time.time_ns()}")
+            bak_path = bak_path.with_name(f"{bak_path.name}.{time.time_ns()}")
             _snapshot(source, bak_path, overwrite=False)
     finally:
         source.close()
@@ -314,12 +391,10 @@ def _entry_timestamp(entry_json: str) -> float:
         return 0.0
 
 
-def _add_v2_schema(conn: sqlite3.Connection) -> None:
+def _add_v2_columns(conn: sqlite3.Connection) -> None:
     for table, column, definition in _V2_COLUMNS:
         if column not in _columns(conn, table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-    for statement in _V2_INDEXES:
-        conn.execute(statement)
     _check_rate_columns(conn)
 
 
@@ -332,24 +407,109 @@ def _check_rate_columns(conn: sqlite3.Connection) -> None:
             )
 
 
+def _defined_columns(table: str) -> set[str]:
+    lines = _V3_TABLES[table].split("(", 1)[1].strip().splitlines()[:-1]
+    return {line.split()[0] for line in lines}
+
+
 def _is_current(conn: sqlite3.Connection) -> bool:
     """Nothing to change. Reads only, so a start under load needs no write lock."""
     if get_schema_version(conn) != CURRENT_SCHEMA_VERSION:
         return False
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    wanted = {statement.split()[5] for statement in _V2_INDEXES}
-    if not wanted <= names or any(c not in _columns(conn, t) for t, c, _ in _V2_COLUMNS):
+    wanted = {statement.split()[5] for statement in _V3_INDEXES} | {"model_blocks"}
+    if not wanted <= names or any(
+        not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
+    ):
         return False
     _check_rate_columns(conn)
     return True
 
 
-def migrate_database(conn: sqlite3.Connection) -> int:
-    """Migrate the database to schema v2 in a single atomic transaction.
+def _add_v3_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(_MODEL_BLOCKS)
+    for statement in _V3_INDEXES:
+        conn.execute(statement)
 
-    Before altering an existing ledger, copies it to <db>.v1.bak (mode 0600),
-    or to a new name if that exists. Refuses user_version > CURRENT_SCHEMA_VERSION.
-    Existing rows get no client: client names are never read out of old keys.
+
+def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
+    """Replace table with its v3 form. A column not in expressions is copied if the
+    old table has it, and otherwise takes its default.
+    """
+    old = _columns(conn, table)
+    sequence = None
+    if _table_exists(conn, "sqlite_sequence"):
+        sequence = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)
+        ).fetchone()
+    new = f"{table}_v3"
+    conn.execute(_V3_TABLES[table].format(name=new))
+    wanted = {name: expressions.get(name, name) for name in _columns(conn, new)
+              if name in expressions or name in old}
+    conn.execute(
+        f"INSERT INTO {new} ({', '.join(wanted)}) SELECT {', '.join(wanted.values())} FROM {table}"
+    )
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {new} RENAME TO {table}")
+    if sequence is not None:
+        # Ids of deleted rows are not used again.
+        conn.execute("DELETE FROM sqlite_sequence WHERE name IN (?, ?)", (table, new))
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, sequence[0]))
+
+
+def _upgrade_to_v3(conn: sqlite3.Connection, now: float) -> tuple[int, int]:
+    """Rebuild the money tables. Returns the count and nano-pound sum of the
+    reservations that had already expired.
+    """
+    # Spend and reservations round up, caps down: at most 1 nano-pound a row.
+    conn.create_function("nano_up", 1, lambda value: amount_nano(value, up=True))
+    conn.create_function("nano_down", 1, lambda value: amount_nano(value, up=False))
+    _rebuild(conn, "usage", {"cost_nano": "nano_up(cost_gbp)"})
+    # A reservation that expired before the upgrade now counts as spend, but only
+    # against the global cap: nothing says whether its session was reset since.
+    expired = f"expires_at <= {float(now)!r}"
+    _rebuild(conn, "reservations", {"amount_nano": "nano_up(amount_gbp)", "cleared": expired})
+    _rebuild(conn, "session_caps", {"cap_nano": "nano_down(cap_gbp)"})
+    _add_v3_indexes(conn)
+    return conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_nano), 0) FROM reservations WHERE cleared = 1"
+    ).fetchone()
+
+
+def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> None:
+    if not count:
+        return
+    logger.warning(
+        "%d reservations had expired before the upgrade; their %.9f GBP now counts as"
+        " estimated spend against the global cap only",
+        count, total_nano / NANO_PER_GBP,
+    )
+    try:
+        cap = get_settings().global_budget_cap_gbp
+    except ConfigError:
+        return
+    (spent,) = conn.execute(
+        "SELECT COALESCE(SUM(cost_nano), 0) + (SELECT COALESCE(SUM(amount_nano), 0)"
+        " FROM reservations WHERE expires_at <= ?) FROM usage",
+        (time.time(),),
+    ).fetchone()
+    if spent >= amount_nano(cap, up=False):
+        logger.warning(
+            "the global cap is closed after the upgrade: check the provider's bill, then"
+            " see 'python -m core.storage estimated'"
+        )
+
+
+def migrate_database(conn: sqlite3.Connection) -> int:
+    """Migrate the database to schema v3 in a single atomic transaction.
+
+    Before altering an existing ledger, copies it to <db>.v2.bak or <db>.v1.bak
+    (mode 0600), or to a new name if that exists. Refuses
+    user_version > CURRENT_SCHEMA_VERSION. Existing rows get no client: client
+    names are never read out of old keys.
+
+    The caller must hold the ledger's lock exclusively if the ledger is older
+    (open_current_ledger does).
     """
     if _is_current(conn):
         return CURRENT_SCHEMA_VERSION
@@ -361,22 +521,24 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             )
 
         if version == CURRENT_SCHEMA_VERSION:
-            _add_v2_schema(conn)  # no change unless something is missing
+            _add_v3_indexes(conn)  # no change unless something is missing
+            _check_rate_columns(conn)
             return version
 
         db_file = _get_db_file_path(conn)
         if db_file and any(_table_exists(conn, t) for t in ("usage", "reservations", "entries")):
-            _backup_before_upgrade(db_file)
+            _backup_before_upgrade(db_file, version)
 
         for statement in _V1_SCHEMA:
             conn.execute(statement)
-        _add_v2_schema(conn)
+        _add_v2_columns(conn)
 
-        rows = conn.execute("SELECT id, entry FROM entries WHERE created_at = 0.0").fetchall()
-        conn.executemany(
-            "UPDATE entries SET created_at = ? WHERE id = ?",
-            [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
-        )
+        if version < 2:
+            rows = conn.execute("SELECT id, entry FROM entries WHERE created_at = 0.0").fetchall()
+            conn.executemany(
+                "UPDATE entries SET created_at = ? WHERE id = ?",
+                [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
+            )
 
         conn.execute(
             """CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -386,31 +548,117 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             )"""
         )
         now = time.time()
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
-            " VALUES (1, ?, 'Baseline v1.0 schema')",
-            (now,),
+        expired = _upgrade_to_v3(conn, now)
+        applied = (
+            (1, "Baseline v1.0 schema"),
+            (2, "Schema v2: client accounting, timestamps, rate storage"),
+            (3, "Schema v3: integer money, estimated spend, model blocks"),
         )
-        conn.execute(
+        conn.executemany(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
-            " VALUES (2, ?, 'Schema v2: client accounting, timestamps, rate storage')",
-            (now,),
+            " VALUES (?, ?, ?)",
+            [(number, now, text) for number, text in applied if number > version],
         )
-        conn.execute("PRAGMA user_version = 2")
+        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+    _report_expired(conn, *expired)
     return CURRENT_SCHEMA_VERSION
 
 
-# A summary group is (session_id, client_id, cleared). Rows below are
-# (id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_gbp).
+def _peek_version(db_path: Path) -> int | None:
+    """The schema version, or None while another process keeps the database shut."""
+    try:
+        conn = sqlite3.connect(db_path, timeout=0.1)
+        try:
+            return get_schema_version(conn)
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return None
+
+
+def _try_lock(db_path: Path, *, exclusive: bool) -> int | None:
+    try:
+        return acquire_ledger_lock(db_path, exclusive=exclusive)
+    except LedgerInUse:
+        return None
+
+
+def prepare_database(db_path: Path | str) -> None:
+    """Switch to WAL and migrate. See migrate_database for the lock needed."""
+    # Switching to WAL can report "locked" at once, ignoring busy_timeout,
+    # when two processes open a new database together.
+    deadline = time.monotonic() + 5.0
+    while True:
+        conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            migrate_database(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+        finally:
+            conn.close()
+
+
+def open_current_ledger(db_path: Path | str, *, timeout: float = 5.0) -> int:
+    """The shared lock on a ledger of this version, upgrading an older one first.
+
+    An upgrade is made under the exclusive lock: a process still using the old
+    tables could lose a billed call. Raises LedgerInUse if one stays open.
+    Processes older than the lock itself cannot be detected.
+    """
+    path = Path(db_path)
+    deadline = time.monotonic() + UPGRADE_WAIT_SEC
+    held_since = None  # since when others have had an old ledger open
+    while True:
+        version = _peek_version(path)
+        if version is not None and version >= CURRENT_SCHEMA_VERSION:
+            fd = acquire_ledger_lock(path, timeout=timeout)
+            version = _peek_version(path)
+            if version is not None and version >= CURRENT_SCHEMA_VERSION:
+                return fd
+            os.close(fd)  # restored to an older one meanwhile
+        elif (fd := _try_lock(path, exclusive=True)) is not None:
+            try:
+                prepare_database(path)
+            finally:
+                os.close(fd)
+            continue
+        elif (fd := _try_lock(path, exclusive=False)) is not None:
+            os.close(fd)
+            # Another start may just have upgraded it: look again before refusing.
+            version = _peek_version(path)
+            if version is not None and version >= CURRENT_SCHEMA_VERSION:
+                continue
+            held_since = held_since or time.monotonic()
+            if time.monotonic() - held_since >= UPGRADE_REFUSE_SEC:
+                raise LedgerInUse(
+                    "The ledger must be upgraded, but a running process has it open."
+                    f" Stop every AgentGuard process, then start again: {path}"
+                )
+        else:  # another start is upgrading it, or a restore is running
+            held_since = None
+        if time.monotonic() >= deadline:
+            raise LedgerInUse(f"Gave up waiting for the ledger to be upgraded: {path}")
+        # Uneven, so that processes started together do not keep meeting.
+        time.sleep(random.uniform(0.02, 0.06))
+
+
+# A summary group is (session_id, client_id, cleared, estimated): measured and
+# estimated spend are never added together, and written-off rows are never folded.
+# Rows below are (id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano).
 
 
 def _summary_rows(conn: sqlite3.Connection, group: tuple, limit: int) -> list[tuple]:
-    session_id, client_id, cleared = group
+    session_id, client_id, cleared, estimated = group
     return conn.execute(
-        "SELECT id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_gbp"
+        "SELECT id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano"
         " FROM usage INDEXED BY usage_summary"
-        " WHERE summary = 1 AND session_id = ? AND client_id IS ? AND cleared = ? LIMIT ?",
-        (session_id, client_id, cleared, limit),
+        " WHERE summary = 1 AND written_off_at IS NULL AND session_id = ? AND client_id IS ?"
+        " AND cleared = ? AND estimated = ? LIMIT ?",
+        (session_id, client_id, cleared, estimated, limit),
     ).fetchall()
 
 
@@ -429,36 +677,36 @@ def _fold(
     transaction.
     """
     parts = summaries + rows
-    _, prompt, candidates, thoughts, cost = zip(*parts)
-    totals = (sum(prompt), sum(candidates), sum(thoughts), math.fsum(cost))
+    _, *columns = zip(*parts)
+    totals = tuple(sum(column) for column in columns)
     if summaries:
         conn.execute(
             "UPDATE usage SET prompt_tokens = ?, candidates_tokens = ?, thoughts_tokens = ?,"
-            " cost_gbp = ? WHERE id = ?",
+            " cost_nano = ? WHERE id = ?",
             (*totals, summaries[0][0]),
         )
         return [part[0] for part in parts[1:]]
-    session_id, client_id, cleared = group
     conn.execute(
-        "INSERT INTO usage (session_id, client_id, cleared, prompt_tokens, candidates_tokens,"
-        " thoughts_tokens, cost_gbp, created_at, summary) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, 1)",
-        (session_id, client_id, cleared, *totals),
+        "INSERT INTO usage (session_id, client_id, cleared, estimated, prompt_tokens,"
+        " candidates_tokens, thoughts_tokens, cost_nano, created_at, summary)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 1)",
+        (*group, *totals),
     )
     return [part[0] for part in parts]
 
 
-def _prune_usage_batch(conn: sqlite3.Connection, cutoff: float, limit: int) -> list[float]:
+def _prune_usage_batch(conn: sqlite3.Connection, cutoff: float, limit: int) -> list[int]:
     """Move up to limit old usage rows into their summaries. Returns their costs."""
     found = conn.execute(
-        "SELECT session_id, client_id, cleared, id, prompt_tokens, candidates_tokens,"
-        " thoughts_tokens, cost_gbp FROM usage INDEXED BY usage_created_at"
-        " WHERE created_at > 0 AND created_at < ? AND summary = 0"
+        "SELECT session_id, client_id, cleared, estimated, id, prompt_tokens,"
+        " candidates_tokens, thoughts_tokens, cost_nano FROM usage INDEXED BY usage_created_at"
+        " WHERE written_off_at IS NULL AND created_at > 0 AND created_at < ? AND summary = 0"
         " ORDER BY created_at LIMIT ?",
         (cutoff, limit),
     ).fetchall()
     groups: dict[tuple, list[tuple]] = {}
     for row in found:
-        groups.setdefault(row[:3], []).append(row[3:])
+        groups.setdefault(row[:4], []).append(row[4:])
     counted: list[int] = []
     for group, rows in groups.items():
         counted += _fold(conn, group, _summary_rows(conn, group, 1), rows)
@@ -470,8 +718,9 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
     """Leave one summary per group. A reset can bring two summaries into one group."""
     # Read without the write lock: this looks at every summary.
     groups = conn.execute(
-        "SELECT session_id, client_id, cleared FROM usage INDEXED BY usage_summary"
-        " WHERE summary = 1 GROUP BY session_id, cleared, client_id HAVING COUNT(*) > 1"
+        "SELECT session_id, client_id, cleared, estimated FROM usage INDEXED BY usage_summary"
+        " WHERE summary = 1 AND written_off_at IS NULL"
+        " GROUP BY session_id, cleared, client_id, estimated HAVING COUNT(*) > 1"
     ).fetchall()
     while groups:
         _let_writers_in(stop)
@@ -522,8 +771,8 @@ def apply_retention(
 ) -> RetentionStats:
     """Prune entries and usage older than retention_days.
 
-    Pruned usage is added to one summary row per (session_id, client_id, cleared),
-    with created_at = 0. Other rows with created_at = 0 (legacy v1) are never
+    Pruned usage is added to one summary row per (session_id, client_id, cleared,
+    estimated), with created_at = 0. Written-off rows are left as they are. Other rows with created_at = 0 (legacy v1) are never
     deleted, and neither is any reservation: an expired one can still be committed
     by a late call.
 
@@ -543,7 +792,7 @@ def apply_retention(
 def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event) -> RetentionStats:
     cutoff = time.time() - (retention_days * 86400)
     entries_pruned = usage_pruned = 0
-    cost_archived_gbp = 0.0
+    cost_archived_nano = 0
 
     while _begin_retention(conn, stop):
         limit = RETENTION_BATCH_ROWS
@@ -557,7 +806,7 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
         # Counted only once committed.
         entries_pruned += entries
         usage_pruned += len(costs)
-        cost_archived_gbp += math.fsum(costs)
+        cost_archived_nano += sum(costs)
         if entries < limit and len(costs) < limit:
             break
         _let_writers_in(stop)
@@ -568,7 +817,7 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
     return RetentionStats(
         entries_pruned=entries_pruned,
         usage_pruned=usage_pruned,
-        cost_archived_gbp=cost_archived_gbp,
+        cost_archived_gbp=cost_archived_nano / NANO_PER_GBP,
     )
 
 
@@ -612,15 +861,19 @@ def _verify_backup(backup: Path) -> None:
             raise ValueError(f"Backup file failed integrity check: {row}")
 
         version = get_schema_version(conn)
-        if version not in (0, 1, 2):
+        if version not in range(CURRENT_SCHEMA_VERSION + 1):
             raise ValueError(f"Unsupported backup schema version: {version}")
 
-        for table, base in _BASE_COLUMNS.items():
+        tables = dict(_BASE_COLUMNS)
+        if version == 3:
+            tables |= {table: _defined_columns(table) for table in _V3_TABLES}
+            tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
+        for table, base in tables.items():
             if not _table_exists(conn, table):
                 raise ValueError(f"Backup file missing required table: {table}")
             required = set(base)
             if version == 2:
-                # summary is added on the next start if it is absent.
+                # summary is added by the upgrade if it is absent.
                 required |= {c for t, c, _ in _V2_COLUMNS if t == table and c != "summary"}
             missing = required - _columns(conn, table)
             if missing:
@@ -675,7 +928,7 @@ def restore_database(
 
     Checks:
     - Backup exists, passes PRAGMA integrity_check and has the required tables and
-      columns, with user_version in (0, 1, 2).
+      columns for its version, with user_version in (0, 1, 2, 3).
     - If target exists, requires force=True.
     - No process holds the ledger's lock file and no SQLite connection holds the
       database; both stay locked until the restore ends.
@@ -775,15 +1028,13 @@ def main() -> None:
 
     try:
         if args.command in ("migrate", "prune"):
-            from core.config import get_settings
-
             settings = None
             if args.db is None or (args.command == "prune" and args.days is None):
                 settings = get_settings()
             db_path = Path(args.db) if args.db else settings.sqlite_db_path
-            if not db_path.is_file():
-                raise FileNotFoundError(f"Database does not exist: {db_path}")
-            with ledger_lock(db_path, timeout=10.0):
+            _open_ledger(db_path).close()  # refused before anything is changed
+            fd = open_current_ledger(db_path, timeout=10.0)
+            try:
                 conn = _open_ledger(db_path)
                 try:
                     version = migrate_database(conn)
@@ -801,6 +1052,8 @@ def main() -> None:
                             )
                 finally:
                     conn.close()
+            finally:
+                os.close(fd)
 
         elif args.command == "backup":
             dest = backup_database(args.src, args.dest)
