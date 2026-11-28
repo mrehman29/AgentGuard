@@ -42,8 +42,11 @@ class Model:
         self.calls = []
         self.delay = 0.0
 
-    def classify_overhead_tokens(self, schema):
-        return 0
+    def classify_input_bound(self, system, payload, schema):
+        return 610 + len(payload.encode())
+
+    def agent_input_bound(self, system, prompt, tools):
+        return 610
 
     async def classify(self, system, payload, schema):
         self.calls.append("classify")

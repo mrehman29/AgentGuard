@@ -1,6 +1,7 @@
 """AgentGuard web application and API (PLAN.md sections 2, 5, 9, C.1, C.2)."""
 
 import asyncio
+import logging
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -16,12 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.agent_loop import MAX_PROMPT_CHARS, run_agent_workflow
+from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import mcp
 from core import budget_store
 from core.config import PROJECT_ROOT, get_settings
 from core.schemas import BudgetStatus, LedgerEntry, RunEvent
 from sandbox import PROVIDERS, get_sandbox_provider
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
@@ -74,6 +77,8 @@ _mcp_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()  # a bad setting stops the server here, with its name
+    if warning := preset3_warning(settings):
+        logger.warning("%s", warning)
     # Opens and migrates the ledger off the loop. A failure stops the server.
     await asyncio.get_running_loop().run_in_executor(None, budget_store.get_tracker)
     try:

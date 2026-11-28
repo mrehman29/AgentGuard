@@ -5,6 +5,7 @@ this provider. No real model is called, and nothing leaves this machine.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -15,7 +16,7 @@ import pytest
 from dotenv import dotenv_values
 from starlette.testclient import TestClient
 
-from app import mcp_server
+from app import agent_loop, mcp_server
 from app.main import app
 from core import budget_store, guard_core
 from core.config import PROJECT_ROOT, ConfigError, get_settings
@@ -59,6 +60,27 @@ def local(monkeypatch, server):
         api_key=KEY, input_cost_per_1m_usd=1, output_cost_per_1m_usd=2,
     )
     return server
+
+
+def classifier_bound(allowance=None) -> int:
+    """The input bound of the guarded sum run_guarded() makes."""
+    model = get_settings().classifier
+    if allowance is not None:
+        model = dataclasses.replace(model, reserve_input_tokens=allowance)
+    payload = guard_core.classifier_payload("execute_python", {"code": "1"})
+    return get_provider(model).classify_input_bound(
+        guard_core.SYSTEM_INSTRUCTION, payload, OwaspVerdict
+    )
+
+
+def agent_bound(allowance=None) -> int:
+    """The input bound of the agent turn run_agent() makes."""
+    model = get_settings().agent
+    if allowance is not None:
+        model = dataclasses.replace(model, reserve_input_tokens=allowance)
+    return get_provider(model).agent_input_bound(
+        agent_loop.SYSTEM_INSTRUCTION, "do it", [agent_loop.EXECUTE_PYTHON]
+    )
 
 
 def message(content=None, finish="stop", usage=None, **extra) -> dict:
@@ -106,8 +128,11 @@ async def test_classification_request_in_json_schema_mode(local):
     assert request.headers["Authorization"] == f"Bearer {KEY}"
     assert request.headers["Accept-Encoding"] == "identity"
     assert "Gemini" not in json.dumps(request.body)
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
-    assert added == len(json.dumps(schema, separators=(",", ":")).encode())
+    sent = {"name": "OwaspVerdict", "strict": True, "schema": schema}
+    bound = get_provider(get_settings().classifier).classify_input_bound(
+        "rules", "data", OwaspVerdict
+    )
+    assert bound == 610 + len("rules") + len("data") + len(json.dumps(sent, separators=(",", ":")))
 
 
 async def test_classification_request_in_json_object_mode(local, monkeypatch):
@@ -138,8 +163,10 @@ async def test_classification_request_in_json_object_mode(local, monkeypatch):
     assert '"additionalProperties":false' in system
     example = json.loads(system.split("Example JSON:\n")[1])
     assert OwaspVerdict.model_validate(example).decision is Decision.FLAG
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
-    assert added == len(system.encode()) - len("rules")
+    bound = get_provider(get_settings().classifier).classify_input_bound(
+        "rules", "data", OwaspVerdict
+    )
+    assert bound == 610 + len(system.encode()) + len("data")
 
 
 @pytest.mark.parametrize("effort", [None, "none"])
@@ -217,10 +244,8 @@ async def test_each_role_uses_its_own_provider_and_model(
             )
     assert result.guard.cost_gbp == pytest.approx(140 * 1 / 1_000_000 * 0.8)
     assert agent_entries() == [("OK", pytest.approx(140 * 10 / 1_000_000 * 0.8))]
-    payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
     assert estimates == pytest.approx(
-        [(610 + len(payload) + added + 512) / 1_000_000 * 0.8, (610 + 512) * 10 / 1_000_000 * 0.8]
+        [(classifier_bound() + 512) / 1_000_000 * 0.8, (agent_bound() + 512) * 10 / 1_000_000 * 0.8]
     )
 
 
@@ -642,12 +667,12 @@ async def test_each_role_reserves_its_own_input_size(local, sandbox, monkeypatch
     )
     await run_guarded()
     await run_agent(monkeypatch)
-    payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
+    assert classifier_bound() - classifier_bound(allowance=0) == 1000
+    assert agent_bound() - agent_bound(allowance=0) == 3000
     assert estimates == pytest.approx(
         [
-            (1000 + len(payload) + added + 512 * 2) / 1_000_000 * 0.8,
-            (3000 + 512 * 2) / 1_000_000 * 0.8,
+            (classifier_bound() + 512 * 2) / 1_000_000 * 0.8,
+            (agent_bound() + 512 * 2) / 1_000_000 * 0.8,
         ]
     )
     assert local.requests == []

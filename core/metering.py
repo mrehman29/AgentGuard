@@ -1,4 +1,5 @@
-"""Settlement of a model call: what is recorded for it, however it ends.
+"""What a model call may cost before it is made, and what is recorded for it,
+however it ends.
 
 Once the provider has been entered, the reservation is never released unless the
 provider proves that nothing is billable.
@@ -6,6 +7,7 @@ provider proves that nothing is billable.
 
 import asyncio
 import logging
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -18,6 +20,15 @@ from core.schemas import BudgetStatus, CommitCancelled, CommitResult, ModelRates
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+def text_bound(text: str) -> int:
+    """At most how many input tokens a model counts for text.
+
+    It rests on one premise: a token covers at least one byte of the text the
+    tokenizer sees. A normalising tokenizer may first expand a character to many.
+    """
+    return max(len(text.encode()), len(unicodedata.normalize("NFKD", text).encode()))
 
 
 @dataclass(frozen=True)

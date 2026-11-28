@@ -327,6 +327,11 @@ def _parse_verdict(reply: ModelReply) -> OwaspVerdict:
     return verdict
 
 
+def classifier_payload(tool_name: str, args: dict) -> str:
+    """The user message the classifier is sent."""
+    return json.dumps({"tool_name": tool_name, "args": args}, ensure_ascii=False)
+
+
 def _budget_block(reason: str, gates_passed: list[Stage], start: float) -> GuardEvaluation:
     return GuardEvaluation(
         decision=Decision.BLOCK,
@@ -376,15 +381,9 @@ async def _classify(
         if not model.api_key and not model.no_api_key:
             return fail("Guard error: no model API key is configured.")
         rates = settings.rates_for(model)
-        payload = json.dumps({"tool_name": tool_name, "args": args}, ensure_ascii=False)
+        payload = classifier_payload(tool_name, args)
         provider = get_provider(model)
-        # The configured size covers the instructions. A token is at least one
-        # byte, so byte counts bound the payload and what the provider adds.
-        input_tokens = (
-            model.reserve_input_tokens
-            + len(payload.encode())
-            + provider.classify_overhead_tokens(OwaspVerdict)
-        )
+        input_tokens = provider.classify_input_bound(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
         estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
         tracker = budget_store.get_tracker()
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * model.timeout_sec
