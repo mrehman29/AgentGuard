@@ -10,7 +10,7 @@ import pytest
 
 from app import agent_loop
 from app.main import reset_budget
-from core import budget_store, guard_core, pipeline
+from core import auth, budget_store, guard_core, pipeline
 from core.config import get_settings, token_cost_gbp
 from core.providers import ModelReply
 from core.schemas import CommitCancelled, Decision, LedgerEntry, SandboxResult
@@ -492,7 +492,8 @@ async def test_a_real_lock_timeout_blocks_and_runs_nothing(
 
 async def test_cancelled_budget_reset_is_still_recorded(tracker, monkeypatch):
     class Request:
-        headers = {"x-requested-with": "AgentGuard"}
+        # What AuthMiddleware sets for a local caller.
+        scope = {auth.PRINCIPAL_SCOPE_KEY: auth.LOCAL}
 
     gate = Gate(monkeypatch, tracker, "reset")
     task = asyncio.create_task(reset_budget("s", Request()))

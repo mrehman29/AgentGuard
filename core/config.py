@@ -71,6 +71,9 @@ class Settings:
     preset3_max_steps: int
     ledger_retention_days: int = 0
     client_budget_cap_gbp: float = 0.10
+    auth_mode: str = "required"
+    auth_db_path: Path = PROJECT_ROOT / "data" / "auth.db"
+    console_session_hours: float = 12.0
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -309,9 +312,18 @@ def get_settings() -> Settings:
     )
     classifier = _model("CLASSIFIER", gemini)
 
-    db_path = Path(_text("SQLITE_DB_PATH", "data/guard_state.db"))
-    if not db_path.is_absolute():
-        db_path = PROJECT_ROOT / db_path
+    def _path(name: str, default: str) -> Path:
+        path = Path(_text(name, default))
+        return path if path.is_absolute() else PROJECT_ROOT / path
+
+    db_path = _path("SQLITE_DB_PATH", "data/guard_state.db")
+    auth_mode = _text("AUTH_MODE", "required")
+    # Exact values only: anything else must not turn authentication off.
+    if auth_mode not in ("required", "disabled"):
+        raise ConfigError("AUTH_MODE must be required or disabled")
+    auth_db_path = _path("AUTH_DB_PATH", "data/auth.db")
+    if auth_db_path.resolve() == db_path.resolve():
+        raise ConfigError("AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH")
     return Settings(
         classifier=classifier,
         agent=_model("AGENT", classifier),
@@ -327,6 +339,9 @@ def get_settings() -> Settings:
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
         client_budget_cap_gbp=_number("CLIENT_BUDGET_CAP_GBP", 0.10, allow_zero=True),
+        auth_mode=auth_mode,
+        auth_db_path=auth_db_path,
+        console_session_hours=_number("CONSOLE_SESSION_HOURS", 12.0),
     )
 
 

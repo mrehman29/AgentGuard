@@ -7,6 +7,7 @@ provider adds a fake of its API to FAKES.
 import ast
 import asyncio
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ import httpx2
 import pytest
 from dotenv import dotenv_values
 from google.genai import errors, types
-from starlette.testclient import TestClient
+from starlette import testclient
 
 import core.config
 from app import agent_loop
@@ -57,6 +58,9 @@ TOOL = ToolSpec(
 )
 # 100 input, 40 output of which 15 are reasoning.
 USAGE = TokenUsage(prompt_tokens=100, candidates_tokens=25, thoughts_tokens=15)
+
+# With authentication disabled only direct loopback peers are served.
+TestClient = functools.partial(testclient.TestClient, client=("127.0.0.1", 50000))
 
 
 class FakeGemini:
