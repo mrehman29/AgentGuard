@@ -108,14 +108,17 @@ def test_release_frees_the_headroom(tracker):
     assert hold(tracker, "demo", 0.001) is not None
 
 
-def test_abandoned_reservation_expires(tracker, monkeypatch):
+def test_an_abandoned_reservation_expires_into_estimated_spend(tracker, monkeypatch):
     tracker.set_session_cap("demo", 0.001)
     reservation = hold(tracker, "demo", 0.001)
     later = budget_store.time.time() + 61
     monkeypatch.setattr(budget_store.time, "time", lambda: later)
-    assert tracker.check_budget("demo").reserved_gbp == 0
-    assert hold(tracker, "demo", 0.001) is not None
-    assert tracker.commit(reservation, USAGE).cost_gbp > 0  # a late call is still charged
+    status = tracker.check_budget("demo")
+    assert (status.reserved_gbp, status.spent_gbp, status.estimated_gbp) == (0, 0.001, 0.001)
+    assert hold(tracker, "demo", 0.000001) is None
+    late = tracker.commit(reservation, USAGE)  # a late call replaces the estimate
+    assert late.cost_gbp > 0 and late.budget.spent_gbp == late.cost_gbp
+    assert late.budget.estimated_gbp == 0 and hold(tracker, "demo", 0.000001) is not None
 
 
 def test_cap_can_only_be_lowered(tracker):
@@ -596,12 +599,13 @@ async def test_bad_output_blocks_and_is_still_charged(model, tracker, response):
         {"error": RuntimeError("secret detail")},
     ],
 )
-async def test_model_failure_blocks_and_releases(model, tracker, setup):
+async def test_model_failure_blocks_and_charges_the_reservation(model, tracker, setup):
     vars(model).update(setup)
     result = await guard_core.evaluate_action(*SAFE_CALL, "demo")
     assert_error_block(result)
     assert "secret detail" not in result.reason
-    assert tracker.check_budget("demo").spent_gbp == 0
+    assert result.cost_estimated
+    assert tracker.check_budget("demo").spent_gbp == result.cost_gbp > actual_cost()
     assert_nothing_reserved()
 
 
@@ -615,20 +619,24 @@ async def test_timeout_blocks_and_releases(model, monkeypatch):
 
 
 @pytest.mark.parametrize("record", [True, False])
-async def test_cancellation_releases_and_records_once(model, tracker, record):
+async def test_cancellation_charges_and_records_once(model, tracker, record):
     model.delay = 10
     task = asyncio.create_task(
         guard_core.evaluate_action(*SAFE_CALL, "demo", label="check", record=record)
     )
     while not model.calls:
         await asyncio.sleep(0.01)
-    assert tracker.check_budget("demo").reserved_gbp > 0
+    held = tracker.check_budget("demo").reserved_gbp
+    assert held > 0
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert_nothing_reserved()
-    expected = [("check", "BLOCK error", 0)] if record else []
-    assert [(e.label, e.outcome, e.cost_gbp) for e in tracker.recent_entries()] == expected
+    assert tracker.check_budget("demo").estimated_gbp == held
+    expected = [("check", "BLOCK error", held, True)] if record else []
+    assert [
+        (e.label, e.outcome, e.cost_gbp, e.estimated) for e in tracker.recent_entries()
+    ] == expected
 
 
 async def test_cancellation_survives_a_ledger_failure(model, tracker, monkeypatch):
@@ -693,10 +701,13 @@ async def test_failed_commit_is_retried_once(model, tracker, monkeypatch, failur
     result = await guard_core.evaluate_action(*SAFE_CALL, "demo")
     assert (result.decision is Decision.ALLOW) is allowed
     assert len(attempts) == 2 and len(model.calls) == 1
-    spent = actual_cost() if allowed else 0
-    assert result.cost_gbp == pytest.approx(spent)
-    assert tracker.check_budget("demo").spent_gbp == pytest.approx(spent)
-    assert_nothing_reserved()
+    status = tracker.check_budget("demo")
+    if allowed:
+        assert result.cost_gbp == status.spent_gbp == pytest.approx(actual_cost())
+        assert_nothing_reserved()
+    else:  # the reservation stays and counts
+        assert result.cost_estimated and result.cost_gbp == status.reserved_gbp > actual_cost()
+        assert status.spent_gbp == 0
 
 
 async def test_api_error_logs_code_and_status_only(model, caplog):

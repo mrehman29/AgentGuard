@@ -1,12 +1,14 @@
 """Budget ledger (Track A): SQLite, shared by every process on the same database.
 
-Spend is reserved before a model call, then committed with the actual usage or
-released. Signatures, including get_tracker(), are frozen.
+Spend is reserved before a model call, then committed with the actual usage,
+charged as an estimate if the outcome is unknown, or released if nothing can be
+billed. Signatures, including get_tracker(), are frozen.
 """
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 import logging
 import math
@@ -51,8 +53,8 @@ T = TypeVar("T")
 BUSY_TIMEOUT_MS = 5000
 # Far above any real count, and small enough to be stored and added up.
 MAX_STORED_TOKENS = 10**15
-# A reservation left by a process that died stops counting after this many
-# of the longer model timeouts. It can still be committed if its call finishes late.
+# A reservation left by a process that died is counted as estimated spend after this
+# many of the longer model timeouts. It can still be committed if its call finishes late.
 RESERVATION_TTL_TIMEOUTS = 12
 
 
@@ -79,6 +81,140 @@ def to_nano(val: float) -> int:
 def _check_amount(value: float) -> None:
     if not math.isfinite(value) or value < 0:
         raise ValueError("amount must be a finite number, zero or more")
+
+
+@dataclass(frozen=True)
+class _Reservation:
+    """One reservation row."""
+
+    id: str
+    session_id: str
+    client_id: str | None
+    amount: int
+    rates: ModelRates | None  # None: made before schema v2
+    cleared: int
+    written_off_at: float | None
+    measured: int | None
+
+
+def _find(db: sqlite3.Connection, reservation_id: str) -> _Reservation | None:
+    row = db.execute(
+        "SELECT session_id, client_id, amount_nano, input_cost_per_1m_usd,"
+        " output_cost_per_1m_usd, usd_to_gbp, provider, model, cleared, written_off_at,"
+        " measured_nano FROM reservations WHERE id = ?",
+        (reservation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    session_id, client_id, amount, in_usd, out_usd, usd_gbp, provider, model, *rest = row
+    rates = None
+    if (in_usd, out_usd, usd_gbp) != (None, None, None):
+        rates = ModelRates(
+            provider=provider or "",
+            model=model or "",
+            input_cost_per_1m_usd=in_usd,
+            output_cost_per_1m_usd=out_usd,
+            usd_to_gbp=usd_gbp,
+            # Not stored: reserve only takes zero rates from a free model.
+            free=in_usd == 0 and out_usd == 0,
+        )
+    return _Reservation(reservation_id, session_id, client_id, amount, rates, *rest)
+
+
+def _insert_usage(
+    db: sqlite3.Connection,
+    held: _Reservation,
+    cost: int,
+    *,
+    estimated: bool = False,
+    usage: TokenUsage | None = None,
+    written_off_at: float | None = None,
+) -> None:
+    """One usage row for a settled reservation. It stays cleared if that was, and
+    an estimate stays written off. Estimated rows hold no tokens.
+    """
+    counts = (0, 0, 0)
+    if usage is not None:
+        counts = tuple(
+            min(count, MAX_STORED_TOKENS)
+            for count in (usage.prompt_tokens, usage.candidates_tokens, usage.thoughts_tokens)
+        )
+    if estimated and written_off_at is None:
+        written_off_at = held.written_off_at
+    db.execute(
+        "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens,"
+        " thoughts_tokens, cost_nano, cleared, created_at, estimated, written_off_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (held.session_id, held.client_id, *counts, cost, held.cleared, time.time(),
+         int(estimated), written_off_at),
+    )
+
+
+def _keep_written_off(db: sqlite3.Connection, held: _Reservation) -> None:
+    """The record of a written-off amount outlives its reservation."""
+    amount = held.amount - (held.measured or 0)
+    if held.written_off_at is not None and amount > 0:
+        _insert_usage(db, held, amount, estimated=True)
+
+
+@dataclass(frozen=True)
+class _Totals:
+    """What counts against one cap, in nano-pounds."""
+
+    spent: int  # measured and estimated, including expired reservations
+    estimated: int  # the estimated part of spent
+    reserved: int  # live reservations
+    tokens: tuple[int, int, int]
+
+
+def _totals(db: sqlite3.Connection, now: float, column: str | None, value: str = "") -> _Totals:
+    """The totals of a session or a client; without a column, of the whole ledger.
+
+    Cleared spend counts only in the whole ledger. A reservation is live or, once
+    expired, spend: never neither, as now is the same throughout.
+    """
+    where, uncleared, args = "", "", ()
+    if column is not None:
+        where, uncleared, args = f" WHERE {column} = ?", " AND cleared = 0", (value,)
+    prompt, candidates, thoughts, spent, estimated = db.execute(
+        "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
+        " COALESCE(SUM(thoughts_tokens), 0),"
+        " COALESCE(SUM(cost_nano) FILTER (WHERE written_off_at IS NULL), 0),"
+        " COALESCE(SUM(cost_nano) FILTER (WHERE estimated = 1 AND written_off_at IS NULL), 0)"
+        f" FROM usage{where}{uncleared}",
+        args,
+    ).fetchone()
+    expired = f"expires_at <= ?{uncleared}"
+    reserved, measured, unsettled = db.execute(
+        "SELECT COALESCE(SUM(amount_nano) FILTER (WHERE expires_at > ?), 0),"
+        f" COALESCE(SUM(measured_nano) FILTER (WHERE {expired}), 0),"
+        " COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0))"
+        f" FILTER (WHERE {expired} AND written_off_at IS NULL), 0)"
+        f" FROM reservations{where}",
+        (now, now, now, *args),
+    ).fetchone()
+    return _Totals(
+        spent + measured + unsettled, estimated + unsettled, reserved,
+        (prompt, candidates, thoughts),
+    )
+
+
+@dataclass(frozen=True)
+class _Position:
+    """A session's totals and caps, and those it shares."""
+
+    session: _Totals
+    session_cap: int
+    ledger: _Totals
+    global_cap: int
+    client: _Totals | None
+    client_cap: int | None
+
+    def limits(self) -> list[tuple[str, _Totals, int]]:
+        found = [("session", self.session, self.session_cap)]
+        if self.client is not None:
+            found.append(("client", self.client, self.client_cap))
+        return [*found, ("global", self.ledger, self.global_cap)]
 
 
 async def _wait_out(
@@ -140,57 +276,45 @@ class SessionBudgetTracker:
         finally:
             connection.close()  # rolls back anything not committed
 
-    def _status(self, db: sqlite3.Connection, session_key_str: str) -> BudgetStatus:
+    def _position(
+        self, db: sqlite3.Connection, session_key_str: str, now: float
+    ) -> _Position:
+        """now is this transaction's one reading of the clock."""
         settings = get_settings()
         client_id, _ = split_session_key(session_key_str)
-
-        prompt, candidates, thoughts, spent = db.execute(
-            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
-            " COALESCE(SUM(thoughts_tokens), 0), COALESCE(SUM(cost_nano), 0)"
-            " FROM usage WHERE session_id = ? AND cleared = 0",
-            (session_key_str,),
-        ).fetchone()
-
-        (reserved,) = db.execute(
-            "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations"
-            " WHERE session_id = ? AND expires_at > ?",
-            (session_key_str, time.time()),
-        ).fetchone()
-
-        (global_spent,) = db.execute("SELECT COALESCE(SUM(cost_nano), 0) FROM usage").fetchone()
-
         row = db.execute(
             "SELECT cap_nano FROM session_caps WHERE session_id = ?", (session_key_str,)
         ).fetchone()
         cap = amount_nano(settings.session_budget_cap_gbp, up=False)
         if row is not None:
             cap = min(cap, row[0])
-        global_cap = amount_nano(settings.global_budget_cap_gbp, up=False)
-        remaining = cap - spent - reserved
-        is_exceeded = spent >= cap or global_spent >= global_cap
-
-        # Client-level accounting if client_id is present
-        client: dict[str, Any] = {}
+        client = client_cap = None
         if client_id is not None:
-            (c_spent,) = db.execute(
-                "SELECT COALESCE(SUM(cost_nano), 0) FROM usage"
-                " WHERE client_id = ? AND cleared = 0",
-                (client_id,),
-            ).fetchone()
-            (c_reserved,) = db.execute(
-                "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations"
-                " WHERE client_id = ? AND expires_at > ?",
-                (client_id, time.time()),
-            ).fetchone()
+            client = _totals(db, now, "client_id", client_id)
             client_cap = amount_nano(settings.client_budget_cap_gbp, up=False)
-            remaining = min(remaining, client_cap - c_spent - c_reserved)
-            is_exceeded = is_exceeded or c_spent >= client_cap
-            client = {
-                "client_spent_gbp": c_spent / NANO_PER_GBP,
-                "client_reserved_gbp": c_reserved / NANO_PER_GBP,
-                "client_cap_gbp": client_cap / NANO_PER_GBP,
-            }
+        return _Position(
+            session=_totals(db, now, "session_id", session_key_str),
+            session_cap=cap,
+            ledger=_totals(db, now, None),
+            global_cap=amount_nano(settings.global_budget_cap_gbp, up=False),
+            client=client,
+            client_cap=client_cap,
+        )
 
+    def _status(self, db: sqlite3.Connection, session_key_str: str, now: float) -> BudgetStatus:
+        position = self._position(db, session_key_str, now)
+        session, client = position.session, position.client
+        prompt, candidates, thoughts = session.tokens
+        remaining = position.session_cap - session.spent - session.reserved
+        # Client-level accounting if client_id is present
+        shared: dict[str, Any] = {}
+        if client is not None:
+            remaining = min(remaining, position.client_cap - client.spent - client.reserved)
+            shared = {
+                "client_spent_gbp": client.spent / NANO_PER_GBP,
+                "client_reserved_gbp": client.reserved / NANO_PER_GBP,
+                "client_cap_gbp": position.client_cap / NANO_PER_GBP,
+            }
         # Integers up to here: each float is made once, from an exact sum.
         return BudgetStatus(
             session_id=session_key_str,
@@ -198,20 +322,21 @@ class SessionBudgetTracker:
             candidates_tokens=candidates,
             thoughts_tokens=thoughts,
             total_tokens=prompt + candidates + thoughts,
-            spent_gbp=spent / NANO_PER_GBP,
-            reserved_gbp=reserved / NANO_PER_GBP,
-            cap_gbp=cap / NANO_PER_GBP,
+            spent_gbp=session.spent / NANO_PER_GBP,
+            reserved_gbp=session.reserved / NANO_PER_GBP,
+            cap_gbp=position.session_cap / NANO_PER_GBP,
             remaining_gbp=max(0, remaining) / NANO_PER_GBP,
-            global_spent_gbp=global_spent / NANO_PER_GBP,
-            global_cap_gbp=global_cap / NANO_PER_GBP,
-            is_exceeded=is_exceeded,
-            client_id=client_id,
-            **client,
+            global_spent_gbp=position.ledger.spent / NANO_PER_GBP,
+            global_cap_gbp=position.global_cap / NANO_PER_GBP,
+            is_exceeded=any(totals.spent >= cap for _, totals, cap in position.limits()),
+            client_id=split_session_key(session_key_str)[0],
+            estimated_gbp=session.estimated / NANO_PER_GBP,
+            **shared,
         )
 
     def check_budget(self, session_id: str) -> BudgetStatus:
         with self._transaction("DEFERRED") as db:
-            return self._status(db, session_id)
+            return self._status(db, session_id, time.time())
 
     def reserve(
         self,
@@ -223,8 +348,8 @@ class SessionBudgetTracker:
     ) -> str | None:
         """Return a reservation id, or None if a cap would be exceeded.
 
-        rates price the later commit. After ttl_sec the reservation stops counting
-        against the caps, but can still be committed.
+        rates price the later commit. After ttl_sec the reservation counts as
+        estimated spend, until it is committed or written off.
         """
         _check_amount(estimate_gbp)
         _check_amount(ttl_sec)
@@ -233,25 +358,11 @@ class SessionBudgetTracker:
 
         with self._transaction() as db:
             now = time.time()
-            status = self._status(db, session_id)
-            (global_reserved,) = db.execute(
-                "SELECT COALESCE(SUM(amount_nano), 0) FROM reservations WHERE expires_at > ?",
-                (now,),
-            ).fetchone()
-
+            position = self._position(db, session_id, now)
             estimate = amount_nano(estimate_gbp, up=True)
-            refused = (
-                status.is_exceeded
-                or estimate_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP
-                or to_nano(status.spent_gbp) + to_nano(status.reserved_gbp) + estimate
-                > to_nano(status.cap_gbp)
-                or to_nano(status.global_spent_gbp) + global_reserved + estimate
-                > to_nano(status.global_cap_gbp)
-                or (
-                    client_id is not None
-                    and to_nano(status.client_spent_gbp) + to_nano(status.client_reserved_gbp)
-                    + estimate > to_nano(status.client_cap_gbp)
-                )
+            refused = estimate_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP or any(
+                totals.spent >= cap or totals.spent + totals.reserved + estimate > cap
+                for _, totals, cap in position.limits()
             )
             if refused:
                 return None
@@ -279,8 +390,8 @@ class SessionBudgetTracker:
     def commit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         """Replace a reservation with the actual cost at its stored rates.
 
-        Unknown id: KeyError. A database error is retried once, so a billed call
-        is not lost to it.
+        Unconfirmed output is charged too, as an estimate. Unknown id: KeyError.
+        A database error is retried once, so a billed call is not lost to it.
         """
         try:
             return self._commit(reservation_id, usage)
@@ -290,53 +401,102 @@ class SessionBudgetTracker:
 
     def _commit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         with self._transaction() as db:
-            row = db.execute(
-                "SELECT session_id, client_id, amount_nano, input_cost_per_1m_usd, "
-                "output_cost_per_1m_usd, usd_to_gbp FROM reservations WHERE id = ?",
-                (reservation_id,),
-            ).fetchone()
-            if row is None:
+            held = _find(db, reservation_id)
+            if held is None:
                 raise KeyError("unknown or already settled reservation")
-
-            session_id, client_id, amount, in_usd, out_usd, usd_gbp = row
-
-            if (in_usd, out_usd, usd_gbp) != (None, None, None):
-                stored_rates = ModelRates(
-                    provider="",
-                    model="",
-                    input_cost_per_1m_usd=in_usd,
-                    output_cost_per_1m_usd=out_usd,
-                    usd_to_gbp=usd_gbp,
-                    # Not stored: reserve only takes zero rates from a free model.
-                    free=in_usd == 0 and out_usd == 0,
+            reported = 0
+            if held.rates is not None:
+                output = usage.candidates_tokens + usage.thoughts_tokens
+                reported = token_cost_nano(held.rates, usage.prompt_tokens, output)
+                charged = token_cost_nano(
+                    held.rates, usage.prompt_tokens, output + usage.unconfirmed_output_tokens
                 )
-                cost = token_cost_nano(
-                    stored_rates, usage.prompt_tokens, usage.candidates_tokens + usage.thoughts_tokens
-                )
+                _insert_usage(db, held, reported, usage=usage)
+                if charged > reported:
+                    _insert_usage(db, held, charged - reported, estimated=True)
+                    if charged > held.amount >= reported:
+                        logger.warning(
+                            "unconfirmed output takes a charge %.9f GBP above its reservation",
+                            (charged - held.amount) / NANO_PER_GBP,
+                        )
+                _keep_written_off(db, held)
+                estimated = charged > reported
             else:
                 # NULL rates: made before schema v2. Charge what was reserved.
-                cost = amount
-
-            now = time.time()
-            db.execute(
-                "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens, "
-                "thoughts_tokens, cost_nano, cleared, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-                (
-                    session_id,
-                    client_id,
-                    min(usage.prompt_tokens, MAX_STORED_TOKENS),
-                    min(usage.candidates_tokens, MAX_STORED_TOKENS),
-                    min(usage.thoughts_tokens, MAX_STORED_TOKENS),
-                    cost,
-                    now,
-                ),
-            )
+                charged, estimated = held.amount, True
+                _insert_usage(db, held, 0, usage=usage)
+                _insert_usage(db, held, held.amount, estimated=True)
+            overshoot = max(0, reported - held.amount)
             db.execute("DELETE FROM reservations WHERE id = ?", (reservation_id,))
-            budget = self._status(db, session_id)
-        return CommitResult(cost_gbp=cost / NANO_PER_GBP, budget=budget)
+            budget = self._status(db, held.session_id, time.time())
+        return CommitResult(
+            cost_gbp=charged / NANO_PER_GBP,
+            budget=budget,
+            estimated=estimated,
+            overshoot_gbp=overshoot / NANO_PER_GBP,
+        )
+
+    def charge_estimated(self, reservation_id: str) -> CommitResult:
+        """Charge a call whose outcome is unknown at its reservation, as an estimate.
+
+        Unknown id: KeyError. A database error is retried once.
+        """
+        try:
+            return self._charge_estimated(reservation_id)
+        except sqlite3.Error:
+            logger.warning("estimated charge failed; retrying once")
+            return self._charge_estimated(reservation_id)
+
+    def _charge_estimated(self, reservation_id: str) -> CommitResult:
+        with self._transaction() as db:
+            held = _find(db, reservation_id)
+            if held is None:
+                raise KeyError("unknown or already settled reservation")
+            if held.measured:
+                _insert_usage(db, held, held.measured)
+            _insert_usage(db, held, held.amount - (held.measured or 0), estimated=True)
+            db.execute("DELETE FROM reservations WHERE id = ?", (reservation_id,))
+            budget = self._status(db, held.session_id, time.time())
+        return CommitResult(cost_gbp=held.amount / NANO_PER_GBP, budget=budget, estimated=True)
+
+    def record_unsettled(self, reservation_id: str, usage: TokenUsage) -> None:
+        """For a commit that failed: keep the known cost in the reservation.
+
+        Raises its amount to the cost if that is larger, and notes what the
+        service reported. Does nothing if the reservation is gone.
+        """
+        with self._transaction() as db:
+            held = _find(db, reservation_id)
+            if held is None:
+                return
+            reported = charged = 0
+            if held.rates is not None:
+                output = usage.candidates_tokens + usage.thoughts_tokens
+                reported = token_cost_nano(held.rates, usage.prompt_tokens, output)
+                charged = token_cost_nano(
+                    held.rates, usage.prompt_tokens, output + usage.unconfirmed_output_tokens
+                )
+            amount = max(held.amount, charged)
+            measured = max(held.measured or 0, reported)
+            db.execute(
+                "UPDATE reservations SET amount_nano = ?, measured_nano = ? WHERE id = ?",
+                (amount, measured or None, reservation_id),
+            )
+        logger.error(
+            "kept an uncommitted cost in its reservation: reserved %.9f GBP, reported"
+            " %.9f GBP, now counted %.9f GBP",
+            held.amount / NANO_PER_GBP, reported / NANO_PER_GBP, amount / NANO_PER_GBP,
+        )
 
     def release(self, reservation_id: str) -> None:
+        """Only for a call that cannot be billed."""
         with self._transaction() as db:
+            held = _find(db, reservation_id)
+            if held is None:
+                return
+            if held.measured:
+                _insert_usage(db, held, held.measured)
+            _keep_written_off(db, held)
             db.execute("DELETE FROM reservations WHERE id = ?", (reservation_id,))
 
     def set_session_cap(self, session_id: str, cap_gbp: float) -> BudgetStatus:
@@ -345,14 +505,13 @@ class SessionBudgetTracker:
         with self._transaction() as db:
             if cap_gbp > MAX_AMOUNT_NANO / NANO_PER_GBP:
                 logger.warning("a session cap above the largest amount was lowered to it")
-            cap = min(
-                amount_nano(cap_gbp, up=False), to_nano(self._status(db, session_id).cap_gbp)
-            )
+            current = self._position(db, session_id, time.time()).session_cap
+            cap = min(amount_nano(cap_gbp, up=False), current)
             db.execute(
                 "INSERT OR REPLACE INTO session_caps (session_id, cap_nano) VALUES (?, ?)",
                 (session_id, cap),
             )
-            return self._status(db, session_id)
+            return self._status(db, session_id, time.time())
 
     def reset(self, session_id: str) -> BudgetStatus:
         """Clear session spend and restore the default cap. Never resets global.
@@ -360,11 +519,17 @@ class SessionBudgetTracker:
         For a client's session this also lowers the client's spend, so only an
         administrator may call it for another party (enforced by the routes, #33).
         Calls still in flight keep their reservations and are charged when they end.
+        Expired reservations are cleared with the rest of the spend.
         """
         with self._transaction() as db:
+            now = time.time()
             db.execute("UPDATE usage SET cleared = 1 WHERE session_id = ?", (session_id,))
+            db.execute(
+                "UPDATE reservations SET cleared = 1 WHERE session_id = ? AND expires_at <= ?",
+                (session_id, now),
+            )
             db.execute("DELETE FROM session_caps WHERE session_id = ?", (session_id,))
-            return self._status(db, session_id)
+            return self._status(db, session_id, now)
 
     def reset_client(self, client_id: str) -> None:
         """Clear client's spend, summary rows and session caps; keep live reservations.
@@ -373,6 +538,10 @@ class SessionBudgetTracker:
         """
         with self._transaction() as db:
             db.execute("UPDATE usage SET cleared = 1 WHERE client_id = ?", (client_id,))
+            db.execute(
+                "UPDATE reservations SET cleared = 1 WHERE client_id = ? AND expires_at <= ?",
+                (client_id, time.time()),
+            )
             # An exact prefix: LIKE would treat _ and % as wildcards and ignore case.
             prefix = f"{client_id}:"
             db.execute(
@@ -480,6 +649,16 @@ class SessionBudgetTracker:
             # The same message: an anyio cancel scope recognises its own by it.
             raise CommitCancelled(result, *cancelled.args) from cancelled
         return result
+
+    async def acharge_estimated(self, reservation_id: str) -> CommitResult:
+        """As acommit, for charge_estimated."""
+        result, cancelled = await self._write_out(self.charge_estimated, reservation_id)
+        if cancelled is not None:
+            raise CommitCancelled(result, *cancelled.args) from cancelled
+        return result
+
+    async def arecord_unsettled(self, reservation_id: str, usage: TokenUsage) -> None:
+        await self._write(self.record_unsettled, reservation_id, usage)
 
     async def arelease(self, reservation_id: str) -> None:
         await self._write(self.release, reservation_id)

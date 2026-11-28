@@ -523,9 +523,12 @@ async def test_classifier_failures_block_and_do_not_execute(
     assert guard.gates_passed == [Stage.BUDGET, Stage.REGEX]
     assert result.sandbox is None and env() == []
     assert model.calls == 1  # no retry
-    expected = unit_cost() if charged else 0
-    assert guard.cost_gbp == pytest.approx(expected)
-    assert result.budget.spent_gbp == pytest.approx(expected)
+    # With no usable usage the reservation is charged, as an estimate.
+    if charged:
+        assert guard.cost_gbp == pytest.approx(unit_cost()) and not guard.cost_estimated
+    else:
+        assert guard.cost_gbp > unit_cost() and guard.cost_estimated
+    assert result.budget.spent_gbp == pytest.approx(guard.cost_gbp)
     assert result.budget.reserved_gbp == 0
     [entry] = budget_store.get_tracker().recent_entries()
     assert (entry.outcome, entry.cost_gbp) == ("BLOCK error", guard.cost_gbp)

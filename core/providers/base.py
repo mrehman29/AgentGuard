@@ -44,14 +44,24 @@ class ModelReply:
     finished: bool = False  # the model stopped normally
 
 
+# Above any real token count, and far below what would break the cost or the ledger.
+MAX_TOKEN_COUNT = 10**9
+
+
 class ModelError(Exception):
-    """A call that gave no billable reply.
+    """A call that gave no usable reply.
+
+    billable is False only where the service cannot have billed anything: the
+    caller then releases the reservation, and otherwise charges it.
 
     Holds only an error type, a numeric code and a status name, so it is safe to
     log: never a message, which could echo the request or the key.
     """
 
-    def __init__(self, kind: str, code: object = None, status: object = None) -> None:
+    def __init__(
+        self, kind: str, code: object = None, status: object = None, *, billable: bool = True
+    ) -> None:
+        self.billable = billable
         self.kind = kind if re.fullmatch(r"\w{1,64}", kind) else "Error"
         self.code = code if isinstance(code, int) else None
         safe = isinstance(status, str) and re.fullmatch(r"[A-Za-z_ ]{1,64}", status)
@@ -69,7 +79,8 @@ class ModelProvider(ABC):
     """Both operations raise ModelError, or TimeoutError, and let cancellation through.
 
     A reply without token usage is ModelError("MissingUsage"), and one with
-    impossible numbers ModelError("InvalidUsage"). Once usage is known, return a
+    impossible numbers ModelError("InvalidUsage"); both are billable. A failure
+    before the request is sent is not. Once usage is known, return a
     ModelReply even if the output is unusable, so that the call is charged, with
     nothing awaited between reading the response and returning.
     """

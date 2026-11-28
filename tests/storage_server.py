@@ -27,6 +27,7 @@ from core.schemas import SandboxResult, TokenUsage
 SYNC_METHODS = (
     "_create_schema", "check_budget", "reserve", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "apply_retention", "backup",
+    "charge_estimated", "record_unsettled",
 )
 VERDICT = (
     '{"decision": "ALLOW", "risk_score": 1, "owasp_tag": "SAFE: Compliant Action",'

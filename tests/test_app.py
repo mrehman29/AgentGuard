@@ -64,6 +64,7 @@ class MemoryTracker:
         self.is_exceeded_flag = is_exceeded
         self.reservations: list[str] = []
         self.released: list[str] = []
+        self.charged: list[str] = []
         self.commits: list[tuple[str, TokenUsage]] = []
 
     def check_budget(self, session_id: str) -> BudgetStatus:
@@ -121,6 +122,10 @@ class MemoryTracker:
 
     async def arelease(self, reservation_id: str) -> None:
         self.release(reservation_id)
+
+    async def acharge_estimated(self, reservation_id: str) -> CommitResult:
+        self.charged.append(reservation_id)
+        return CommitResult(cost_gbp=0.001, budget=self.check_budget("demo"), estimated=True)
 
     async def aset_session_cap(self, session_id: str, cap_gbp: float) -> BudgetStatus:
         return self.set_session_cap(session_id, cap_gbp)
@@ -533,7 +538,7 @@ def test_run_refused_reservation_would_exceed_cap(client_env, monkeypatch):
 
 
 # C-08: Reservation release on cancellation / error
-def test_run_reservation_released_on_model_error(client_env, monkeypatch):
+def test_run_reservation_charged_on_model_error(client_env, monkeypatch):
     async def fake_evaluate_action(tool_name, args, session_id, **kwargs):
         return mock_guard_eval(decision=Decision.ALLOW)
 
@@ -548,8 +553,9 @@ def test_run_reservation_released_on_model_error(client_env, monkeypatch):
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)
-        assert len(client_env.released) == 1
-        assert any(e.label == "agent turn" and e.outcome == "ERROR" for e in client_env.entries)
+        assert len(client_env.charged) == 1 and client_env.released == []
+        assert [(e.outcome, e.cost_gbp, e.estimated) for e in client_env.entries
+                if e.label == "agent turn"] == [("ERROR", 0.001, True)]
 
 
 # C-09: Fail-closed guard error on prompt screen
@@ -633,7 +639,7 @@ def test_step_intents_standard_run(client_env, monkeypatch):
 
 
 # C-20: Cancellation test (reservation released, agent turn ERROR)
-def test_run_cancellation_releases_reservation(client_env, monkeypatch):
+def test_run_cancellation_charges_the_reservation(client_env, monkeypatch):
     async def fake_evaluate_action(tool_name, args, session_id, **kwargs):
         return mock_guard_eval(decision=Decision.ALLOW)
 
@@ -649,8 +655,9 @@ def test_run_cancellation_releases_reservation(client_env, monkeypatch):
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)
         assert any("cancelled" in l.get("message", "").lower() for l in lines if l["type"] == "run_error")
-        assert len(client_env.released) == 1
-        assert any(e.label == "agent turn" and e.outcome == "ERROR" for e in client_env.entries)
+        assert len(client_env.charged) == 1 and client_env.released == []
+        assert [(e.outcome, e.cost_gbp, e.estimated) for e in client_env.entries
+                if e.label == "agent turn"] == [("ERROR", 0.001, True)]
 
 
 # C-11, C-20: Nested-field assertions on streamed events

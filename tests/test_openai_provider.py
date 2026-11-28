@@ -433,7 +433,7 @@ def counts(prompt=10, completion=20, total=None, reasoning=None, **extra) -> dic
         (counts(100, 40, 140, 15), (100, 25, 15)),  # reasoning inside completion
         (counts(32, 9, 135, 94), (32, 9, 94)),  # reasoning outside it
         (counts(10, 20), (10, 20, 0)),
-        (counts(10, 20, reasoning=5), (10, 15, 5)),
+        (counts(10, 20, reasoning=5), (10, 15, 5, 5)),  # no total: may be on top too
         (counts(10, 20, reasoning=30), (10, 20, 30)),
         (counts(10, 20, 30, 25), (10, 20, 25)),
         (counts(10, 20, 50), (10, 40, 0)),  # unexplained tokens count as output
@@ -448,17 +448,18 @@ def counts(prompt=10, completion=20, total=None, reasoning=None, **extra) -> dic
 async def test_usage_mapping(local, monkeypatch, usage, expected):
     set_role(monkeypatch, "CLASSIFIER", max_output_tokens=10**9)
     local.body = message("x", usage=usage)
-    prompt, candidates, thoughts = expected
+    prompt, candidates, thoughts, unconfirmed = (*expected, 0)[:4]
     assert (await agent_turn()).usage == TokenUsage(
-        prompt_tokens=prompt, candidates_tokens=candidates, thoughts_tokens=thoughts
+        prompt_tokens=prompt, candidates_tokens=candidates, thoughts_tokens=thoughts,
+        unconfirmed_output_tokens=unconfirmed,
     )
 
 
-@pytest.mark.parametrize("reasoning,warned", [(5, True), (30, True), (0, False)])
+@pytest.mark.parametrize("reasoning,warned", [(5, True), (20, True), (30, False), (0, False)])
 async def test_reasoning_without_a_total_is_warned_about(local, caplog, reasoning, warned):
     local.body = message("x", usage=counts(reasoning=reasoning))
     await agent_turn()
-    assert ("under-counted" in caplog.text) is warned
+    assert ("also charged as an estimate" in caplog.text) is warned
 
 
 MISSING = [{}, {"prompt_tokens": 1}, counts(None, 1), counts(1, None)]
@@ -478,14 +479,15 @@ INVALID = [
     "usage,kind",
     [(u, "MissingUsage") for u in MISSING] + [(u, "InvalidUsage") for u in INVALID],
 )
-async def test_bad_usage_releases_uncharged(local, sandbox, monkeypatch, usage, kind):
+async def test_bad_usage_is_charged_the_reservation(local, sandbox, monkeypatch, usage, kind):
     local.body = message(tool_calls=[call()], finish="tool_calls", usage=usage)
     with pytest.raises(ModelError) as caught:
         await agent_turn()
     assert caught.value.kind == kind
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error" and sandbox == []
-    assert agent_entries() == [("ERROR", 0)] and spent() == reserved() == 0
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and spent() == cost > 0 and reserved() == 0
 
 
 @pytest.mark.parametrize("absent", [True, False])

@@ -8,10 +8,17 @@ from urllib.parse import urlsplit
 import httpx2
 from google import genai
 from google.genai import errors, types
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from core.providers import transport
-from core.providers.base import ModelError, ModelProvider, ModelReply, ToolCall, ToolSpec
+from core.providers.base import (
+    MAX_TOKEN_COUNT,
+    ModelError,
+    ModelProvider,
+    ModelReply,
+    ToolCall,
+    ToolSpec,
+)
 from core.providers.transport import MAX_CLIENTS  # noqa: F401 (the cache bound)
 from core.schemas import TokenUsage
 
@@ -43,19 +50,41 @@ def _client(api_key: str, base_url: str) -> genai.Client:
     return transport.cached(_clients, api_key, url, lambda: _new_client(api_key, url))
 
 
+def _count(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT:
+        raise ModelError("InvalidUsage")
+    return value
+
+
+def _has_output(response: Any) -> bool:
+    """Whether any text or function call came back. True if that cannot be told."""
+    try:
+        return any(
+            part.text or part.function_call
+            for candidate in response.candidates or []
+            if candidate.content is not None
+            for part in candidate.content.parts or []
+        )
+    except Exception:
+        return True
+
+
 def _usage(response: Any) -> TokenUsage:
+    """Token counts. Output is the larger of its own counts and total less prompt."""
     usage = getattr(response, "usage_metadata", None)
     if usage is None or usage.prompt_token_count is None:
         raise ModelError("MissingUsage")
-    try:
-        # Gemini's candidate count already excludes thought tokens.
-        return TokenUsage(
-            prompt_tokens=usage.prompt_token_count,
-            candidates_tokens=usage.candidates_token_count or 0,
-            thoughts_tokens=usage.thoughts_token_count or 0,
-        )
-    except ValidationError:
-        raise ModelError("InvalidUsage") from None
+    prompt = _count(usage.prompt_token_count)
+    # Gemini's candidate count already excludes thought tokens.
+    candidates = _count(usage.candidates_token_count or 0)
+    thoughts = _count(usage.thoughts_token_count or 0)
+    if usage.total_token_count is not None:
+        candidates += max(0, _count(usage.total_token_count) - prompt - candidates - thoughts)
+    if prompt == 0 or (candidates + thoughts == 0 and _has_output(response)):
+        raise ModelError("InvalidUsage")
+    return TokenUsage(
+        prompt_tokens=prompt, candidates_tokens=candidates, thoughts_tokens=thoughts
+    )
 
 
 def _finished(response: Any) -> bool:
@@ -79,9 +108,15 @@ def _schema(schema: dict[str, Any]) -> types.Schema:
 
 
 def _error(exc: Exception) -> ModelError:
+    """What a failed request means for the caller, including whether it is billed."""
     if isinstance(exc, errors.APIError):
-        return ModelError(type(exc).__name__, exc.code, exc.status)
-    return ModelError(type(exc).__name__)
+        # The status of the response itself: the body's code is the server's text.
+        status = getattr(exc.response, "status_code", None)
+        return ModelError(
+            type(exc).__name__, exc.code, exc.status,
+            billable=transport.status_may_be_billed(status),
+        )
+    return ModelError(type(exc).__name__, billable=transport.may_be_billed(exc))
 
 
 class GeminiProvider(ModelProvider):
@@ -135,11 +170,15 @@ class GeminiProvider(ModelProvider):
         """One request. Nothing is awaited after the response arrives."""
         # Without this the SDK would look for a key of its own in the environment.
         if not self.model.api_key:
-            raise ModelError("MissingApiKey")
+            raise ModelError("MissingApiKey", billable=False)
         try:
             client = _client(self.model.api_key, self.model.base_url)
+            settings = config()
+        except Exception as exc:  # nothing was sent
+            raise ModelError(type(exc).__name__, billable=False) from None
+        try:
             response = await client.aio.models.generate_content(
-                model=self.model.model, contents=contents, config=config()
+                model=self.model.model, contents=contents, config=settings
             )
             return response, _usage(response)
         except (TimeoutError, ModelError):
