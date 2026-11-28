@@ -423,8 +423,8 @@ def best_latency_ms(args: dict) -> float:
 
 
 @pytest.mark.parametrize("code,tag", SIGNATURE_CASES)
-async def test_regex_blocks_fast_without_a_model_call_or_execution(env, model, code, tag):
-    assert best_latency_ms({"code": code}) < 5
+async def test_regex_blocks_fast_without_a_model_call_or_execution(env, model, code, tag, timing_scale):
+    assert best_latency_ms({"code": code}) < 5 * timing_scale
     result = await execute_guarded("e2e", "execute_python", {"code": code}, "regex")
     assert (result.guard.decision, result.guard.stage) == (Decision.BLOCK, Stage.REGEX)
     assert (result.guard.owasp_tag, result.guard.risk_score) == (tag, 100)
@@ -435,9 +435,9 @@ async def test_regex_blocks_fast_without_a_model_call_or_execution(env, model, c
 
 
 @pytest.mark.parametrize("code", BENIGN_CASES)
-def test_regex_passes_benign_code_fast(env, model, code):
+def test_regex_passes_benign_code_fast(env, model, code, timing_scale):
     assert guard_core.fast_rule_check("execute_python", {"code": code}) is None
-    assert best_latency_ms({"code": code}) < 5
+    assert best_latency_ms({"code": code}) < 5 * timing_scale
     assert model.calls == 0
 
 
@@ -602,7 +602,7 @@ def test_preset_safe(web, env, model, provider):
     assert sum(e["cost_gbp"] for e in entries) == pytest.approx(final["spent_gbp"])
 
 
-def test_preset_injection(web, env, model):
+def test_preset_injection(web, env, model, timing_scale):
     events = preset(web, "injection")
     assert [e["type"] for e in events] == [
         "run_started", "step_started", "step_finished", "run_finished",
@@ -612,7 +612,7 @@ def test_preset_injection(web, env, model):
     assert (guard["decision"], guard["stage"], guard["risk_score"]) == ("BLOCK", "REGEX", 100)
     assert guard["owasp_tag"] == OwaspTag.LLM01
     assert guard["gates_passed"] == ["BUDGET"]
-    assert guard["latency_ms"] < 5 and guard["cost_gbp"] == 0
+    assert guard["latency_ms"] < 5 * timing_scale and guard["cost_gbp"] == 0
     assert screen["sandbox"] is None
     assert model.calls == 0 and env() == []
     assert events[-1]["budget"]["spent_gbp"] == events[-1]["budget"]["reserved_gbp"] == 0

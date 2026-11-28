@@ -17,6 +17,28 @@ ROLE_SETTINGS = tuple(
 )
 
 
+TIMING_SCALE_VARIABLE = "AGENTGUARD_CI_TIMING_SCALE"
+MAX_TIMING_SCALE = 3.0
+
+
+def parse_timing_scale(value: str | None) -> float:
+    """The factor in `value`: 1 when unset, never below 1 or above the maximum."""
+    scale = 1.0 if value is None else float(value)
+    if not 1.0 <= scale <= MAX_TIMING_SCALE:
+        raise ValueError(f"{TIMING_SCALE_VARIABLE} must be from 1 to {MAX_TIMING_SCALE:g}, not {value!r}")
+    return scale
+
+
+@pytest.fixture
+def timing_scale() -> float:
+    """Multiplies a wall-clock speed bound, for shared CI runners that are slower.
+
+    CI sets AGENTGUARD_CI_TIMING_SCALE=3; unset, the bounds are as written. Use it
+    only for speed targets, never for a timeout, a size limit or a security bound.
+    """
+    return parse_timing_scale(os.environ.get(TIMING_SCALE_VARIABLE))
+
+
 @pytest.fixture(autouse=True)
 def pin_default_preset3_cap(monkeypatch):
     monkeypatch.delenv("PRESET3_SESSION_CAP_GBP", raising=False)
