@@ -2126,6 +2126,8 @@ def test_image_worker_stops_when_it_cannot_clean():
     ],
 )
 def test_image_worker_refuses_to_start(options, message):
+    if "--tmpfs" in options and worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")  # refused for that before the purge
     name = f"agentguard-test-start-{os.urandom(4).hex()}"
     try:
         done = subprocess.run(
