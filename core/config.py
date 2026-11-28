@@ -6,6 +6,7 @@ Every estimate (rates, caps, timeouts, reserve sizes) comes from here.
 import ipaddress
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -50,6 +51,10 @@ class Settings:
     budget_reserve_input_tokens: int
     preset3_session_cap_gbp: float
     preset3_max_steps: int
+    sandbox_docker_host: str  # empty: the docker client's own default
+    sandbox_docker_runtime: str  # empty: the daemon's default
+    sandbox_require_rootless: bool
+    sandbox_runtime_limits_verified: bool
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -124,6 +129,25 @@ def get_settings() -> Settings:
         if not all("!" <= char <= "~" for char in key):
             raise ConfigError(f"{name} must be printable ASCII without spaces")
         return key
+
+    def _flag(name: str) -> bool:
+        raw = _text(name, "0")
+        if raw not in ("0", "1"):
+            raise ConfigError(f"{name} must be 0 or 1")
+        return raw == "1"
+
+    def _docker_host() -> str:
+        host = _text("SANDBOX_DOCKER_HOST", "")
+        # A network address would expose the daemon. The message omits the value.
+        if host and not (host.startswith("unix:///") and all("!" <= c <= "~" for c in host)):
+            raise ConfigError("SANDBOX_DOCKER_HOST must be a unix:///path address")
+        return host
+
+    def _docker_runtime() -> str:
+        runtime = _text("SANDBOX_DOCKER_RUNTIME", "")
+        if runtime and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", runtime):
+            raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
+        return runtime
 
     def _model(role: str, fallback: ModelSettings) -> ModelSettings:
         """The role's own settings, each falling back to the fallback's."""
@@ -200,6 +224,10 @@ def get_settings() -> Settings:
         budget_reserve_input_tokens=_number("BUDGET_RESERVE_INPUT_TOKENS", 610, int),
         preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
+        sandbox_docker_host=_docker_host(),
+        sandbox_docker_runtime=_docker_runtime(),
+        sandbox_require_rootless=_flag("SANDBOX_REQUIRE_ROOTLESS"),
+        sandbox_runtime_limits_verified=_flag("SANDBOX_RUNTIME_LIMITS_VERIFIED"),
     )
 
 
