@@ -9,6 +9,8 @@ const HOME_SESSION = 'demo';
 const PROVIDER_NAMES = { docker: 'Docker', cloudrun: 'Cloud Run' };
 const GATES = { budget: 'BUDGET', regex: 'REGEX', owasp: 'OWASP_LLM' };
 const CHIP_NAMES = { budget: 'Budget', regex: 'Regex', owasp: 'OWASP', sandbox: 'Sandbox' };
+// How the server starts the reason of a model-block refusal (core/budget_store.py).
+const BLOCK_PREFIX = 'Budget: model blocked after a charge above its reservation';
 
 const TEXT = {
   idleIntent: 'No request yet.',
@@ -33,7 +35,7 @@ const state = {
   running: false,
   resetting: false,
   hasRun: false,           // a web request is on screen
-  breaker: null,           // null | 'session' | 'global'
+  breaker: null,           // null | 'session' | 'global' | 'block'
   budget: null,
   budgetVersion: 0,        // bumps whenever newer budget data is shown
   ledger: [],
@@ -135,7 +137,7 @@ function renderBudget() {
   $('meter').classList.toggle('breaker', breaker !== null);
   $('meter-text').textContent = budget
     ? `${state.session} · ${money(budget.spent_gbp)} / ${sessionCap(budget.cap_gbp)}`
-      + (breaker ? ' · BREAKER OPEN' : '')
+      + (breaker === 'block' ? ' · MODEL BLOCKED' : breaker ? ' · BREAKER OPEN' : '')
     : `${state.session} · loading budget…`;
 
   const bar = $('meter-bar');
@@ -144,7 +146,7 @@ function renderBudget() {
     : spent > 0 ? 100 : 0;
   bar.style.width = `${Math.min(percent, 100)}%`;
   bar.style.minWidth = spent > 0 ? '6px' : '0';
-  // A global breaker keeps the session bar; only the text turns red.
+  // A global breaker or a block keeps the session bar; only the text turns red.
   bar.classList.toggle('red', breaker === 'session');
   bar.classList.toggle('amber', breaker !== 'session' && percent >= 15);
 
@@ -167,13 +169,26 @@ function renderBudget() {
   const note = $('c4-note');
   note.classList.toggle('alert-text', breaker !== null);
   $('card-4').classList.toggle('alert', breaker !== null);
-  if (breaker) {
+  const blocked = (budget?.blocked_models ?? []).join(', ');
+  const named = blocked ? ` Blocked: ${blocked}.` : '';
+  if (breaker === 'block') {
+    note.textContent = 'Circuit breaker open: a model is blocked after a charge above its '
+      + `reservation. Reset does not clear it.${named}`;
+  } else if (breaker) {
     note.textContent = `Circuit breaker open: next call would exceed the ${breaker} cap`;
   } else if (!budget) {
     note.textContent = 'Loading budget…';
+  } else if (budget.is_exceeded) {
+    note.textContent = 'Budget cap reached';
   } else {
-    note.textContent = budget.is_exceeded ? 'Budget cap reached' : 'Within budget';
+    note.textContent = blocked
+      ? `A model is blocked after a charge above its reservation.${named}` : 'Within budget';
   }
+}
+
+function breakerFor(guard, budget) {
+  if (guard.stage !== 'BUDGET') return null;
+  return guard.reason.startsWith(BLOCK_PREFIX) ? 'block' : refusingCap(budget);
 }
 
 /* The API does not name the cap that refused a call: it is the tighter one. */
@@ -503,7 +518,7 @@ const handlers = {
     // The prompt screen passed: the agent turn and its tool are still to come.
     const pending = event.index === 0 && guard.decision === 'ALLOW'
       && result.tool_name === 'agent_prompt';
-    state.breaker = guard.stage === 'BUDGET' ? refusingCap(result.budget) : null;
+    state.breaker = breakerFor(guard, result.budget);
     state.pendingRow = null;
 
     showAction(result.tool_name, result.intent, result.tool_args);

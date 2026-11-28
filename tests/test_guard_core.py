@@ -760,7 +760,7 @@ async def test_unserialisable_arguments_block(model):
     "method,gates,called",
     [
         ("check_budget", [], False),
-        ("reserve", [Stage.BUDGET, Stage.REGEX], False),
+        ("try_reserve", [Stage.BUDGET, Stage.REGEX], False),
         ("commit", [Stage.BUDGET, Stage.REGEX], True),
         ("record", [Stage.BUDGET, Stage.REGEX, Stage.OWASP_LLM], True),
     ],

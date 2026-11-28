@@ -1198,13 +1198,13 @@ async def test_allowed_action_is_charged_at_classifier_rates(
     server.body = rates.reply(text=VERDICT)
     tracker = budget_store.get_tracker()
     estimates = []
-    reserve = tracker.reserve
+    reserve = tracker.try_reserve
 
     def spy(session_id, estimate, **kwargs):
         estimates.append(estimate)
         return reserve(session_id, estimate, **kwargs)
 
-    monkeypatch.setattr(tracker, "reserve", spy)
+    monkeypatch.setattr(tracker, "try_reserve", spy)
     result = await run_guarded()
     payload = guard_core.classifier_payload("execute_python", {"code": "1"})
     reserved_input = get_provider(get_settings().classifier).classify_input_bound(
@@ -1285,13 +1285,13 @@ async def test_agent_is_reserved_and_charged_at_its_own_rates(rates, server, mon
     server.body = rates.reply(text="hello")
     tracker = budget_store.get_tracker()
     estimates = []
-    reserve = tracker.reserve
+    reserve = tracker.try_reserve
 
     def spy(session_id, estimate, **kwargs):
         estimates.append(estimate)
         return reserve(session_id, estimate, **kwargs)
 
-    monkeypatch.setattr(tracker, "reserve", spy)
+    monkeypatch.setattr(tracker, "try_reserve", spy)
     await run_agent(monkeypatch)
     bound = get_provider(get_settings().agent).agent_input_bound(
         agent_loop.SYSTEM_INSTRUCTION, "do it", [agent_loop.EXECUTE_PYTHON]
@@ -1499,13 +1499,13 @@ async def test_each_reservation_outlives_its_own_models_timeout(rates, server, m
     set_role(monkeypatch, "AGENT", timeout_sec=100)
     tracker = budget_store.get_tracker()
     lifetimes = []
-    reserve = tracker.reserve
+    reserve = tracker.try_reserve
 
     def spy(session_id, estimate, **kwargs):
         lifetimes.append(kwargs["ttl_sec"])
         return reserve(session_id, estimate, **kwargs)
 
-    monkeypatch.setattr(tracker, "reserve", spy)
+    monkeypatch.setattr(tracker, "try_reserve", spy)
     server.body = rates.reply(text=VERDICT)
     await run_guarded()
     allow_every_action(monkeypatch)

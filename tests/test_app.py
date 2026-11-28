@@ -117,6 +117,13 @@ class MemoryTracker:
     async def areserve(self, session_id: str, estimate_gbp: float, *, rates, ttl_sec) -> str | None:
         return self.reserve(session_id, estimate_gbp, rates=rates, ttl_sec=ttl_sec)
 
+    async def atry_reserve(self, session_id: str, estimate_gbp: float, *, rates, ttl_sec, **_):
+        found = self.reserve(session_id, estimate_gbp, rates=rates, ttl_sec=ttl_sec)
+        return found or budget_store.Refusal("session", "Budget cap: refused.")
+
+    async def abudget_refusal(self, session_id: str, rates=None) -> str | None:
+        return None
+
     async def acommit(self, reservation_id: str, usage: TokenUsage) -> CommitResult:
         return self.commit(reservation_id, usage)
 
@@ -514,7 +521,8 @@ def test_run_refused_reservation_exhausted_cap(client_env, monkeypatch):
         # Since cap is already exhausted, gates_passed must be empty (C-24)
         assert refused_step["result"]["guard"]["stage"] == "BUDGET"
         assert refused_step["result"]["guard"]["gates_passed"] == []
-        assert "already exhausted" in refused_step["result"]["guard"]["reason"]
+        # The reason is the ledger's own.
+        assert refused_step["result"]["guard"]["reason"] == "Budget cap: refused."
 
 
 def test_run_refused_reservation_would_exceed_cap(client_env, monkeypatch):
@@ -534,7 +542,7 @@ def test_run_refused_reservation_would_exceed_cap(client_env, monkeypatch):
         # When would exceed, gates_passed must include REGEX (C-24)
         assert refused_step["result"]["guard"]["stage"] == "BUDGET"
         assert refused_step["result"]["guard"]["gates_passed"] == ["REGEX"]
-        assert "reservation would exceed cap" in refused_step["result"]["guard"]["reason"]
+        assert refused_step["result"]["guard"]["reason"] == "Budget cap: refused."
 
 
 # C-08: Reservation release on cancellation / error

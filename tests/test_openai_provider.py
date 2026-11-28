@@ -19,7 +19,7 @@ from starlette.testclient import TestClient
 from app import agent_loop, mcp_server
 from app.main import app
 from core import budget_store, guard_core
-from core.config import PROJECT_ROOT, ConfigError, get_settings
+from core.config import PROJECT_ROOT, ConfigError, get_settings, token_cost_gbp
 from core.providers import ModelError, gemini, get_provider, openai, transport
 from core.schemas import Decision, ModelRates, OwaspVerdict, TokenUsage
 from test_providers import (  # noqa: F401 (fixtures)
@@ -224,13 +224,13 @@ async def test_each_role_uses_its_own_provider_and_model(
         other.body = fakes[agent].reply(text="hello")
         tracker = budget_store.get_tracker()
         estimates = []
-        reserve = tracker.reserve
+        reserve = tracker.try_reserve
 
         def spy(session_id, estimate, **kwargs):
             estimates.append(estimate)
             return reserve(session_id, estimate, **kwargs)
 
-        monkeypatch.setattr(tracker, "reserve", spy)
+        monkeypatch.setattr(tracker, "try_reserve", spy)
         result = await run_guarded()
         events = await run_agent(monkeypatch)
 
@@ -663,7 +663,9 @@ async def test_each_role_reserves_its_own_input_size(local, sandbox, monkeypatch
     estimates = []
     tracker = budget_store.get_tracker()
     monkeypatch.setattr(
-        tracker, "reserve", lambda session, estimate, **kwargs: estimates.append(estimate)
+        tracker, "try_reserve",
+        lambda session, estimate, **kwargs: estimates.append(estimate)
+        or budget_store.Refusal("session", "refused"),
     )
     await run_guarded()
     await run_agent(monkeypatch)
@@ -850,7 +852,8 @@ def test_a_zero_estimate_passes_below_a_cap_and_is_refused_at_it(monkeypatch, ca
     )
     # One nano-pound under the cap, then exactly at it.
     for tokens, admitted in ((999, True), (1, False)):
-        held = tracker.reserve(key, 0, rates=paid, ttl_sec=60)
+        # Reserved in full: a charge above its reservation would block the model.
+        held = tracker.reserve(key, token_cost_gbp(paid, tokens, 0), rates=paid, ttl_sec=60)
         tracker.commit(held, TokenUsage(prompt_tokens=tokens, candidates_tokens=0))
         assert (tracker.reserve(key, 0, rates=FREE_RATES, ttl_sec=60) is not None) is admitted
 

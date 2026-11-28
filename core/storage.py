@@ -912,6 +912,65 @@ def write_off_estimated(
     return result
 
 
+@dataclass(frozen=True)
+class ModelBlock:
+    """A charge above its reservation. Until cleared, nothing more is reserved
+    for its provider and model.
+    """
+
+    id: int
+    provider: str
+    model: str
+    reservation_id: str
+    reserved_nano: int
+    charged_nano: int  # the cost of what the service reported
+    input_bound_tokens: int | None
+    input_tokens: int
+    output_bound_tokens: int | None
+    output_tokens: int
+    created_at: float
+    cleared_at: float | None
+
+
+_BLOCK_COLUMNS = ", ".join(ModelBlock.__dataclass_fields__)
+
+
+def model_blocks(conn: sqlite3.Connection, *, include_cleared: bool = False) -> list[ModelBlock]:
+    """Oldest first."""
+    where = "" if include_cleared else " WHERE cleared_at IS NULL"
+    rows = conn.execute(f"SELECT {_BLOCK_COLUMNS} FROM model_blocks{where} ORDER BY id")
+    return [ModelBlock(*row) for row in rows.fetchall()]
+
+
+def unblock(conn: sqlite3.Connection, provider: str, model: str) -> int:
+    """Clear every block of the model. Rows are kept. Returns how many were open."""
+    conn.execute("BEGIN IMMEDIATE")
+    with _commit_or_roll_back(conn):
+        cleared = conn.execute(
+            "UPDATE model_blocks SET cleared_at = ?"
+            " WHERE provider = ? AND model = ? AND cleared_at IS NULL",
+            (time.time(), provider, model),
+        ).rowcount
+    if cleared:
+        logger.warning("unblocked model %s/%s: %d blocks cleared", provider, model, cleared)
+    return cleared
+
+
+def _print_blocks(conn: sqlite3.Connection) -> None:
+    blocks = model_blocks(conn, include_cleared=True)
+    if not blocks:
+        print("No model blocks.")
+    for block in blocks:
+        state = "BLOCKED" if block.cleared_at is None else f"cleared {_iso(block.cleared_at)}"
+        print(
+            f"{block.provider} {block.model}: {state}; charged at {_iso(block.created_at)}:"
+            f" reserved {block.reserved_nano / NANO_PER_GBP:.9f} GBP, cost"
+            f" {block.charged_nano / NANO_PER_GBP:.9f} GBP; input {block.input_tokens} tokens"
+            f" (bound {block.input_bound_tokens}), output {block.output_tokens} (bound"
+            f" {block.output_bound_tokens}); reservation {block.reservation_id}"
+        )
+
+
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).isoformat()
 
@@ -1198,7 +1257,14 @@ def main() -> None:
         help="Only what was settled or expired before this ISO-8601 time with a zone",
     )
     write_off_parser.add_argument("--apply", action="store_true", help="Write it off")
-    for operator_parser in (estimated_parser, write_off_parser):
+    # operator commands: model blocks
+    blocks_parser = subparsers.add_parser("blocks", help="List model blocks (read only)")
+    unblock_parser = subparsers.add_parser(
+        "unblock", help="Let a blocked model be called again, after fixing the cause"
+    )
+    unblock_parser.add_argument("--provider", required=True)
+    unblock_parser.add_argument("--model", required=True)
+    for operator_parser in (estimated_parser, write_off_parser, blocks_parser, unblock_parser):
         operator_parser.add_argument("--db", default=None, help="SQLite DB path (default from settings)")
 
     args = parser.parse_args()
@@ -1232,11 +1298,18 @@ def main() -> None:
             finally:
                 os.close(fd)
 
-        elif args.command in ("estimated", "write-off-estimated"):
+        elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock"):
             db_path = Path(args.db) if args.db else get_settings().sqlite_db_path
             with _operator_ledger(db_path) as conn:
                 if args.command == "estimated":
                     _print_estimated(conn)
+                elif args.command == "blocks":
+                    _print_blocks(conn)
+                elif args.command == "unblock":
+                    cleared = unblock(conn, args.provider, args.model)
+                    if not cleared:
+                        raise ValueError(f"No block is open for {args.provider} {args.model}")
+                    print(f"Cleared {cleared} blocks of {args.provider} {args.model}")
                 else:
                     result = write_off_estimated(conn, before=args.before, apply=args.apply)
                     _print_write_off(result, args.before)

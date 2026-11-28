@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1567,3 +1568,420 @@ def test_the_server_warns_at_startup_about_a_cap_that_cannot_show_the_loop(
     else:
         assert len(warned) == 1 and expected in warned[0]
         assert "PRESET3_SESSION_CAP_GBP" in warned[0]
+
+
+# --- AC3: overshoot and model block ---
+
+CLASSIFIER_RATES = ModelRates(
+    provider="gemini", model="gemini-3.5-flash-lite", input_cost_per_1m_usd=0.30,
+    output_cost_per_1m_usd=2.50, usd_to_gbp=0.80,
+)
+# 9,500 input and 512 output tokens cost 0.0033040 GBP; 80,000 and 0 cost 0.0192.
+OVER = TokenUsage(prompt_tokens=80_000, candidates_tokens=100)
+OTHER_RATES = CLASSIFIER_RATES.model_copy(update={"model": "another"})
+
+
+def hold_bounded(tracker, session="s", input_tokens=2820, output_tokens=512,
+                 rates=CLASSIFIER_RATES):
+    return tracker.try_reserve(
+        session, config.token_cost_gbp(rates, input_tokens, output_tokens), rates=rates,
+        ttl_sec=60, input_tokens=input_tokens, output_tokens=output_tokens,
+    )
+
+
+def test_an_overshoot_is_recorded_in_full_and_blocks_the_model(tracker, database, caplog):
+    held = hold_bounded(tracker)
+    usage = TokenUsage(prompt_tokens=80_000, candidates_tokens=100)
+    reserved_nano = config.token_cost_nano(CLASSIFIER_RATES, 2820, 512)
+    cost = config.token_cost_nano(CLASSIFIER_RATES, 80_000, 100)
+    result = tracker.commit(held, usage)
+    assert result.cost_gbp == result.budget.spent_gbp == cost / GBP
+    assert result.overshoot_gbp == (cost - reserved_nano) / GBP and not result.estimated
+    assert result.budget.blocked_models == ["gemini/gemini-3.5-flash-lite"]
+    [block] = tracker.model_blocks()
+    assert (block.provider, block.model, block.reservation_id) == (
+        "gemini", "gemini-3.5-flash-lite", held
+    )
+    assert (block.reserved_nano, block.charged_nano) == (reserved_nano, cost)
+    assert (block.input_bound_tokens, block.input_tokens) == (2820, 80_000)
+    assert (block.output_bound_tokens, block.output_tokens) == (512, 100)
+    refusal = hold_bounded(tracker, "another session")
+    assert refusal.kind == "block"
+    assert refusal.message.startswith(budget_store.BLOCK_PREFIX + " (")
+    for text in (refusal.message, caplog.text):
+        assert "input over the reserved 2820 tokens by 77180" in text
+        assert f"cost over by £{(cost - reserved_nano) / GBP:.9f}".rstrip("0") in text
+        assert "output over" not in text
+    assert refusal.message.endswith("An operator must unblock it.")
+    assert reserve(tracker, "k:client", 0.0001) is None  # RATES names that model
+    assert isinstance(hold_bounded(tracker, rates=OTHER_RATES), str)
+
+
+def test_the_block_is_seen_by_another_process(tracker):
+    tracker.commit(hold_bounded(tracker), OVER)
+    code = (
+        "from core import budget_store\n"
+        "from core.schemas import ModelRates\n"
+        f"rates = ModelRates(**{CLASSIFIER_RATES.model_dump()!r})\n"
+        "print(budget_store.get_tracker().try_reserve('x', 0.0001, rates=rates, ttl_sec=9).kind)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=PROJECT_ROOT, env=os.environ,
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.stdout.strip() == "block", result.stderr
+
+
+def test_calls_in_flight_finish_and_each_overshoot_adds_a_block(tracker):
+    first, second = hold_bounded(tracker, "a"), hold_bounded(tracker, "b")
+    tracker.commit(first, OVER)
+    result = tracker.commit(second, TokenUsage(prompt_tokens=2820, candidates_tokens=900))
+    assert result.cost_gbp > 0 and len(tracker.model_blocks()) == 2
+    message = tracker.budget_refusal("x", CLASSIFIER_RATES)
+    assert "output over the reserved 512 tokens by 388" in message  # the latest
+    assert "input over" not in message
+    assert tracker.unblock("gemini", "gemini-3.5-flash-lite") == 2
+    assert tracker.model_blocks() == []
+    assert len(tracker.model_blocks(include_cleared=True)) == 2
+
+
+def test_no_block_without_a_cost_above_the_reservation(tracker, caplog):
+    # Exactly the reservation.
+    tracker.commit(
+        hold_bounded(tracker), TokenUsage(prompt_tokens=2820, candidates_tokens=512)
+    )
+    # Over a token bound, within the cost: only a warning.
+    tracker.commit(
+        hold_bounded(tracker), TokenUsage(prompt_tokens=100, candidates_tokens=513)
+    )
+    assert "exceeded a token bound within its reservation: output over" in caplog.text
+    # An estimated charge, even of a reservation of nothing.
+    tracker.charge_estimated(hold_bounded(tracker))
+    # Unconfirmed output taking the charge above it.
+    result = tracker.commit(
+        hold_bounded(tracker),
+        TokenUsage(prompt_tokens=100, candidates_tokens=500, unconfirmed_output_tokens=900),
+    )
+    assert result.cost_gbp > config.token_cost_gbp(CLASSIFIER_RATES, 2820, 512)
+    assert tracker.model_blocks() == []
+    # One nano-pound of tokens above it.
+    tracker.commit(
+        hold_bounded(tracker), TokenUsage(prompt_tokens=2821, candidates_tokens=512)
+    )
+    assert len(tracker.model_blocks()) == 1
+
+
+def test_a_reservation_without_a_model_cannot_block(database):
+    create_v1_database(database, V2_DUMP)
+    tracker = budget_store.get_tracker()
+    tracker.commit("res-live", OVER)
+    assert tracker.model_blocks() == []
+
+
+def test_a_saturated_cost_blocks(tracker):
+    tracker.commit(hold_bounded(tracker), TokenUsage(prompt_tokens=10**30))
+    [block] = tracker.model_blocks()
+    assert block.charged_nano == config.MAX_AMOUNT_NANO
+
+
+async def test_the_fallback_write_blocks_when_the_commit_failed(tracker, monkeypatch):
+    breaks(monkeypatch, tracker, "commit")
+    held = hold_bounded(tracker)
+
+    async def over():
+        return OVER
+
+    with pytest.raises(metering.SettlementFailed):
+        await metering.settle(
+            tracker, "s", held, over, lambda reply: reply, reserved_gbp=0.0017,
+            rates=CLASSIFIER_RATES,
+        )
+    [block] = tracker.model_blocks()
+    assert block.charged_nano == config.token_cost_nano(CLASSIFIER_RATES, 80_000, 100)
+    assert block.reserved_nano == config.token_cost_nano(CLASSIFIER_RATES, 2820, 512)
+
+
+@pytest.mark.parametrize("rates", [CLASSIFIER_RATES, OTHER_RATES], ids=["same", "other"])
+def test_a_written_off_late_overshoot_still_blocks(tracker, database, rates):
+    held = hold_bounded(tracker, rates=rates)
+    expire(database)
+    tracker.write_off_estimated(apply=True)
+    tracker.commit(held, OVER)
+    assert [b.model for b in tracker.model_blocks()] == [rates.model]
+
+
+def test_a_reset_does_not_unblock_and_the_command_does(tracker, database):
+    tracker.commit(hold_bounded(tracker, "k:s"), OVER)
+    tracker.reset("k:s")
+    tracker.reset_client("k")
+    assert hold_bounded(tracker, "k:s").kind == "block"
+    before = dump(database)
+    listed = cli("blocks", "--db", database)
+    assert "gemini gemini-3.5-flash-lite: BLOCKED" in listed.stdout, listed.stderr
+    assert "input 80000 tokens (bound 2820)" in listed.stdout and dump(database) == before
+    wrong = cli("unblock", "--db", database, "--provider", "gemini", "--model", "other")
+    assert wrong.returncode == 1 and "No block is open" in wrong.stderr
+    done = cli("unblock", "--db", database, "--provider", "gemini", "--model",
+               "gemini-3.5-flash-lite")
+    assert done.returncode == 0 and "Cleared 1 blocks" in done.stdout, done.stderr
+    assert "unblocked model" in done.stderr
+    assert isinstance(hold_bounded(tracker, "k:s"), str)
+    assert "cleared 2" in cli("blocks", "--db", database).stdout
+    # Nothing changed: the next such call blocks again.
+    tracker.commit(hold_bounded(tracker), OVER)
+    assert hold_bounded(tracker).kind == "block"
+
+
+@pytest.mark.parametrize("command", [["blocks"], ["unblock", "--provider", "p", "--model", "m"]])
+def test_block_commands_need_schema_3(database, command):
+    create_v1_database(database, V2_DUMP)
+    result = cli(*command, "--db", database)
+    assert result.returncode == 1 and "needs schema version 3" in result.stderr
+
+
+def test_a_block_survives_retention_backup_and_restore(tracker, database, tmp_path):
+    tracker.commit(hold_bounded(tracker), OVER)
+    age(database)
+    tracker.apply_retention(1)
+    restored = tmp_path / "restored.db"
+    storage.restore_database(tracker.backup(tmp_path / "copy.bak"), restored)
+    assert query(restored, "SELECT * FROM model_blocks") == query(
+        database, "SELECT * FROM model_blocks"
+    )
+    assert len(tracker.model_blocks()) == 1
+
+
+@pytest.mark.parametrize("limit", ["session", "client", "global"])
+def test_a_cap_refusal_names_the_cap_and_its_estimated_part(tracker, monkeypatch, limit):
+    monkeypatch.setenv(f"{limit.upper()}_BUDGET_CAP_GBP", "0.005")
+    tracker.charge_estimated(reserve(tracker, "k:s", 0.0031))
+    refusal = hold_bounded(tracker, "k:s", 100_000)
+    assert refusal.kind == limit
+    assert refusal.message == (
+        f"Budget cap: this call could exceed the {limit} cap, so it was not made."
+        f" {limit.capitalize()} cap: £0.0031 of £0.005 is estimated spend."
+    )
+    assert tracker.budget_refusal("k:s") is None
+    tracker.charge_estimated(reserve(tracker, "k:s", 0.0019))
+    assert tracker.budget_refusal("k:s") == (
+        f"Budget cap: the {limit} cap is reached."
+        f" {limit.capitalize()} cap reached: £0.005 of £0.005 is estimated spend."
+    )
+
+
+def test_a_cap_refusal_without_estimates_says_nothing_about_them(tracker):
+    tracker.set_session_cap("s", 0.0001)
+    assert hold_bounded(tracker).message == (
+        "Budget cap: this call could exceed the session cap, so it was not made."
+    )
+
+
+def test_a_block_is_reported_ahead_of_a_cap(tracker):
+    tracker.commit(hold_bounded(tracker), OVER)
+    tracker.set_session_cap("s", 0.0)
+    assert hold_bounded(tracker).kind == "block"
+    assert tracker.budget_refusal("s", CLASSIFIER_RATES).startswith(budget_store.BLOCK_PREFIX)
+    assert "session cap is reached" in tracker.budget_refusal("s", OTHER_RATES)
+
+
+def test_the_cause_is_decided_with_the_reservation(tracker, monkeypatch):
+    """An unblock between the refusal and a second read could not change its cause."""
+    tracker.commit(hold_bounded(tracker), OVER)
+    transactions = []
+    real = tracker._transaction
+
+    def counted(*args):
+        transactions.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(tracker, "_transaction", counted)
+    refusal = hold_bounded(tracker)
+    tracker.unblock("gemini", "gemini-3.5-flash-lite")
+    assert refusal.kind == "block" and len(transactions) == 1
+
+
+async def test_a_blocked_classifier_blocks_through_the_guard(monkeypatch, sandbox):
+    """With a £0.002 cap and usage costing far more."""
+    model = loop_model(monkeypatch, (9_500, 8_000))
+    tracker = budget_store.get_tracker()
+    tracker.set_session_cap("demo", 0.002)
+    first = (await run_guarded()).guard
+    assert first.decision is Decision.ALLOW and first.cost_gbp > 0.018
+    # In the same session the cap is closed too, and the block is the reason given.
+    second = (await run_guarded()).guard
+    third = await guard_core.evaluate_action("execute_python", {"code": "1"}, "other")
+    for guard, gates in ((second, []), (third, ["REGEX"])):
+        assert (guard.decision, guard.stage) == (Decision.BLOCK, "BUDGET")
+        assert guard.reason.startswith(budget_store.BLOCK_PREFIX) and guard.gates_passed == gates
+    assert tracker.recent_entries()[-1].outcome == "BLOCK budget" and model.calls == 1
+    regex = await guard_core.evaluate_action("execute_python", {"code": "import socket"}, "other")
+    assert regex.stage == "REGEX"
+
+
+async def test_a_blocked_agent_model_stops_the_turn(monkeypatch, sandbox):
+    settings = config.get_settings()
+    tracker = budget_store.get_tracker()
+    tracker.commit(
+        hold_bounded(tracker, rates=settings.rates_for(settings.agent)), OVER
+    )
+    monkeypatch.setattr(guard_core, "evaluate_action", allowed)
+    events = [e async for e in agent_loop.run_agent_workflow("do it")]
+    [turn] = [e.result.guard for e in events if e.type == "step_finished" and e.index == 0
+              and e.result.tool_name == "agent_turn"]
+    assert turn.reason.startswith(budget_store.BLOCK_PREFIX) and turn.stage == "BUDGET"
+
+
+async def test_an_over_limit_reply_blocks_only_above_its_reservation(
+    monkeypatch, server, sandbox
+):
+    set_role(
+        monkeypatch, "CLASSIFIER", provider="openai", base_url=server.url, api_key=KEY,
+        model="m", input_cost_per_1m_usd=1, output_cost_per_1m_usd=2,
+    )
+    tracker = budget_store.get_tracker()
+    # Unused input hides the excess output.
+    server.body = FakeOpenAI.reply(text=VERDICT)
+    server.body["usage"] = {"prompt_tokens": 10, "completion_tokens": 600}
+    assert (await run_guarded()).guard.decision is Decision.BLOCK
+    assert tracker.model_blocks() == []
+    server.body["usage"] = {"prompt_tokens": 10, "completion_tokens": 6000}
+    assert (await run_guarded()).guard.decision is Decision.BLOCK
+    [block] = tracker.model_blocks()
+    assert block.output_tokens == 6000 and block.output_bound_tokens == 512
+
+
+async def test_a_cancelled_try_reserve_releases(tracker, database, monkeypatch):
+    gate = Gate(monkeypatch, tracker, "try_reserve")
+    task = asyncio.create_task(
+        tracker.atry_reserve("s", 0.001, rates=RATES, ttl_sec=60)
+    )
+    await gate.wait_entered()
+    task.cancel()
+    gate.open.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert held_rows(database) == []
+
+
+async def test_the_new_async_ledger_calls_stay_off_the_event_loop(tracker, monkeypatch):
+    threads = {}
+    for name in ("try_reserve", "budget_refusal", "record_unsettled", "charge_estimated"):
+        real = getattr(tracker, name)
+
+        def watched(*args, real=real, name=name, **kwargs):
+            threads[name] = threading.current_thread() is threading.main_thread()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(tracker, name, watched)
+    held = await tracker.atry_reserve("s", 0.001, rates=RATES, ttl_sec=60)
+    await tracker.arecord_unsettled(held, USAGE)
+    await tracker.acharge_estimated(held)
+    await tracker.abudget_refusal("s", RATES)
+    assert len(threads) == 4 and not any(threads.values())
+
+
+# --- the console (2.5, note D4) ---
+
+CONSOLE = PROJECT_ROOT / "app" / "static" / "console.js"
+
+
+def test_the_console_matches_the_servers_block_prefix():
+    assert f"const BLOCK_PREFIX = '{budget_store.BLOCK_PREFIX}';" in CONSOLE.read_text()
+
+
+# Runs the console's own script against a page of blank elements.
+HARNESS = """
+const vm = require('vm');
+const fs = require('fs');
+const elements = {};
+const element = () => {
+  const classes = new Set();
+  const node = {
+    textContent: '', style: {}, dataset: {}, children: [], hidden: false, value: '', classes,
+    classList: {
+      toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); },
+      add: (name) => classes.add(name), remove: (name) => classes.delete(name),
+    },
+    append: (...added) => node.children.push(...added),
+    insertBefore: (added) => node.children.push(added),
+  };
+  return new Proxy(node, {
+    get: (target, key) => (key in target ? target[key] : () => element()),
+  });
+};
+const never = () => new Promise(() => {});
+const context = vm.createContext({
+  console, fetch: never, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => 0,
+  window: { matchMedia: () => element(), addEventListener: () => {},
+            location: { origin: '' } },
+  document: {
+    getElementById: (id) => (elements[id] ??= element()),
+    querySelectorAll: () => [], createElement: element, addEventListener: () => {},
+    fonts: { ready: never() },
+  },
+  navigator: {},
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+const [guard, budget] = JSON.parse(process.argv[2]);
+context.guard = guard;
+context.budget = budget;
+vm.runInContext(
+  `state.budget = budget; state.session = budget.session_id;
+   state.breaker = guard ? breakerFor(guard, budget) : null; renderBudget();`, context);
+const read = (id) => ({ text: elements[id].textContent, classes: [...elements[id].classes] });
+console.log(JSON.stringify({
+  breaker: vm.runInContext('state.breaker', context),
+  note: read('c4-note'), meter: read('meter-text'), bar: read('meter-bar'),
+}));
+"""
+
+
+def render(guard, **budget):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    status = {
+        "session_id": "demo", "spent_gbp": 0.001, "reserved_gbp": 0, "remaining_gbp": 0.049,
+        "cap_gbp": 0.05, "global_spent_gbp": 0.001, "global_cap_gbp": 0.5,
+        "is_exceeded": False, "blocked_models": [], **budget,
+    }
+    result = subprocess.run(
+        [node, "-e", HARNESS, str(CONSOLE), json.dumps([guard, status])],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+BLOCKED = ["gemini/gemini-3.5-flash-lite"]
+
+
+def test_the_console_shows_a_block_as_a_block():
+    reason = f"{budget_store.BLOCK_PREFIX} (cost over by £0.01). An operator must unblock it."
+    shown = render({"stage": "BUDGET", "reason": reason}, blocked_models=BLOCKED)
+    assert shown["breaker"] == "block"
+    assert shown["note"]["text"] == (
+        "Circuit breaker open: a model is blocked after a charge above its reservation."
+        " Reset does not clear it. Blocked: gemini/gemini-3.5-flash-lite."
+    )
+    assert shown["note"]["classes"] == ["alert-text"]
+    assert shown["meter"]["text"].endswith("· MODEL BLOCKED")
+    assert "red" not in shown["bar"]["classes"]
+    assert "cap" not in shown["note"]["text"].replace("Circuit", "")
+
+
+def test_the_console_still_names_a_cap():
+    shown = render({"stage": "BUDGET", "reason": "Budget cap: x"}, remaining_gbp=0.0)
+    assert shown["breaker"] == "session" and "session cap" in shown["note"]["text"]
+    assert "red" in shown["bar"]["classes"] and "BREAKER OPEN" in shown["meter"]["text"]
+
+
+def test_the_console_notes_a_block_while_no_breaker_is_open():
+    assert render(None)["note"]["text"] == "Within budget"
+    assert render(None, blocked_models=BLOCKED)["note"]["text"] == (
+        "A model is blocked after a charge above its reservation."
+        " Blocked: gemini/gemini-3.5-flash-lite."
+    )
+    assert render(None, blocked_models=BLOCKED, is_exceeded=True)["note"]["text"] == (
+        "Budget cap reached"
+    )

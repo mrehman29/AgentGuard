@@ -272,7 +272,7 @@ def test_calls_and_a_reset_between_batches_are_counted(tmp_path, monkeypatch):
     costs = []
 
     def work(stop):
-        costs.append(tracker.commit(reserve(tracker, "big", 0.00001), USAGE).cost_gbp)
+        costs.append(tracker.commit(reserve(tracker, "big", 0.001), USAGE).cost_gbp)
         if len(costs) == 2:
             tracker.reset("big")  # half of its old rows are summarised, half are not
 
@@ -335,7 +335,7 @@ def test_a_waiting_writer_gets_the_lock_between_batches(tmp_path, monkeypatch, w
     admitted = []
 
     def call(n):
-        held = reserve(tracker, f"w{n}", 0.00001)
+        held = reserve(tracker, f"w{n}", 0.001)
         admitted.append(len(started))
         tracker.commit(held, USAGE)
 

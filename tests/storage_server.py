@@ -25,7 +25,7 @@ from core.providers import ModelReply, ToolCall
 from core.schemas import SandboxResult, TokenUsage
 
 SYNC_METHODS = (
-    "_create_schema", "check_budget", "reserve", "commit", "release", "set_session_cap",
+    "_create_schema", "check_budget", "reserve", "try_reserve", "budget_refusal", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "apply_retention", "backup",
     "charge_estimated", "record_unsettled",
 )
