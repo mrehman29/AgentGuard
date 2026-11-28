@@ -19,6 +19,16 @@ ROLE_SETTINGS = tuple(
 )
 
 
+# Sandbox settings from the shell would change what the sandbox tests prove. To run
+# the suite against another daemon or runtime, set AGENTGUARD_TEST_SANDBOX_<name>.
+for name in ("DOCKER_HOST", "DOCKER_RUNTIME", "REQUIRE_ROOTLESS", "RUNTIME_LIMITS_VERIFIED"):
+    chosen = os.environ.get(f"AGENTGUARD_TEST_SANDBOX_{name}")
+    if chosen is None:
+        os.environ.pop(f"SANDBOX_{name}", None)
+    else:
+        os.environ[f"SANDBOX_{name}"] = chosen
+
+
 @pytest.fixture(autouse=True)
 def pin_default_preset3_cap(monkeypatch):
     monkeypatch.delenv("PRESET3_SESSION_CAP_GBP", raising=False)

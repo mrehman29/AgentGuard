@@ -65,6 +65,10 @@ class Settings:
     sandbox_provider: str
     sandbox_docker_image: str
     cloudrun_sandbox_url: str
+    sandbox_docker_host: str  # empty: the docker client's own default
+    sandbox_docker_runtime: str  # empty: the daemon's default
+    sandbox_require_rootless: bool
+    sandbox_runtime_limits_verified: bool
     sqlite_db_path: Path
     budget_reserve_input_tokens: int
     preset3_session_cap_gbp: float
@@ -139,6 +143,25 @@ def get_settings() -> Settings:
         if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
             raise ConfigError(f"{name} must be a finite number above zero")
         return value
+
+    def _switch(name: str) -> bool:
+        raw = _text(name, "0")
+        if raw not in ("0", "1"):
+            raise ConfigError(f"{name} must be 0 or 1")
+        return raw == "1"
+
+    def _docker_host() -> str:
+        host = _text("SANDBOX_DOCKER_HOST", "")
+        # A network address would expose the daemon. The message omits the value.
+        if host and not (host.startswith("unix:///") and all("!" <= c <= "~" for c in host)):
+            raise ConfigError("SANDBOX_DOCKER_HOST must be a unix:///path address")
+        return host
+
+    def _docker_runtime() -> str:
+        runtime = _text("SANDBOX_DOCKER_RUNTIME", "")
+        if runtime and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", runtime):
+            raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
+        return runtime
 
     def _api_key(name: str) -> str:
         key = _text(name, "")
@@ -321,6 +344,10 @@ def get_settings() -> Settings:
         sandbox_provider=_text("SANDBOX_PROVIDER", "docker"),
         sandbox_docker_image=_text("SANDBOX_DOCKER_IMAGE", "agentguard-sandbox:latest"),
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
+        sandbox_docker_host=_docker_host(),
+        sandbox_docker_runtime=_docker_runtime(),
+        sandbox_require_rootless=_switch("SANDBOX_REQUIRE_ROOTLESS"),
+        sandbox_runtime_limits_verified=_switch("SANDBOX_RUNTIME_LIMITS_VERIFIED"),
         sqlite_db_path=db_path,
         budget_reserve_input_tokens=reserve_input_tokens,
         preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),

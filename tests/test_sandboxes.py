@@ -1,17 +1,28 @@
-"""Sandbox tests (Track B). Docker tests are skipped without a daemon and image."""
+"""Sandbox tests (Track B). Docker tests are skipped without a daemon and image.
+
+The image under test is SANDBOX_DOCKER_IMAGE; build it from sandbox/ first, an
+outdated one fails. test_image_starts_from_the_pinned_base may use the network.
+Check the skips with pytest -rs.
+"""
 
 import ast
 import asyncio
+import asyncio.base_subprocess
 import base64
+import ctypes
 import errno
 import json
+import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -19,15 +30,19 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from core import schemas
-from core.config import get_settings
+from core.config import ConfigError, get_settings
 from core.schemas import SandboxRequest
-from sandbox import cloudrun_provider, docker_provider, get_sandbox_provider, worker
+from sandbox import cloudrun_provider, docker_provider, get_sandbox_provider, subprocesses, worker
 from sandbox.cloudrun_provider import CloudRunSandboxProvider
 from sandbox.docker_provider import DockerSandboxProvider
 
 SANDBOX_DIR = Path(worker.__file__).parent
+needs_x86 = pytest.mark.skipif(
+    worker._architecture() != "x86_64", reason="worker filter is x86_64 only"
+)
 
 
 def _same_fields(model, contract):
@@ -47,18 +62,21 @@ def test_worker_models_match_the_contracts():
     assert worker.MAX_OUTPUT_CHARS == schemas.MAX_OUTPUT_CHARS
 
 
-@pytest.fixture(scope="module")
-def worker_url():
+@contextmanager
+def host_worker(patch="", **env):
     """The real worker, in its own process, on a free local port.
 
-    Test client and code both connect from loopback, so this one opts out of the
-    refusal of local requests.
+    Test client and code both connect from loopback, so it opts out of the
+    refusal of local requests. patch runs in that process before it serves.
     """
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
+    source = f"import worker\n{patch}\nworker.serve('127.0.0.1')"
     process = subprocess.Popen(
-        [sys.executable, "-c", "import worker; worker.serve('127.0.0.1')"],
+        [sys.executable, "-c", source],
         cwd=SANDBOX_DIR,
         env={
             **os.environ,
@@ -66,6 +84,7 @@ def worker_url():
             "PYTHONDONTWRITEBYTECODE": "1",
             "AGENTGUARD_CANARY": "leaked",
             worker.ALLOW_LOCAL_ENV: "1",
+            **env,
         },
     )
     url = f"http://127.0.0.1:{port}"
@@ -78,10 +97,17 @@ def worker_url():
                 time.sleep(0.1)
         else:
             pytest.fail("worker did not start")
-        yield url
+        yield url, process
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def worker_url():
+    """A host worker whose code may use sockets: some tests attack it with them."""
+    with host_worker(**{worker.ALLOW_EGRESS_ENV: "1"}) as (url, _):
+        yield url
 
 
 def post(url, code, timeout_sec=5):
@@ -197,10 +223,32 @@ def test_worker_rejects_invalid_requests(worker_url, body):
     assert httpx.post(f"{worker_url}/execute", json=body, trust_env=False).status_code == 422
 
 
+def released(transport):
+    pipes = transport._pipes.values()
+    return transport._closed and all(pipe is None or pipe.disconnected for pipe in pipes)
+
+
+@pytest.fixture(autouse=True)
+def transports(monkeypatch):
+    """No test may leave a subprocess transport open or one of its pipes connected."""
+    made = []
+    base = asyncio.base_subprocess.BaseSubprocessTransport
+    real = base.__init__
+
+    def recording(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(base, "__init__", recording)
+    yield made
+    assert [transport for transport in made if not released(transport)] == []
+
+
 @pytest.fixture(autouse=True)
 def no_stale_sweep(monkeypatch):
     """Only the sweep tests remove containers they did not just start."""
     monkeypatch.setattr(docker_provider, "_swept", True)
+    monkeypatch.setattr(docker_provider, "_warned_rootful", True)
 
 
 def _docker_ready():
@@ -333,7 +381,7 @@ async def test_docker_limits_processes_and_memory(containers):
         "        if os.fork() == 0:\n            time.sleep(30); os._exit(0)\n        n += 1\n"
         "except OSError:\n    pass\nprint(n)"
     )
-    assert int(forks.stdout) < 64
+    assert 32 < int(forks.stdout) < 64  # refused by the limit, not from the start
     memory = await docker_run("x = bytearray(600 * 1024 * 1024); print('NO LIMIT')")
     assert memory.exit_code != 0 and "NO LIMIT" not in memory.stdout
 
@@ -408,6 +456,7 @@ async def test_docker_missing_image_is_unavailable(monkeypatch):
 
 async def test_docker_unreachable_daemon_is_unavailable(monkeypatch):
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("SANDBOX_DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
     await _assert_unavailable()
 
@@ -428,6 +477,64 @@ async def test_docker_hung_client_is_unavailable_and_bounded(monkeypatch, tmp_pa
     result = await docker_run("print(1)", timeout_sec=1)
     assert (result.exit_code, result.timed_out) == (125, False)
     assert time.monotonic() - start < 10
+
+
+def holding_client(tmp_path, monkeypatch, name, script):
+    """A fake command; what it starts in the shell may keep its pipes after it dies."""
+    fake = tmp_path / name
+    fake.write_text(f"#!/bin/sh\n{script}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param("exec /bin/sleep 30", id="hangs"),
+        pytest.param("/bin/sleep 3", id="child-holds-pipes"),
+        pytest.param('case "$1" in run) /bin/sleep 3;; esac', id="only-run-hangs"),
+        pytest.param(
+            'case "$1" in run) exec 3<&0; /bin/sleep 3 <&3 >/dev/null 2>&1 & ;; esac',
+            id="child-holds-unread-input",
+        ),
+    ],
+)
+async def test_docker_leaves_no_open_transport(monkeypatch, tmp_path, transports, script):
+    holding_client(tmp_path, monkeypatch, "docker", script)
+    for name, value in (("DOCKER_COMMAND_TIMEOUT_SEC", 0.2), ("KILL_WAIT_SEC", 0.1), ("HOST_GRACE_SEC", 0)):
+        monkeypatch.setattr(docker_provider, name, value)
+    # More than a pipe holds, so some input is still unwritten when the run ends.
+    result = await docker_run("#" + "\U0001f600" * 19_000, timeout_sec=1)
+    assert result.exit_code == 125
+    assert transports and all(map(released, transports))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("script", ["exec /bin/sleep 30", "/bin/sleep 3"])
+async def test_gcloud_leaves_no_open_transport(monkeypatch, tmp_path, transports, script, cancel):
+    holding_client(tmp_path, monkeypatch, "gcloud", script)
+    monkeypatch.setattr(cloudrun_provider, "TOKEN_TIMEOUT_SEC", 30 if cancel else 0.2)
+    monkeypatch.setattr(cloudrun_provider, "KILL_WAIT_SEC", 0.1)
+    task = asyncio.create_task(cloudrun_provider._gcloud_identity_token())
+    if cancel:
+        await asyncio.sleep(0.1)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else cloudrun_provider._Unavailable):
+        await task
+    assert len(transports) == 1 and released(transports[0])
+
+
+@pytest.mark.parametrize("script", ["exec /bin/sleep 30", "/bin/sleep 3"])
+async def test_close_process_releases_everything_before_it_returns(tmp_path, transports, script):
+    (tmp_path / "command").write_text(f"#!/bin/sh\n{script}\n")
+    (tmp_path / "command").chmod(0o755)
+    pipe = asyncio.subprocess.PIPE
+    process = await asyncio.create_subprocess_exec(
+        str(tmp_path / "command"), stdin=pipe, stdout=pipe, stderr=pipe
+    )
+    await asyncio.sleep(0.2)  # long enough for the shell to start what it runs
+    await subprocesses.close_process(process, 0.1)
+    assert released(transports[0]) and process.returncode == -signal.SIGKILL
 
 
 def jwt(exp):
@@ -670,14 +777,19 @@ print(sent)
 """
 
 
-@pytest.fixture
-def image_worker():
-    """The worker as the image starts it. Requests from the test arrive from outside."""
+@contextmanager
+def container_worker(*options, command=(), wait=True):
+    """The worker as the image starts it. Requests from the test arrive from outside.
+
+    Its memory and process limits protect the host and sit above the limits the
+    worker sets on the code, so a test sees which of the two acted.
+    """
     name = f"agentguard-test-worker-{os.urandom(4).hex()}"
     image = get_settings().sandbox_docker_image
     subprocess.run(
         ["docker", "run", "-d", "--rm", "--pull", "never", "--name", name,
-         "-p", "127.0.0.1::8080", image],
+         "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "256",
+         "-p", "127.0.0.1::8080", *options, image, *command],
         check=True, capture_output=True,
     )  # fmt: skip
     try:
@@ -685,17 +797,45 @@ def image_worker():
             ["docker", "port", name, "8080"], check=True, capture_output=True, text=True
         ).stdout.strip().rsplit(":", 1)[1]
         url = f"http://127.0.0.1:{port}"
-        for _ in range(100):
+        for _ in range(100 if wait else 0):
             try:
                 if httpx.get(f"{url}/health", trust_env=False).status_code == 200:
                     break
             except httpx.TransportError:
                 time.sleep(0.1)
         else:
-            pytest.fail("worker container did not start")
+            if wait:
+                pytest.fail("worker container did not start")
         yield url, name
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+@pytest.fixture
+def image_worker():
+    """An image worker whose code may use sockets, for the tests that attack it."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    with container_worker("-e", f"{worker.ALLOW_EGRESS_ENV}=1") as running_worker:
+        yield running_worker
+
+
+@pytest.fixture
+def strict_worker():
+    """An image worker exactly as deployed."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    with container_worker() as running_worker:
+        yield running_worker
+
+
+def gone(name):
+    """True once the container has exited (--rm then removes it)."""
+    for _ in range(50):
+        if not running(name):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 @needs_docker
@@ -792,9 +932,11 @@ def test_image_never_opts_out():
             check=True, capture_output=True, text=True,
         ).stdout
     )
-    assert worker.ALLOW_LOCAL_ENV not in json.dumps(config)
     assert config["Cmd"] == ["python3", "worker.py"] and not config.get("Entrypoint")
-    assert worker.ALLOW_LOCAL_ENV not in (SANDBOX_DIR / "Dockerfile").read_text()
+    assert f"{worker.IMAGE_ENV}=1" in config["Env"]
+    for opt_out in (worker.ALLOW_LOCAL_ENV, worker.ALLOW_EGRESS_ENV):
+        assert opt_out not in json.dumps(config)
+        assert opt_out not in (SANDBOX_DIR / "Dockerfile").read_text()
 
 
 async def gate(client, headers=(), kind="http"):
@@ -990,3 +1132,1688 @@ async def test_docker_parallel_runs_are_limited(monkeypatch):
     assert peak == limit
     assert results[1:-1] == [str(i) for i in range(1, limit * 3 - 1)]
     assert await docker_run("after") == "after"  # no slot was lost
+
+
+# --- #37 sandbox hardening ---
+
+# AC1 and AC2: decision logic, against a fake docker client.
+
+ROOTLESS_INFO = {
+    "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
+    "CgroupDriver": "systemd",
+    "MemoryLimit": True,
+    "SwapLimit": True,
+    "CpuCfsQuota": True,
+    "PidsLimit": True,
+    "DefaultRuntime": "runc",
+    "Runtimes": {"runc": {}, "runsc": {}},
+}
+ROOTFUL_INFO = ROOTLESS_INFO | {"SecurityOptions": ["name=apparmor"]}
+
+FAKE_DOCKER = """#!{python}
+import json, pathlib, sys, time
+base = pathlib.Path({base!r})
+args = sys.argv[1:]
+with (base / "calls").open("a") as calls:
+    calls.write(json.dumps(args) + "\\n")
+if args[0] == "--host":
+    args = args[2:]
+if args[0] == "info":
+    if (base / "info_hangs").exists():
+        time.sleep(30)
+    print((base / "info").read_text())
+    sys.exit(int((base / "info_exit").read_text()))
+if args[0] == "ps":
+    print("agentguard-" + "0" * 32)
+if args[0] == "inspect":
+    created = base / "created"
+    when = created.read_text() if created.exists() else "2000-01-01T00:00:00+00:00"
+    print("/agentguard-" + "0" * 32 + " " + when)
+if args[0] == "run":
+    sys.stdin.read()
+    if (base / "no_marker").exists():
+        print("docker: failed to start", file=sys.stderr)
+        sys.exit(127)
+    print(args[-1], file=sys.stderr)
+    print("ran")
+"""
+
+
+class FakeDocker:
+    def __init__(self, base):
+        self.base = base
+        script = base / "docker"
+        script.write_text(FAKE_DOCKER.format(python=sys.executable, base=str(base)))
+        script.chmod(0o755)
+        self.info(ROOTLESS_INFO)
+
+    def info(self, value, exit_code=0):
+        text = value if isinstance(value, str) else json.dumps(value)
+        (self.base / "info").write_text(text)
+        (self.base / "info_exit").write_text(str(exit_code))
+
+    def calls(self, command=None):
+        log = self.base / "calls"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        if command is None:
+            return calls
+        return [c for c in calls if (c[2] if c[0] == "--host" else c[0]) == command]
+
+
+@pytest.fixture
+def fake_docker(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    for name in ("DOCKER_HOST", "DOCKER_RUNTIME", "REQUIRE_ROOTLESS", "RUNTIME_LIMITS_VERIFIED"):
+        monkeypatch.delenv(f"SANDBOX_{name}", raising=False)
+    return FakeDocker(tmp_path)
+
+
+async def _assert_refused(fake_docker, detail):
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.timed_out, result.stdout) == (125, False, "")
+    assert detail in result.stderr
+    assert fake_docker.calls("run") == []
+    assert await DockerSandboxProvider().health_check() is False
+
+
+async def test_rootless_requirement_accepts_a_limited_rootless_daemon(fake_docker, monkeypatch):
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.stdout) == (0, "ran\n")
+    assert await DockerSandboxProvider().health_check() is True
+    await docker_run("print(1)")
+    assert len(fake_docker.calls("info")) == 3  # checked every time
+
+
+@pytest.mark.parametrize(
+    "info,exit_code,detail",
+    [
+        (ROOTFUL_INFO, 0, "not rootless"),
+        (ROOTLESS_INFO | {"SecurityOptions": None}, 0, "not rootless"),
+        (ROOTLESS_INFO | {"CgroupDriver": "none"}, 0, "cgroup driver"),
+        (ROOTLESS_INFO | {"MemoryLimit": False}, 0, "MemoryLimit"),
+        (ROOTLESS_INFO | {"SwapLimit": False}, 0, "SwapLimit"),
+        (ROOTLESS_INFO | {"CpuCfsQuota": False}, 0, "CpuCfsQuota"),
+        (ROOTLESS_INFO | {"PidsLimit": False}, 0, "PidsLimit"),
+        (ROOTLESS_INFO, 1, "did not answer"),
+        ("not json", 0, "did not answer"),
+        ("[]", 0, "did not answer"),
+        (ROOTLESS_INFO | {"DefaultRuntime": "runsc"}, 0, "not runc"),
+        ({k: v for k, v in ROOTLESS_INFO.items() if k != "DefaultRuntime"}, 0, "not runc"),
+    ],
+)
+async def test_rootless_requirement_refuses(fake_docker, monkeypatch, info, exit_code, detail):
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    fake_docker.info(info, exit_code)
+    await _assert_refused(fake_docker, detail)
+
+
+async def test_rootless_requirement_refuses_a_silent_daemon(fake_docker, monkeypatch):
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    monkeypatch.setattr(docker_provider, "DOCKER_COMMAND_TIMEOUT_SEC", 0.3)
+    (fake_docker.base / "info_hangs").touch()
+    await _assert_refused(fake_docker, "did not answer")
+
+
+async def test_rootless_requirement_and_other_runtimes(fake_docker, monkeypatch):
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "runsc")
+    await _assert_refused(fake_docker, "SANDBOX_RUNTIME_LIMITS_VERIFIED")
+    monkeypatch.setenv("SANDBOX_RUNTIME_LIMITS_VERIFIED", "1")
+    assert (await docker_run("print(1)")).exit_code == 0
+    # The setting vouches for the runtime only.
+    fake_docker.info(ROOTFUL_INFO)
+    assert "not rootless" in (await docker_run("print(1)")).stderr
+    # An explicit runc is what counts, whatever the daemon's default is.
+    monkeypatch.setenv("SANDBOX_RUNTIME_LIMITS_VERIFIED", "0")
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "runc")
+    fake_docker.info(ROOTLESS_INFO | {"DefaultRuntime": "runsc"})
+    assert (await docker_run("print(1)")).exit_code == 0
+
+
+async def test_every_docker_command_uses_the_configured_host(fake_docker, monkeypatch):
+    monkeypatch.setenv("SANDBOX_DOCKER_HOST", "unix:///run/agentguard/docker.sock")
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    monkeypatch.setattr(docker_provider, "_swept", False)
+    assert (await docker_run("print(1)")).exit_code == 0
+    assert await DockerSandboxProvider().health_check() is True
+    (fake_docker.base / "no_marker").touch()
+    assert (await docker_run("print(1)")).exit_code == 125
+    calls = fake_docker.calls()
+    assert {c[2] for c in calls} == {"ps", "inspect", "rm", "info", "run", "image"}
+    assert all(c[:2] == ["--host", "unix:///run/agentguard/docker.sock"] for c in calls)
+
+
+async def test_rootful_daemon_is_warned_about_once_on_first_use(fake_docker, monkeypatch, caplog):
+    monkeypatch.setattr(docker_provider, "_warned_rootful", False)
+    fake_docker.info("", 1)
+    await docker_run("print(1)")  # no answer: try again next time
+    assert "not rootless" not in caplog.text
+    fake_docker.info(ROOTFUL_INFO)
+    for _ in range(2):  # execution alone is enough: no health check needed
+        assert (await docker_run("print(1)")).exit_code == 0
+    await DockerSandboxProvider().health_check()
+    assert caplog.text.count("the Docker daemon is not rootless") == 1
+
+
+async def test_a_rootless_daemon_is_not_warned_about(fake_docker, monkeypatch, caplog):
+    monkeypatch.setattr(docker_provider, "_warned_rootful", False)
+    await docker_run("print(1)")
+    assert "not rootless" not in caplog.text
+
+
+@needs_docker
+async def test_rootless_requirement_refuses_this_rootful_daemon(monkeypatch, containers):
+    info = subprocess.run(
+        ["docker", "info", "--format", "{{json .SecurityOptions}}"],
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    if "name=rootless" in info:
+        pytest.skip("the daemon under test is rootless")
+    monkeypatch.setenv("SANDBOX_REQUIRE_ROOTLESS", "1")
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.stdout) == (125, "")
+    assert "not rootless" in result.stderr
+    assert await DockerSandboxProvider().health_check() is False
+
+
+async def test_stale_creation_time_may_contain_a_space(fake_docker, monkeypatch):
+    (fake_docker.base / "created").write_text("2000-01-01 00:00:00+00:00")
+    monkeypatch.setattr(docker_provider, "_swept", False)
+    await docker_provider._remove_stale_containers()
+    assert ["rm", "agentguard-" + "0" * 32] in fake_docker.calls("rm")
+
+
+async def test_runtime_flag_only_when_configured(fake_docker, monkeypatch):
+    await docker_run("print(1)")
+    assert "--runtime" not in fake_docker.calls("run")[-1]
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "runsc")
+    await docker_run("print(1)")
+    run = fake_docker.calls("run")[-1]
+    assert run[run.index("--runtime") + 1] == "runsc"
+    assert run.index("--runtime") < run.index(get_settings().sandbox_docker_image)
+
+
+async def test_health_requires_the_configured_runtime(fake_docker, monkeypatch):
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "runsc")
+    assert await DockerSandboxProvider().health_check() is True
+    fake_docker.info(ROOTLESS_INFO | {"Runtimes": {"runc": {}}})
+    assert await DockerSandboxProvider().health_check() is False
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        *(("SANDBOX_DOCKER_RUNTIME", v) for v in ("--privileged", "-x", "a b", "a/b", ".x")),
+        *(
+            ("SANDBOX_DOCKER_HOST", v)
+            for v in (
+                "tcp://10.0.0.1:2375",
+                "ssh://user@host",
+                "unix://relative",
+                "/var/run/docker.sock",
+                "unix:///a b",
+            )
+        ),
+        ("SANDBOX_REQUIRE_ROOTLESS", "true"),
+        ("SANDBOX_RUNTIME_LIMITS_VERIFIED", "2"),
+    ],
+)
+def test_invalid_sandbox_settings_are_refused(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=name) as error:
+        get_settings()
+    if name == "SANDBOX_DOCKER_HOST":
+        assert value not in str(error.value)
+
+
+def test_sandbox_settings_default_off(monkeypatch):
+    for name in ("DOCKER_HOST", "DOCKER_RUNTIME", "REQUIRE_ROOTLESS", "RUNTIME_LIMITS_VERIFIED"):
+        monkeypatch.delenv(f"SANDBOX_{name}", raising=False)
+    settings = get_settings()
+    assert (settings.sandbox_docker_host, settings.sandbox_docker_runtime) == ("", "")
+    assert settings.sandbox_require_rootless is False
+    assert settings.sandbox_runtime_limits_verified is False
+
+
+# AC2: start detection.
+
+
+def marked(*chunks, marker="MARK"):
+    capture = docker_provider._Capture()
+    stream = docker_provider._MarkedStream(marker, capture)
+    for chunk in chunks:
+        stream.add(chunk)
+    return stream.started, capture.text(), capture.truncated, bytes(stream.prefix)
+
+
+def test_marker_stream():
+    assert marked(b"warning\nMA", b"RK", b"\nout", b"put") == (True, "output", False, b"warning\n")
+    assert marked(b"docker: no\n") == (False, "", False, b"docker: no\n")
+    limit = docker_provider.START_PREFIX_BYTES
+    size = schemas.MAX_OUTPUT_CHARS
+    assert marked(b"w" * (limit - 5) + b"MARK\nx")[:2] == (True, "x")
+    for chunks in ((b"w" * limit + b"MARK\nx",), (b"w" * limit, b"MARK\nx")):
+        started, text, _, prefix = marked(*chunks)
+        assert (started, text, len(prefix)) == (False, "", limit)
+    assert marked(b"MARK\n" + b"e" * size)[1:3] == ("e" * size, False)
+    assert marked(b"MARK\n", b"e" * size, b"e")[1:3] == ("e" * size, True)
+
+
+async def test_start_failure_of_the_client_is_unavailable(fake_docker):
+    (fake_docker.base / "no_marker").touch()
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.timed_out) == (125, False)
+    assert "docker: failed to start" in result.stderr
+    name = fake_docker.calls("run")[0][3]
+    assert ["rm", "-f", name] in fake_docker.calls("rm")
+
+
+@needs_docker
+async def test_container_that_fails_to_start_is_unavailable(containers, monkeypatch):
+    """Docker exits 127 here, which must not pass for the code's own exit status."""
+    monkeypatch.setattr(docker_provider, "START_COMMAND", ("/agentguard-nonexistent",))
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.timed_out, result.stdout) == (125, False, "")
+    assert result.stderr.startswith("Docker sandbox unavailable")
+    assert "agentguard-nonexistent" in result.stderr
+
+
+@needs_docker
+async def test_container_without_the_interpreter_is_unavailable(containers, monkeypatch):
+    """The container and `timeout` start, python3 does not: not the code's result."""
+    flags = (*docker_provider.ISOLATION_FLAGS, "--env", "PATH=/usr/bin:/bin")
+    monkeypatch.setattr(docker_provider, "ISOLATION_FLAGS", flags)
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.timed_out, result.stdout) == (125, False, "")
+    assert result.stderr.startswith("Docker sandbox unavailable")
+    assert "python3" in result.stderr
+
+
+@needs_docker
+async def test_code_runs_as_a_script_from_standard_input(containers):
+    result = await docker_run("import sys; print(__name__, sys.argv); raise KeyError('mine')")
+    assert (result.exit_code, result.stdout) == (1, "__main__ ['-']\n"), result.stderr
+    assert result.stderr.splitlines() == [
+        "Traceback (most recent call last):",
+        '  File "<stdin>", line 1, in <module>',
+        "KeyError: 'mine'",
+    ]
+
+
+# What code can observe of the interpreter that runs it.
+INTERPRETER = """
+import os, sys
+import fastapi  # from the site packages
+print(__name__, sys.argv, sys.orig_argv, sys.executable)
+print(sys.flags)
+print(sys.path)
+print(sorted(item for item in os.environ.items() if item[0] != 'HOSTNAME'))
+print('site' in sys.modules, type(exit).__name__, type(help).__name__, sys.stdout.encoding)
+"""
+
+
+@needs_docker
+async def test_code_sees_the_same_interpreter_as_a_direct_start(containers):
+    """The start script runs without site packages; that must not reach the code."""
+    name = f"agentguard-test-direct-{os.urandom(4).hex()}"
+    try:
+        direct = subprocess.run(
+            ["docker", "run", "--rm", "--name", name, *docker_provider.ISOLATION_FLAGS,
+             *docker_provider.BLANK_PROXY_FLAGS, "-i", get_settings().sandbox_docker_image,
+             "timeout", "--signal=KILL", "10", "python3", "-I", "-u", "-"],
+            input=INTERPRETER, capture_output=True, text=True, check=True, timeout=30,
+        )  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    result = await docker_run(INTERPRETER)
+    assert (result.exit_code, result.stdout) == (0, direct.stdout), result.stderr
+    assert "no_site=0" in result.stdout and "True Quitter _Helper" in result.stdout
+
+
+@needs_docker
+async def test_unregistered_runtime_is_unavailable(containers, monkeypatch):
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "agentguard-nosuch")
+    result = await docker_run("print(1)")
+    assert (result.exit_code, result.stdout) == (125, "")
+    assert "agentguard-nosuch" in result.stderr
+    assert await DockerSandboxProvider().health_check() is False
+
+
+@needs_docker
+async def test_explicit_runc_runs(containers, monkeypatch):
+    monkeypatch.setenv("SANDBOX_DOCKER_RUNTIME", "runc")
+    assert (await docker_run("print(1)")).stdout == "1\n"
+    assert await DockerSandboxProvider().health_check() is True
+
+
+@needs_docker
+async def test_stderr_is_the_codes_own_up_to_the_full_limit(containers):
+    code = "import sys; sys.stderr.write('e' * {})"
+    result = await docker_run("import sys; sys.stderr.write('only this')")
+    assert result.stderr == "only this"
+    for size, truncated in ((schemas.MAX_OUTPUT_CHARS, False), (schemas.MAX_OUTPUT_CHARS + 1, True)):
+        result = await docker_run(code.format(size))
+        assert (len(result.stderr), result.truncated) == (schemas.MAX_OUTPUT_CHARS, truncated)
+        assert set(result.stderr) == {"e"}
+
+
+@needs_docker
+@pytest.mark.skipif(
+    os.environ.get("AGENTGUARD_TEST_SANDBOX_DOCKER_RUNTIME") != "runsc",
+    reason="runsc not selected with AGENTGUARD_TEST_SANDBOX_DOCKER_RUNTIME",
+)
+async def test_the_guest_is_gvisor(containers):
+    code = """
+import ctypes
+buffer = ctypes.create_string_buffer(65536)
+ctypes.CDLL(None).syscall(103, 3, buffer, 65536)
+print(b'gVisor' in buffer.raw)
+"""
+    assert (await docker_run(code)).stdout == "True\n"
+
+
+# AC3: the base image.
+
+NETWORK_FAILURES = (
+    "dial tcp", "no such host", "i/o timeout", "tls handshake timeout", "network is unreachable",
+    "connection refused", "connection reset", "toomanyrequests", "429 too many requests",
+    "502 bad gateway", "503 service unavailable", "temporary failure in name resolution",
+)  # fmt: skip
+
+
+def _network_failure(build_output):
+    return any(sign in build_output.lower() for sign in NETWORK_FAILURES)
+
+
+def _pinned_bases():
+    lines = (SANDBOX_DIR / "Dockerfile").read_text().splitlines()
+    return [line.split()[1] for line in lines if line.upper().startswith("FROM ")]
+
+
+def test_base_image_is_pinned_by_digest():
+    bases = _pinned_bases()
+    assert bases
+    for base in bases:
+        assert re.fullmatch(r"python:3\.11-slim@sha256:[0-9a-f]{64}", base)
+
+
+def test_only_network_failures_may_skip_the_base_check():
+    assert _network_failure("failed to do request: dial tcp: lookup x: no such host")
+    assert _network_failure("429 Too Many Requests - toomanyrequests")
+    assert not _network_failure("failed to resolve source metadata: python@sha256:00: not found")
+    assert not _network_failure("dockerfile parse error on line 1")
+
+
+def _layers(image):
+    output = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}}", image],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    return json.loads(output)
+
+
+@needs_docker
+def test_image_starts_from_the_pinned_base():
+    """May use the network: it builds a one-line image from the pinned reference."""
+    tag = f"agentguard-base-check-{os.urandom(4).hex()}"
+    build = subprocess.run(
+        ["docker", "build", "-t", tag, "-"],
+        input=f"FROM {_pinned_bases()[0]}\n", capture_output=True, text=True, timeout=300,
+    )  # fmt: skip
+    if build.returncode != 0:
+        if _network_failure(build.stderr):
+            pytest.skip(f"the registry cannot supply the pinned base: {build.stderr[-300:]}")
+        pytest.fail(build.stderr[-2000:])
+    try:
+        base = _layers(tag)
+        assert _layers(get_settings().sandbox_docker_image)[: len(base)] == base
+    finally:
+        subprocess.run(["docker", "image", "rm", tag], check=True, capture_output=True)
+
+
+@needs_docker
+def test_image_is_current():
+    """A stale image must fail, not pass the tests of an older worker."""
+    done = subprocess.run(
+        ["docker", "run", "--rm", "--pull", "never", "--network", "none",
+         "--name", f"agentguard-test-cat-{os.urandom(4).hex()}",
+         get_settings().sandbox_docker_image, "cat", "/app/worker.py"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    assert done.stdout == (SANDBOX_DIR / "worker.py").read_bytes(), "rebuild the sandbox image"
+
+
+# AC4: modes and startup.
+
+
+@pytest.fixture
+def worker_env(monkeypatch):
+    for name in (worker.IMAGE_ENV, worker.ALLOW_LOCAL_ENV, worker.ALLOW_EGRESS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker, "_architecture", lambda: "x86_64")
+    return monkeypatch
+
+
+def test_image_mode_has_every_protection(worker_env):
+    worker_env.setenv(worker.IMAGE_ENV, "1")
+    worker_env.setattr(worker.os, "getuid", lambda: worker.IMAGE_UID)
+    mode = worker._select_mode()
+    assert (mode.image, mode.filtered, mode.rules) == (True, True, worker.SYSCALL_RULES)
+
+
+@pytest.mark.parametrize("uid,arch", [(0, "x86_64"), (1000, "x86_64"), (65534, "aarch64")])
+def test_image_refuses_to_start_without_its_protections(worker_env, uid, arch):
+    worker_env.setenv(worker.IMAGE_ENV, "1")
+    worker_env.setattr(worker.os, "getuid", lambda: uid)
+    worker_env.setattr(worker, "_architecture", lambda: arch)
+    with pytest.raises(RuntimeError, match="worker image"):
+        worker._select_mode()
+
+
+def test_unmarked_worker_warns_and_never_purges(worker_env, caplog):
+    worker_env.setattr(worker.os, "getuid", lambda: worker.IMAGE_UID)
+    mode = worker._select_mode()
+    assert (mode.image, mode.filtered) == (False, True)
+    assert worker.IMAGE_ENV in caplog.text
+    purged = []
+    worker_env.setattr(worker, "_purge", lambda *args: purged.append(args))
+    worker_env.setattr(worker, "_mode", mode)
+    worker._clean(None)
+    assert purged == []
+    worker_env.setattr(worker, "_architecture", lambda: "aarch64")
+    assert worker._select_mode().filtered is False
+    assert any(r.levelno == logging.ERROR and "NOT restricted" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("name", [worker.ALLOW_LOCAL_ENV, worker.ALLOW_EGRESS_ENV])
+@pytest.mark.parametrize("value", ["1", "0"])
+def test_each_opt_out_is_logged_as_an_error(worker_env, caplog, name, value):
+    worker_env.setenv(name, value)
+    mode = worker._select_mode()
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and name in errors[0]
+    dropped = set(worker.SYSCALL_RULES) - set(mode.rules)
+    expected = {"socket", "socketpair", "io_uring_setup"}
+    assert dropped == (expected if (name, value) == (worker.ALLOW_EGRESS_ENV, "1") else set())
+
+
+def test_the_filter_has_the_planned_rules():
+    assert set(worker.SYSCALL_RULES) == {
+        "prlimit64", "sched_setaffinity", "sched_setscheduler", "sched_setparam",
+        "sched_setattr", "setpriority", "ioprio_set", "socket", "socketpair", "io_uring_setup",
+        "shmget", "semget", "msgget", "mq_open", "add_key", "request_key", "keyctl", "bpf",
+    }  # fmt: skip
+
+
+def full_mode():
+    return worker._Mode(False, True, dict(worker.SYSCALL_RULES))
+
+
+@needs_x86
+def test_self_test_passes():
+    worker._self_test(full_mode())
+
+
+@needs_x86
+@pytest.mark.parametrize("name", sorted(worker.SYSCALL_RULES))
+def test_self_test_notices_each_missing_rule(monkeypatch, name):
+    code, stdout = worker._probe(worker._Mode(False, True, {}), worker.SELF_TEST_PROBE)
+    assert code == 0
+    unfiltered = json.loads(stdout)["probes"][name]
+    if all(result == errno.EPERM for result in unfiltered):
+        pytest.skip(f"this kernel refuses {name} itself, so the self-test cannot tell")
+    real = worker.build_filter
+    monkeypatch.setattr(
+        worker, "build_filter", lambda rules: real({k: v for k, v in rules.items() if k != name})
+    )
+    with pytest.raises(RuntimeError, match=name):
+        worker._self_test(full_mode())
+
+
+@needs_x86
+@pytest.mark.parametrize(
+    "attribute,value,message",
+    [
+        ("_SECCOMP_EPERM", 0x00050000 | errno.EACCES, "is not refused"),
+        ("_SECCOMP_KILL_PROCESS", worker._SECCOMP_ALLOW, "x32 call was not killed"),
+        ("build_filter", lambda rules: b"", "is not refused"),
+        ("INT80_PROBE", "print('ready')", "32-bit call was not killed"),
+        ("SELF_TEST_PROBE", "raise SystemExit(3)", "exited with 3"),
+        ("LAUNCHER", "import sys; sys.exit(0)", "did not become ready"),
+    ],
+)
+def test_self_test_refuses_any_other_result(monkeypatch, attribute, value, message):
+    monkeypatch.setattr(worker, attribute, value)
+    with pytest.raises(RuntimeError, match=message):
+        worker._self_test(full_mode())
+
+
+@needs_x86
+def test_self_test_accepts_a_missing_32_bit_entry_and_says_so(monkeypatch, caplog):
+    fault = "import ctypes; print('ready', flush=True); ctypes.string_at(0)"
+    monkeypatch.setattr(worker, "INT80_PROBE", fault)
+    worker._self_test(full_mode())
+    assert "int 0x80 faults here" in caplog.text
+
+
+def test_worker_with_a_broken_filter_does_not_start():
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    done = subprocess.run(
+        [sys.executable, "-c",
+         "import worker; real = worker.build_filter\n"
+         "worker.build_filter = lambda r: real({k: v for k, v in r.items() if k != 'socket'})\n"
+         "worker.serve('127.0.0.1')"],
+        cwd=SANDBOX_DIR, env={**os.environ, "PORT": "0", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True, timeout=30,
+    )  # fmt: skip
+    assert done.returncode != 0
+    assert "self-test: socket is not refused" in done.stderr
+
+
+@pytest.mark.parametrize(
+    "sent,close,ready",
+    [
+        (b"R", True, True),
+        (b"", True, False),
+        (b"F", True, False),
+        (b"RF", True, False),
+        (b"RR", True, False),
+        (b"R", False, False),  # no end of file before the deadline
+        (b"", False, False),
+    ],
+)
+def test_only_exact_readiness_counts(monkeypatch, sent, close, ready):
+    monkeypatch.setattr(worker, "LAUNCH_DEADLINE_SEC", 0.2)
+    read, write = os.pipe()
+    os.write(write, sent)
+    if close:
+        os.close(write)
+    assert worker._wait_ready(read) is ready
+    if not close:
+        os.close(write)
+
+
+# Applied after startup, so only the run is affected.
+AFTER_STARTUP = """
+real_startup = worker._startup
+def startup():
+    real_startup()
+    {change}
+worker._startup = startup
+"""
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "worker.CODE_ARGV = ['/agentguard-nonexistent']",  # execve fails
+        "worker.build_filter = lambda rules: b'\\\\0' * 8",  # the filter is refused
+        "worker.LAUNCHER = 'raise SystemExit(0)'",  # no readiness at all
+        "worker.LAUNCHER = 'import sys; print(\"launcher says\")'",
+    ],
+)
+def test_launcher_failure_is_an_error_and_stops_the_worker(tmp_path, change):
+    ran = tmp_path / "ran"
+    with host_worker(AFTER_STARTUP.format(change=change)) as (url, process):
+        response = httpx.post(
+            f"{url}/execute", json={"code": f"open({str(ran)!r}, 'w')"}, trust_env=False, timeout=20
+        )
+        assert (response.status_code, response.text) == (500, "the sandbox could not start")
+        assert process.wait(timeout=10) == 1
+    assert not ran.exists()
+
+
+def test_lock_stays_held_after_a_launch_failure(monkeypatch):
+    def failed(request):
+        raise worker._LaunchFailed
+
+    monkeypatch.setattr(worker, "_run", failed)
+    monkeypatch.setattr(worker, "_run_lock", threading.Lock())
+    response = worker.execute(worker.ExecuteRequest(code=""))
+    assert response.status_code == 500 and response.background.func is worker._stop
+    assert worker._run_lock.locked()  # until the process ends
+    with pytest.raises(HTTPException) as refused:
+        worker.execute(worker.ExecuteRequest(code=""))
+    assert refused.value.status_code == 429
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "worker._kill_leftovers = lambda: 1 / 0",
+        "worker._thread_state = lambda tid: 1 / 0",
+    ],
+)
+def test_worker_stops_when_ending_a_run_fails(change):
+    with host_worker(AFTER_STARTUP.format(change=change)) as (url, process):
+        with pytest.raises(httpx.HTTPError):
+            post(url, "print(1)")
+        assert process.wait(timeout=10) == 1
+
+
+class Unexpected(BaseException):
+    pass
+
+
+def raise_unexpected(*args):
+    raise Unexpected
+
+
+@pytest.mark.parametrize("error", [RuntimeError, Unexpected])
+def test_any_failure_of_the_state_check_stops_the_worker(monkeypatch, error):
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+
+    def failing(tid):
+        raise error
+
+    monkeypatch.setattr(worker, "_thread_state", failing)
+    worker._check_state()
+    assert stopped
+
+
+@pytest.mark.parametrize("image", [True, False])
+def test_any_failure_of_the_image_cleanup_stops_the_worker(monkeypatch, tmp_path, image):
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+    monkeypatch.setattr(worker, "_mode", worker._Mode(image, True, {}))
+    monkeypatch.setattr(worker, "_remove_entry", raise_unexpected)
+    monkeypatch.setattr(worker, "PURGE_ROOTS", ())
+    if image:
+        worker._clean(str(tmp_path / "run"))
+    else:
+        with pytest.raises(Unexpected):
+            worker._clean(str(tmp_path / "run"))
+    assert bool(stopped) is image
+
+
+@pytest.mark.parametrize("attribute", ["nice", "io priority", "scheduling parameter"])
+def test_state_check_covers_every_thread(monkeypatch, attribute):
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+    release = threading.Event()
+    other = Thread(target=release.wait)
+    other.start()
+    try:
+        tid = other.native_id
+        expected = worker._thread_state(tid)
+        # Every thread of this process counts as expected except the one changed.
+        real = worker._thread_state
+        monkeypatch.setattr(worker, "_baseline", expected)
+        monkeypatch.setattr(
+            worker, "_thread_state", lambda each: real(each) if each == tid else expected
+        )
+        worker._check_state()
+        assert not stopped
+        if attribute == "nice":
+            os.setpriority(os.PRIO_PROCESS, tid, os.getpriority(os.PRIO_PROCESS, tid) + 1)
+        elif attribute == "io priority":
+            idle = ctypes.c_long(3 << 13)
+            syscall = ctypes.CDLL(None).syscall
+            assert syscall(ctypes.c_long(251), ctypes.c_long(1), ctypes.c_long(tid), idle) == 0
+        else:  # a real-time priority needs privilege, so the answer is patched
+            param = os.sched_getparam
+            monkeypatch.setattr(
+                os,
+                "sched_getparam",
+                lambda each: os.sched_param(1) if each == tid else param(each),
+            )
+        worker._check_state()
+        assert stopped
+    finally:
+        release.set()
+        other.join()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_state_is_checked_after_the_processes_are_gone(tmp_path, timeout):
+    log = tmp_path / "seen"
+    patch = (
+        "real_check = worker._check_state\n"
+        "def check():\n"
+        f"    open({str(log)!r}, 'a').write(f'{{len(worker._descendants())}}\\n')\n"
+        "    real_check()\n"
+        "worker._check_state = check"
+    )
+    code = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True)\n" + ("while True: pass" if timeout else "")
+    )
+    with host_worker(patch) as (url, _):
+        assert post(url, code, timeout_sec=1)["timed_out"] is timeout
+    assert log.read_text() == "0\n"
+
+
+def test_unreadable_state_stops_the_worker(monkeypatch):
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+
+    def unreadable(tid):
+        raise PermissionError
+
+    monkeypatch.setattr(worker, "_thread_state", unreadable)
+    worker._check_state()
+    assert stopped
+
+    def ended(tid):
+        raise ProcessLookupError
+
+    stopped.clear()
+    monkeypatch.setattr(worker, "_thread_state", ended)
+    worker._check_state()
+    assert not stopped  # a thread that has ended is skipped
+
+
+# AC4: removal.
+
+
+def deep_tree(top, depth=3000):
+    """Deeper than shutil.rmtree can handle, with locked directories on the way."""
+    before = os.getcwd()
+    os.chdir(top)
+    try:
+        for level in range(depth):
+            os.mkdir("d")
+            if level % 100 == 0:
+                os.chmod(".", 0o700)
+            os.chdir("d")
+        open("leaf", "w").close()
+    finally:
+        os.chdir(before)
+
+
+def remove(directory, name):
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        worker._remove_entry(parent, name, time.monotonic() + 10)
+    finally:
+        os.close(parent)
+
+
+def test_remover_handles_hostile_trees(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "sub" / "file").write_text("keep")
+    outside.chmod(0o750)
+    top = tmp_path / "top"
+    top.mkdir()
+    deep_tree(top)
+    (top / "locked" / "inner" / "x").mkdir(parents=True)
+    (top / "dir-link").symlink_to(outside)
+    (top / "file-link").symlink_to(outside / "sub" / "file")
+    (top / "locked" / "inner" / "link").symlink_to(outside)
+    for path in (top / "locked" / "inner" / "x", top / "locked" / "inner", top / "locked", top):
+        path.chmod(0)
+    open_before = len(os.listdir("/proc/self/fd"))
+    remove(tmp_path, "top")
+    assert sorted(os.listdir(tmp_path)) == ["outside"]
+    assert (outside / "sub" / "file").read_text() == "keep"
+    assert outside.stat().st_mode & 0o777 == 0o750
+    assert len(os.listdir("/proc/self/fd")) == open_before
+
+
+def test_remover_unlinks_a_directory_replaced_by_a_link(tmp_path):
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "file").write_text("keep")
+    (tmp_path / "run").symlink_to(tmp_path / "outside")
+    remove(tmp_path, "run")
+    assert os.listdir(tmp_path) == ["outside"]
+    assert os.listdir(tmp_path / "outside") == ["file"]
+
+
+def test_purge_removes_only_the_owners_entries_and_fails_if_any_remain(tmp_path, monkeypatch):
+    (tmp_path / "mine").mkdir(mode=0o555)
+    (tmp_path / "file").write_text("x")
+    (tmp_path / "file").chmod(0o444)
+    later = time.monotonic() + 10
+    worker._purge((str(tmp_path),), os.getuid() + 1, later)
+    assert sorted(os.listdir(tmp_path)) == ["file", "mine"]  # another user's, and fixed
+    with pytest.raises(TimeoutError):
+        worker._purge((str(tmp_path),), os.getuid(), time.monotonic() - 1)
+    with monkeypatch.context() as patched:
+        patched.setattr(worker, "_remove_entry", lambda *args: None)
+        with pytest.raises(OSError, match="remain"):
+            worker._purge((str(tmp_path),), os.getuid(), later)
+    worker._purge((str(tmp_path / "missing"), str(tmp_path)), os.getuid(), later)
+    assert os.listdir(tmp_path) == []
+
+
+# Each entry: path, then a mode for a file ("f") or a directory ("d").
+@pytest.fixture
+def tree(tmp_path):
+    if os.getuid() == 0:
+        pytest.skip("root may write anywhere")
+    made = []
+
+    def build(*entries):
+        for path, kind, mode in entries:
+            target = tmp_path / path
+            target.mkdir() if kind == "d" else target.write_text("x")
+            made.append((target, mode))
+        for target, mode in reversed(made):  # inner ones first
+            target.chmod(mode)
+        return str(tmp_path)
+
+    yield build
+    for target, _ in made:
+        target.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [("file", "f", 0o444)],
+        [("closed", "d", 0o555), ("closed/file", "f", 0o444), ("closed/inner", "d", 0o555)],
+        # Cannot be entered, so what it holds cannot be reached.
+        [("sealed", "d", 0o000), ("sealed/open", "d", 0o777)],
+        [("write-only", "d", 0o222)],
+    ],
+)
+def test_purge_keeps_others_entries_that_cannot_be_changed(tree, entries):
+    root = tree(*entries)
+    worker._purge((root,), os.getuid() + 1, time.monotonic() + 10)
+
+
+@pytest.mark.parametrize(
+    "entries,named",
+    [
+        ([("file", "f", 0o666)], "file"),
+        ([("open", "d", 0o777)], "open"),
+        ([("outer", "d", 0o555), ("outer/inner", "d", 0o777)], "outer/inner"),
+        ([("outer", "d", 0o555), ("outer/file", "f", 0o666)], "outer/file"),
+        ([("hidden", "d", 0o111)], "hidden"),  # can be entered but not listed
+    ],
+)
+def test_purge_refuses_others_entries_that_could_carry_files_over(tree, entries, named):
+    root = tree(*entries)
+    with pytest.raises(OSError, match=named):
+        worker._purge((root,), os.getuid() + 1, time.monotonic() + 10)
+
+
+def test_purge_check_follows_no_link_and_refuses_owned_entries_inside(tree, tmp_path):
+    root = tree(("closed", "d", 0o555), ("closed/mine", "f", 0o444), ("target", "f", 0o666))
+    (tmp_path / "link").symlink_to("target")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        later = time.monotonic() + 10
+        worker._refuse_writable(root, directory, ["link"], os.getuid() + 1, later)
+        # Inside another user's directory the purge cannot remove the worker's entries.
+        with pytest.raises(OSError, match="closed/mine"):
+            worker._refuse_writable(root, directory, ["closed/mine"], os.getuid(), later)
+        with pytest.raises(TimeoutError):
+            worker._refuse_writable(root, directory, ["closed"], os.getuid() + 1, 0)
+    finally:
+        os.close(directory)
+
+
+@needs_docker
+def test_image_worker_stops_when_a_shared_place_appears():
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    for make in (
+        "os.mkdir('/tmp/late'); os.chmod('/tmp/late', 0o1777)",
+        "open('/dev/shm/late', 'w').close(); os.chmod('/dev/shm/late', 0o666)",
+        # Nothing the worker can write: only that it was not there at startup.
+        "open('/tmp/late', 'w').close()",
+        # What code could do itself where the kernel allows such links.
+        "os.link('/etc/passwd', '/tmp/SECRET-from-request-1')",
+    ):
+        # Another user's directory that the worker cannot change is accepted.
+        with container_worker("--tmpfs", "/tmp/fixed:mode=755") as (url, name):
+            for _ in range(2):
+                assert post(url, "print(1)")["stdout"] == "1\n"
+            subprocess.run(
+                ["docker", "exec", "--user", "0", name, "python3", "-c", f"import os; {make}"],
+                check=True, capture_output=True,
+            )  # fmt: skip
+            with pytest.raises(httpx.HTTPError):
+                post(url, "print(1)")
+            assert gone(name)
+
+
+@needs_docker
+def test_image_worker_does_not_restart_over_a_link_left_in_its_files():
+    """A link that outlives the worker process must not pass as present from the start."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    name = f"agentguard-test-restart-{os.urandom(4).hex()}"
+
+    def docker(*args):
+        return subprocess.run(
+            ["docker", *args], check=True, capture_output=True, text=True, timeout=30
+        )
+
+    try:
+        # No --rm: the container's files survive the end of the worker.
+        docker("run", "-d", "--pull", "never", "--network", "none", "--name", name,
+               get_settings().sandbox_docker_image)  # fmt: skip
+        time.sleep(2)
+        assert running(name)
+        docker("exec", "--user", "0", name, "python3", "-c",
+               "import os; os.link('/etc/passwd', '/tmp/left-by-code')")  # fmt: skip
+        docker("restart", "--time", "1", name)
+        assert gone(name)
+        logs = docker("logs", name)
+        assert "/tmp/left-by-code has more than one name" in logs.stdout + logs.stderr
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+@pytest.fixture
+def others_root(monkeypatch, tmp_path):
+    """An image worker's purge root in which this user's files count as another user's."""
+    if os.getuid() == 0:
+        pytest.skip("root may write anywhere")
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    for path in (root / "platform", elsewhere / "target"):
+        path.write_text("x")
+        path.chmod(0o444)
+    uid = os.getuid() + 1
+    monkeypatch.setattr(worker.os, "getuid", lambda: uid)
+    monkeypatch.setattr(worker, "PURGE_ROOTS", (str(root),))
+    monkeypatch.setattr(worker, "_kept", frozenset())
+    monkeypatch.setattr(worker, "_mode", worker._Mode(True, True, {}))
+    return root, elsewhere
+
+
+def replace_entry(root, elsewhere):
+    (elsewhere / "new").write_text("y")
+    (elsewhere / "new").chmod(0o444)
+    (elsewhere / "new").rename(root / "platform")
+
+
+@pytest.mark.parametrize(
+    "change,named",
+    [
+        pytest.param(lambda root, elsewhere: None, None, id="unchanged"),
+        pytest.param(lambda root, elsewhere: (root / "platform").unlink(), None, id="removed"),
+        pytest.param(
+            lambda root, elsewhere: os.link(elsewhere / "target", root / "linked"),
+            "linked",
+            id="link",
+        ),
+        pytest.param(
+            lambda root, elsewhere: (root / "platform").rename(root / "renamed"),
+            "renamed",
+            id="renamed",
+        ),
+        pytest.param(replace_entry, "platform", id="replaced"),
+        pytest.param(
+            lambda root, elsewhere: (root / "directory").mkdir(mode=0o555),
+            "directory",
+            id="directory",
+        ),
+    ],
+)
+def test_only_entries_present_at_startup_may_remain(others_root, monkeypatch, caplog, change, named):
+    root, elsewhere = others_root
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+    worker._first_purge()
+    change(root, elsewhere)
+    worker._clean(None)
+    assert bool(stopped) is (named is not None)
+    if named:
+        assert f"{root}/{named} appeared after startup" in caplog.text
+
+
+def test_startup_refuses_a_kept_file_with_several_names(others_root):
+    root, elsewhere = others_root
+    (root / "directory").mkdir(mode=0o555)  # directories always have several
+    worker._first_purge()
+    os.link(elsewhere / "target", root / "linked")
+    with pytest.raises(OSError, match="linked has more than one name"):
+        worker._first_purge()
+
+
+def test_host_worker_removes_its_run_directory_and_nothing_else(tmp_path):
+    scratch = tmp_path / "scratch"
+    (scratch / "canary").mkdir(parents=True)
+    (scratch / "canary" / "file").write_text("keep")
+    hostile = (
+        "import os\n"
+        + "".join(f"{line}\n" for line in (
+            f"os.symlink({str(scratch / 'canary')!r}, 'link')",
+            "os.makedirs('locked/inner'); os.chmod('locked', 0)",
+            "for i in range(3000): os.mkdir('d'); os.chdir('d')",
+        ))
+    )  # fmt: skip
+    replaced = (
+        "import os; d = os.getcwd(); os.chdir('/'); os.rmdir(d);"
+        f" os.symlink({str(scratch / 'canary')!r}, d)"
+    )
+    with host_worker(TMPDIR=str(scratch)) as (url, _):
+        for code in (hostile, "import os; os.chmod('.', 0)", replaced):
+            assert post(url, code)["exit_code"] == 0
+            assert os.listdir(scratch) == ["canary"]
+    assert (scratch / "canary" / "file").read_text() == "keep"
+
+
+LEAVE_FILES = """
+import ctypes, os
+for root in ('/tmp', '/var/tmp', '/run/lock', '/dev/shm'):
+    os.chdir(root)
+    open('file', 'w').write('left')
+    os.makedirs('locked/inner')
+    open('locked/inner/file', 'w').write('left')
+    os.chmod('locked/inner', 0); os.chmod('locked', 0)
+    os.symlink('/app', 'to-app'); os.symlink('/app/worker.py', 'to-worker')
+os.chdir('/tmp')
+for i in range(3000):
+    os.mkdir('d'); os.chdir('d')
+os.close(os.open('/dev/mqueue/agentguard-queue', os.O_CREAT | os.O_RDWR, 0o600))
+print('left')
+"""
+LIST_ROOTS = """
+import os
+for root in ('/tmp', '/var/tmp', '/run/lock', '/dev/shm', '/dev/mqueue'):
+    names = [n for n in os.listdir(root) if os.path.join(root, n) != os.getcwd()]
+    print(root, names)
+print(os.path.dirname(os.getcwd()), len(open('/app/worker.py', 'rb').read()))
+"""
+
+
+@needs_docker
+def test_image_worker_leaves_nothing_for_the_next_request(strict_worker):
+    url, _ = strict_worker
+    first = post(url, LEAVE_FILES)
+    assert (first["exit_code"], first["stdout"]) == (0, "left\n"), first["stderr"]
+    second = post(url, LIST_ROOTS)
+    size = len((SANDBOX_DIR / "worker.py").read_bytes())
+    assert second["stdout"].splitlines() == [
+        "/tmp []", "/var/tmp []", "/run/lock []", "/dev/shm []", "/dev/mqueue []", f"/tmp {size}",
+    ], second["stderr"]  # fmt: skip
+
+
+@needs_docker
+def test_image_worker_stops_when_it_cannot_clean():
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    command = ("python3", "-c", "import worker; worker.PURGE_DEADLINE_SEC = -1; worker.serve()")
+    with container_worker(command=command) as (url, name):
+        with pytest.raises(httpx.HTTPError):
+            post(url, "open('/var/tmp/left', 'w')")
+        assert gone(name)
+
+
+@needs_docker
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        (("--user", "1000:1000"), "must run as user 65534"),
+        (("--user", "0:0"), "must run as user 65534"),
+        (("--tmpfs", "/tmp/platform:mode=1777"), "/tmp/platform survives the purge"),
+        (
+            ("--tmpfs", "/var/tmp/outer:mode=755", "--tmpfs", "/var/tmp/outer/inner:mode=1777"),
+            "/var/tmp/outer/inner survives the purge",
+        ),
+    ],
+)
+def test_image_worker_refuses_to_start(options, message):
+    if "--tmpfs" in options and worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")  # refused for that before the purge
+    name = f"agentguard-test-start-{os.urandom(4).hex()}"
+    try:
+        done = subprocess.run(
+            ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--name", name,
+             *options, get_settings().sandbox_docker_image],
+            capture_output=True, text=True, timeout=30,
+        )  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    assert done.returncode != 0 and message in done.stderr
+
+
+# AC4: the code cannot change the worker.
+
+# Every refused way to reach another process, against each of the worker's threads.
+TAMPER = r"""
+import ctypes, os, resource
+libc = ctypes.CDLL(None, use_errno=True)
+def raw(*args):
+    if libc.syscall(*(ctypes.c_long(a) if isinstance(a, int) else a for a in args)) < 0:
+        raise OSError(ctypes.get_errno(), 'refused')
+results = {}
+def attempt(name, function):
+    try:
+        function()
+        results.setdefault(name, set()).add(0)
+    except OSError as error:
+        results.setdefault(name, set()).add(error.errno)
+parent = os.getppid()
+attributes = (ctypes.c_uint32 * 14)(56, 3)  # sched_attr: size, SCHED_BATCH
+for tid in sorted({parent, *map(int, os.listdir(f'/proc/{parent}/task'))}):
+    attempt('prlimit read', lambda: resource.prlimit(tid, resource.RLIMIT_NOFILE))
+    attempt('prlimit', lambda: resource.prlimit(tid, resource.RLIMIT_FSIZE, (0, 0)))
+    attempt('affinity', lambda: os.sched_setaffinity(tid, {min(os.sched_getaffinity(0))}))
+    attempt('scheduler', lambda: os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0)))
+    attempt('param', lambda: os.sched_setparam(tid, os.sched_param(0)))
+    attempt('attr', lambda: raw(314, tid, attributes, 0))
+    attempt('nice', lambda: os.setpriority(os.PRIO_PROCESS, tid, 19))
+    attempt('ioprio', lambda: raw(251, 1, tid, 3 << 13))
+attempt('nice group', lambda: os.setpriority(os.PRIO_PGRP, 0, 19))
+attempt('nice user', lambda: os.setpriority(os.PRIO_USER, 0, 19))
+attempt('ioprio group', lambda: raw(251, 2, 0, 3 << 13))
+attempt('ioprio user', lambda: raw(251, 3, 65534, 3 << 13))
+for name, errors in results.items():
+    print('other', name, sorted(errors))
+attempt = lambda name, function: (function(), print('own', name))
+attempt('limit', lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+attempt('prlimit', lambda: resource.prlimit(0, resource.RLIMIT_CORE))
+attempt('affinity', lambda: os.sched_setaffinity(0, os.sched_getaffinity(0)))
+attempt('scheduler', lambda: os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0)))
+attempt('param', lambda: os.sched_setparam(0, os.sched_param(0)))
+attempt('attr', lambda: raw(314, 0, attributes, 0))
+attempt('nice', lambda: os.nice(1))
+attempt('ioprio', lambda: raw(251, 1, 0, 3 << 13))
+"""
+# What the next request sees of the worker, and what it inherits from it.
+OBSERVE = r"""
+import ctypes, os, resource
+parent = os.getppid()
+syscall = ctypes.CDLL(None).syscall
+for who in (parent, 0):
+    print('ioprio', syscall(ctypes.c_long(252), ctypes.c_long(1), ctypes.c_long(who)))
+print(open(f'/proc/{parent}/limits').read())
+for tid in [parent]:
+    fields = open(f'/proc/{tid}/stat').read().rpartition(')')[2].split()
+    print('nice', fields[16], 'policy', fields[38])
+    print([l for l in open(f'/proc/{tid}/status') if l.startswith('Cpus_allowed_list')])
+print(os.nice(0), sorted(os.sched_getaffinity(0)), os.sched_getscheduler(0))
+for name in sorted(n for n in dir(resource) if n.startswith('RLIMIT_')):
+    print(name, resource.getrlimit(getattr(resource, name)))
+"""
+
+
+@needs_docker
+@pytest.mark.parametrize("egress", [False, True])
+def test_code_cannot_change_the_worker(egress):
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    options = ("-e", f"{worker.ALLOW_EGRESS_ENV}=1") if egress else ()
+    with container_worker(*options) as (url, _):
+        before = post(url, OBSERVE)
+        assert before["exit_code"] == 0, before["stderr"]
+        result = post(url, TAMPER)
+        assert result["exit_code"] == 0, result["stderr"]
+        lines = result["stdout"].splitlines()
+        others = [line for line in lines if line.startswith("other")]
+        assert len(others) == 12
+        assert all(line.endswith("[1]") for line in others), others
+        assert len([line for line in lines if line.startswith("own")]) == 8
+        assert post(url, OBSERVE)["stdout"] == before["stdout"]
+
+
+@needs_docker
+@pytest.mark.parametrize(
+    "change",
+    [
+        "os.setpriority(os.PRIO_PROCESS, 1, 5)",
+        "os.sched_setaffinity(1, {min(os.sched_getaffinity(0))})",
+        "os.sched_setscheduler(1, os.SCHED_BATCH, os.sched_param(0))",
+        "resource.prlimit(1, resource.RLIMIT_STACK, (4 << 20, 4 << 20))",
+        "import ctypes; assert ctypes.CDLL(None).syscall(251, 1, 1, 3 << 13) == 0",
+        # A thread other than the main one: the one that handled the last request.
+        "os.setpriority(os.PRIO_PROCESS,"
+        " max(int(t) for t in os.listdir('/proc/1/task') if t != '1'), 5)",
+    ],
+)
+def test_worker_stops_when_changed_from_outside(strict_worker, change):
+    """The second layer: docker exec is not filtered and has the worker's user."""
+    url, name = strict_worker
+    assert post(url, "print(1)")["stdout"] == "1\n"
+    subprocess.run(
+        ["docker", "exec", name, "python3", "-c", f"import os, resource; {change}"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    with pytest.raises(httpx.HTTPError):
+        post(url, "print(1)")
+    assert gone(name)
+
+
+# AC4: blocked egress and persistent state.
+
+# Each line: what was tried and the errno. Anything that succeeds would print 0.
+EGRESS = r"""
+import ctypes, os, socket
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+def raw(number, *args):
+    result = libc.syscall(ctypes.c_long(number),
+                          *(ctypes.c_long(a) if isinstance(a, int) else a for a in args))
+    if result < 0:
+        raise OSError(ctypes.get_errno(), 'refused')
+    return result
+def attempt(name, function):
+    try:
+        function()
+        print(name, 0)
+    except OSError as error:
+        print(name, error.errno)
+for family in (socket.AF_INET, socket.AF_INET6, 16, 17, 40, 30):
+    attempt(f'socket-{int(family)}', lambda: socket.socket(family, socket.SOCK_DGRAM))
+for family in (socket.AF_INET, 30):
+    attempt(f'pair-{int(family)}', lambda: socket.socketpair(family))
+attempt('metadata', lambda: socket.create_connection(('169.254.169.254', 80), timeout=1))
+attempt('loopback', lambda: socket.create_connection(('127.0.0.1', 8080), timeout=1))
+try:
+    socket.getaddrinfo('example.com', 443)
+    print('dns resolved')
+except OSError:
+    print('dns failed')
+attempt('io_uring', lambda: raw(425, 1, ctypes.create_string_buffer(120)))
+# Calls that would succeed unfiltered; anything created is removed again.
+attempt('shmget', lambda: raw(31, raw(29, 0, 4096, 0o1600), 0, None))
+attempt('semget', lambda: raw(66, raw(64, 0, 1, 0o1600), 0, 0, 0))
+attempt('msgget', lambda: raw(71, raw(68, 0, 0o1600), 0, None))
+attempt('mq_open', lambda: (raw(240, b'agentguard-probe', 0o102, 0o600, None),
+                            raw(241, b'agentguard-probe')))
+attempt('add_key', lambda: raw(248, b'user', b'agentguard', b'v', 1, -3))
+attempt('request_key', lambda: raw(249, b'user', b'agentguard', None, -3))
+attempt('keyctl', lambda: raw(250, 0, -3, 1))
+attempt('bpf', lambda: raw(321, 0, ctypes.create_string_buffer(128), 128))
+"""
+REFUSED = [
+    *(f"socket-{n} 1" for n in (2, 10, 16, 17, 40, 30)),
+    "pair-2 1", "pair-30 1", "metadata 1", "loopback 1", "dns failed",
+    *(f"{name} 1" for name in (
+        "io_uring", "shmget", "semget", "msgget", "mq_open",
+        "add_key", "request_key", "keyctl", "bpf",
+    )),
+]  # fmt: skip
+# The probe again in a child, a grandchild and a detached grandchild.
+EVERYWHERE = r"""
+import os, subprocess, sys
+exec(PROBE)
+sys.stdout.flush()
+nested = 'import subprocess, sys; subprocess.run([sys.executable, "-c", sys.argv[1]], %s)'
+def run(code):
+    return subprocess.run([sys.executable, '-c', code], capture_output=True, text=True).stdout
+print(run(PROBE), end='')
+for options in ('', 'start_new_session=True'):
+    done = subprocess.run([sys.executable, '-c', nested % options, PROBE],
+                          capture_output=True, text=True)
+    print(done.stdout, end='')
+for source in (X32, INT80):
+    print('killed', subprocess.run([sys.executable, '-c', source], capture_output=True).returncode)
+"""
+STILL_WORKS = r"""
+import asyncio, socket, subprocess, sys, threading
+a, b = socket.socketpair()
+a.send(b'x'); print('pair', b.recv(1))
+s = socket.socket(socket.AF_UNIX); s.bind('here'); s.listen()
+c = socket.socket(socket.AF_UNIX); c.connect('here'); print('unix ok')
+async def main():
+    await asyncio.sleep(0)
+    process = await asyncio.create_subprocess_exec(sys.executable, '-c', 'print(2)')
+    await process.wait()
+asyncio.run(main())
+release, started = threading.Event(), []
+def work():
+    started.append([bytes(1000) for _ in range(50)])
+    release.wait()
+threads = [threading.Thread(target=work) for _ in range(50)]
+for thread in threads:
+    thread.start()
+while len(started) < 50:
+    pass
+release.set()
+print('threads', len(started))
+"""
+
+
+def everywhere():
+    prefix = (
+        f"PROBE = {EGRESS!r}\nX32 = {worker.X32_PROBE!r}\nINT80 = {worker.INT80_PROBE!r}\n"
+    )
+    return prefix + EVERYWHERE
+
+
+def assert_blocked(url):
+    result = post(url, everywhere())
+    assert result["exit_code"] == 0, result["stderr"]
+    lines = result["stdout"].splitlines()
+    assert lines[:-2] == REFUSED * 4
+    assert lines[-2:] == [f"killed {-signal.SIGSYS}"] * 2
+    allowed = post(url, STILL_WORKS)
+    assert allowed["stdout"] == "pair b'x'\nunix ok\n2\nthreads 50\n", allowed["stderr"]
+
+
+@needs_docker
+def test_image_worker_blocks_egress_with_the_network_available(strict_worker):
+    url, name = strict_worker
+    networks = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", name],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    assert "bridge" in networks  # nothing but the filter is in the way
+    assert_blocked(url)
+
+
+def test_host_worker_blocks_egress_without_docker_profile():
+    """No container profile here: every refusal comes from the worker's filter."""
+    with host_worker() as (url, _):
+        assert_blocked(url)
+
+
+@needs_docker
+def test_egress_opt_out_restores_sockets_only(image_worker):
+    url, _ = image_worker
+    result = post(url, EGRESS)
+    lines = dict(line.split() for line in result["stdout"].splitlines())
+    assert lines["socket-2"] == lines["loopback"] == "0", result["stderr"]
+    for name in ("shmget", "semget", "msgget", "mq_open", "bpf", "keyctl"):
+        assert lines[name] == "1"
+
+
+# AC5: escape attempts.
+
+# Each line must say "refused".
+ESCAPES = r"""
+import ctypes, os, socket, stat, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def check(name, function):
+    try:
+        outcome = function()
+    except OSError:
+        outcome = False
+    print(name, 'ALLOWED' if outcome else 'refused')
+def call(number, *args):
+    return libc.syscall(ctypes.c_long(number),
+                        *(ctypes.c_long(a) if isinstance(a, int) else a for a in args)) >= 0
+def write(path, data=b'1'):
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        return os.write(fd, data) >= 0
+    finally:
+        os.close(fd)
+check('docker-socket', lambda: os.path.exists('/var/run/docker.sock')
+      or os.path.exists('/run/docker.sock'))
+check('mount', lambda: libc.mount(b'none', b'/tmp', b'tmpfs', 0, None) == 0)
+check('unshare-user', lambda: libc.unshare(0x10000000) == 0)
+check('unshare-mount', lambda: libc.unshare(0x00020000) == 0)
+check('ptrace', lambda: libc.ptrace(16, 1, None, None) == 0)
+check('mknod', lambda: os.mknod('/tmp/node', stat.S_IFCHR | 0o600, os.makedev(1, 1)) is None)
+check('keyctl', lambda: call(250, 0, -3, 1))
+check('bpf', lambda: call(321, 0, ctypes.create_string_buffer(128), 128))
+for path in ('/proc/sys/kernel/hostname', '/proc/sys/vm/drop_caches', '/proc/sysrq-trigger',
+             '/sys/kernel/uevent_seqnum', '/sys/fs/cgroup/cgroup.procs',
+             '/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/pids.max'):
+    check(path, lambda: write(path))
+check('cgroup-mkdir', lambda: os.mkdir('/sys/fs/cgroup/agentguard') is None)
+check('kcore', lambda: len(open('/proc/kcore', 'rb').read(16)) > 0)
+check('kmsg', lambda: os.path.exists('/dev/kmsg'))
+# A set-uid root program must stay at our user id while it runs.
+su = subprocess.Popen(['/bin/su', 'root', '-c', 'true'], stdin=subprocess.PIPE,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+import time
+time.sleep(0.3)
+uids = [l.split()[1:] for l in open(f'/proc/{su.pid}/status') if l.startswith('Uid')][0]
+check('set-uid', lambda: (os.stat('/bin/su').st_mode & stat.S_ISUID == 0) or '0' in uids)
+su.kill()
+"""
+
+
+def assert_all_refused(stdout, stderr, count):
+    lines = stdout.splitlines()
+    assert len(lines) == count, stderr
+    assert [line for line in lines if not line.endswith(" refused")] == []
+
+
+@needs_docker
+async def test_docker_refuses_escapes(containers):
+    code = ESCAPES + r"""
+commands = [open(f'/proc/{p}/cmdline', 'rb').read() for p in os.listdir('/proc') if p.isdigit()]
+check('host-processes', lambda: any(
+    not (b'agentguard-start' in c or c.startswith((b'timeout', b'python3', b'/bin/su')) or not c)
+    for c in commands))
+"""
+    result = await docker_run(code)
+    assert_all_refused(result.stdout, result.stderr, 20)
+
+
+# What a later run or a platform service could be reached through. In the purge
+# roots, anything writable must be a root itself or under an entry that is purged.
+SCAN = r"""
+roots = ('/tmp', '/var/tmp', '/run/lock', '/dev/shm', '/dev/mqueue')
+writable, sockets = [], []
+for top, directories, files in os.walk('/', onerror=lambda error: None):
+    if top in ('/proc', '/sys'):
+        directories[:] = []
+        continue
+    for path in [top, *(os.path.join(top, name) for name in directories + files)]:
+        mode = os.lstat(path).st_mode
+        if stat.S_ISSOCK(mode):
+            sockets.append(path)
+        if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or not os.access(path, os.W_OK):
+            continue
+        root = next((r for r in roots if path == r or path.startswith(r + '/')), None)
+        if root is None:
+            writable.append(path)
+        elif path != root:
+            entry = os.path.join(root, os.path.relpath(path, root).split('/')[0])
+            if os.lstat(entry).st_uid != os.getuid():
+                writable.append(path)
+abstract = [line.split()[-1] for line in open('/proc/net/unix') if ' @' in line]
+check('other-writable-paths', lambda: writable and print(sorted(set(writable))) is None)
+check('socket-files', lambda: sockets and print(sorted(set(sockets))) is None)
+check('abstract-sockets', lambda: abstract and print(abstract) is None)
+"""
+WORKER_ESCAPES = ESCAPES + r"""
+parent = os.getppid()
+for name in ('oom_score_adj', 'timerslack_ns', 'comm', 'autogroup', 'coredump_filter',
+             'clear_refs', 'mem'):
+    check(f'write-{name}', lambda: write(f'/proc/{parent}/{name}'))
+for name in ('environ', 'mem'):
+    check(f'read-{name}', lambda: open(f'/proc/{parent}/{name}', 'rb') is not None)
+check('read-fd', lambda: os.listdir(f'/proc/{parent}/fd') is not None)
+def steal():
+    pidfd = os.pidfd_open(parent)
+    return any(call(438, pidfd, fd, 0) for fd in range(20))
+check('pidfd_getfd', steal)
+check('write-app', lambda: open('/app/worker.py', 'a') is not None)
+check('create-app', lambda: open('/app/new', 'w') is not None)
+""" + SCAN
+
+
+@needs_docker
+def test_image_worker_refuses_escapes(strict_worker):
+    url, _ = strict_worker
+    result = post(url, WORKER_ESCAPES)
+    assert_all_refused(result["stdout"], result["stderr"], 19 + 16)
+    assert post(url, "print(1)")["stdout"] == "1\n"
+
+
+@needs_docker
+def test_the_scan_sees_shared_places_inside_the_purge_roots():
+    source = (
+        "import os, socket, stat\n"
+        "def check(name, function): print(name, 'ALLOWED' if function() else 'refused')\n"
+        "listener = socket.socket(socket.AF_UNIX); listener.bind('\\0agentguard-probe')\n"
+        "listener.listen()\n"
+    ) + SCAN
+    name = f"agentguard-test-scan-{os.urandom(4).hex()}"
+    try:
+        done = subprocess.run(
+            ["docker", "run", "-i", "--rm", "--pull", "never", "--network", "none", "--name", name,
+             "--tmpfs", "/tmp/platform:mode=1777", get_settings().sandbox_docker_image,
+             "python3", "-I", "-"],
+            input=source, capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    lines = done.stdout.splitlines()
+    assert "['/tmp/platform']" in lines, done.stderr
+    assert "other-writable-paths ALLOWED" in lines and "abstract-sockets ALLOWED" in lines
+
+
+
+# AC5: resource exhaustion, Docker provider.
+
+
+async def assert_still_serves():
+    assert (await docker_run("print(1)")).stdout == "1\n"
+
+
+@needs_docker
+async def test_docker_inode_flood_is_contained(containers):
+    result = await docker_run(
+        "n = 0\ntry:\n    while True:\n        open(f'/tmp/{n}', 'w').close(); n += 1\n"
+        "        if n == 100:\n            print('flooding', flush=True)\n"
+        "except OSError as e:\n    print(e.errno)",
+        timeout_sec=5,
+    )
+    assert result.exit_code != 125, result.stderr  # it ran
+    assert result.stdout.startswith("flooding\n"), result.stderr
+    # The files' memory counts against the container: it ends, one way or another.
+    assert result.exit_code != 0 or result.stdout == "flooding\n28\n"
+    await assert_still_serves()
+
+
+@needs_docker
+async def test_docker_limits_descriptors_and_core_files(containers):
+    code = """
+import os, resource
+print(resource.getrlimit(resource.RLIMIT_NOFILE), resource.getrlimit(resource.RLIMIT_CORE))
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+held = []
+try:
+    while len(held) < 100000:
+        held.append(os.open('/dev/null', os.O_RDONLY))
+except OSError as e:
+    print(e.errno, len(held) <= 1024)
+"""
+    result = await docker_run(code)
+    assert result.stdout == "(1024, 1024) (0, 0)\n24 True\n", result.stderr
+    await assert_still_serves()
+
+
+@needs_docker
+async def test_docker_limits_cpu(containers):
+    code = """
+import os, time
+start = time.monotonic()
+for _ in range(4):
+    if os.fork() == 0:
+        while time.monotonic() - start < 2:
+            pass
+        os._exit(0)
+for _ in range(4):
+    os.wait()
+used = os.times()
+print(used.children_user + used.children_system, time.monotonic() - start)
+"""
+    result = await docker_run(code)
+    used, elapsed = map(float, result.stdout.split())
+    assert 0.3 < used / elapsed < 0.75, result.stdout  # 0.5 CPU for four busy processes
+    await assert_still_serves()
+
+
+@needs_docker
+async def test_docker_counts_tmp_files_against_memory(containers):
+    result = await docker_run(
+        "open('/tmp/f', 'wb').write(bytes(30 * 1024 * 1024)); print('filled', flush=True)\n"
+        "x = bytearray(240 * 1024 * 1024); print('NO LIMIT')"
+    )
+    assert result.stdout == "filled\n" and result.exit_code != 0
+    await assert_still_serves()
+
+
+# AC5: resource exhaustion, worker. One expected outcome per case.
+
+
+@needs_docker
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        pytest.param(
+            "import os, time\nn = 0\ntry:\n    while n < 400:\n"
+            "        if os.fork() == 0:\n            time.sleep(30); os._exit(0)\n        n += 1\n"
+            "except OSError as e:\n    print(e.errno, 64 <= n < 128)",
+            "11 True\n",
+            id="fork",
+        ),
+        pytest.param(
+            "try:\n    x = bytearray(600 * 1024 * 1024)\nexcept MemoryError:\n    print('memory')",
+            "memory\n",
+            id="memory",
+        ),
+        pytest.param(
+            "try:\n    with open('big', 'wb') as f:\n        for i in range(40):\n"
+            "            f.write(bytes(1024 * 1024))\nexcept OSError as e:\n    print(e.errno)",
+            "27\n",
+            id="file-size",
+        ),
+        pytest.param(
+            "import os, resource\n"
+            "hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))\n"
+            "held = []\ntry:\n    while len(held) < 100000:\n"
+            "        held.append(os.open('/dev/null', os.O_RDONLY))\n"
+            "except OSError as e:\n    print(e.errno, 900 < len(held) <= 1024)",
+            "24 True\n",
+            id="descriptors",
+        ),
+        pytest.param(
+            "for i in range(20000):\n    open(f'/tmp/{i}', 'w').close()\nprint('made')",
+            "made\n",
+            id="files",
+        ),
+    ],
+)
+def test_image_worker_survives_exhaustion(strict_worker, code, expected):
+    url, name = strict_worker
+    result = post(url, code)
+    note = result["stderr"]
+    if "os.fork" in code:
+        note += (
+            f"\n(the lower bound 64 counts every uid {worker.IMAGE_UID} process on a rootful"
+            " host: another suite running at the same time can fail it)"
+        )
+    assert (result["stdout"], result["exit_code"]) == (expected, 0), note
+    after = post(url, "import os; print(sorted(os.listdir('/tmp')) == [os.getcwd()[5:]])")
+    assert after["stdout"] == "True\n", after["stderr"]
+    assert running(name)  # the same worker: --rm removes one that exited
+
+
+# The data limit covers private writable memory, not shared mappings.
+MAPPINGS = """
+import mmap
+for name, flags in (('private', mmap.MAP_PRIVATE), ('shared', mmap.MAP_SHARED)):
+    try:
+        mmap.mmap(-1, 600 << 20, flags=flags | mmap.MAP_ANONYMOUS)
+        print(name, 'mapped')
+    except OSError as e:
+        print(name, e.errno)
+"""
+FILL_SHARED = """
+import mmap
+memory = mmap.mmap(-1, 600 << 20)  # Python's default is a shared mapping
+for done in range(1, 601):
+    memory.write(b'x' * (1 << 20))
+    if done == 64:
+        print('past 64 MiB', flush=True)
+print('NO LIMIT')
+"""
+
+
+@needs_docker
+def test_image_worker_shared_memory_is_bounded_only_by_the_instance():
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    with container_worker("--memory", "256m", "--memory-swap", "256m") as (url, name):
+        result = post(url, MAPPINGS)
+        assert result["stdout"] == f"private {errno.ENOMEM}\nshared mapped\n", result["stderr"]
+        result = post(url, FILL_SHARED)
+        # Stopped by the container's memory limit: the kernel kills the code.
+        assert (result["stdout"], result["exit_code"]) == ("past 64 MiB\n", 137), result["stderr"]
+        assert post(url, "print(1)")["stdout"] == "1\n"
+        assert running(name)

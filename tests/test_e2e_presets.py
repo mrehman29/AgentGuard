@@ -73,7 +73,13 @@ def _docker_ready() -> bool:
 
 DOCKER_READY = _docker_ready()
 needs_docker = pytest.mark.skipif(not DOCKER_READY, reason="no Docker daemon or sandbox image")
-PROVIDER_PARAMS = [pytest.param("docker", marks=needs_docker), "cloudrun"]
+needs_host_worker = pytest.mark.skipif(
+    worker._architecture() != "x86_64", reason="worker filter is x86_64 only"
+)
+PROVIDER_PARAMS = [
+    pytest.param("docker", marks=needs_docker),
+    pytest.param("cloudrun", marks=needs_host_worker),
+]
 
 
 def free_port() -> int:
@@ -177,6 +183,9 @@ def model():
 @pytest.fixture(scope="module")
 def worker_url():
     """The real Cloud Run worker, run locally. It opts out of refusing local peers."""
+    if worker._architecture() != "x86_64":
+        yield ""  # every test that would call it is marked needs_host_worker
+        return
     port = free_port()
     process = subprocess.Popen(
         [sys.executable, "-c", "import worker; worker.serve('127.0.0.1')"],
@@ -545,6 +554,7 @@ async def test_provider_contract(env, provider):
     assert (await execute("print('after')")).stdout == "after\n"
 
 
+@needs_host_worker
 def test_web_health_reports_both_providers(web):
     health = web.get("/health").json()
     assert health == {
@@ -677,6 +687,7 @@ def test_preset_loop_trips_the_breaker_in_a_new_session_each_run(web, env, model
     assert budget(web, "demo")["spent_gbp"] == 0
 
 
+@needs_host_worker
 def test_reset_clears_only_the_active_session(web, model):
     preset(web, "safe", provider="cloudrun")
     demo = budget(web, "demo")
@@ -701,6 +712,7 @@ def test_reset_clears_only_the_active_session(web, model):
     assert [e["cost_gbp"] for e in ledger(web)[-2:]] == [0, 0]
 
 
+@needs_host_worker
 def test_all_presets_then_reset_recovers_from_an_exhausted_session(web, model):
     """A demo session stopped by a lowered cap works again after reset."""
     body = {"prompt": "Add two numbers.", "provider": "cloudrun"}
@@ -721,6 +733,7 @@ def test_all_presets_then_reset_recovers_from_an_exhausted_session(web, model):
 # --- one ledger across a uvicorn process and an MCP stdio process ---
 
 
+@needs_host_worker
 async def test_stdio_activity_appears_in_the_web_ledger_and_budget(web, env, tmp_path, model):
     async with mcp_stdio(tmp_path) as session:
         tools = {t.name for t in (await session.list_tools()).tools}
@@ -786,6 +799,7 @@ async def test_stdio_execution_in_docker_is_recorded_for_the_web(web, env, tmp_p
     assert rows(ledger(web)) == [("mcp", "shared", "execute", "ALLOW")]
 
 
+@needs_host_worker
 async def test_concurrent_spend_from_both_processes_sums_correctly(web, tmp_path, model):
     model.delay = 0.1  # calls overlap, so reservations are held at the same time
     count = 8
@@ -808,6 +822,7 @@ async def test_concurrent_spend_from_both_processes_sums_correctly(web, tmp_path
     assert sum(e["cost_gbp"] for e in entries) == pytest.approx(status["spent_gbp"])
 
 
+@needs_host_worker
 async def test_concurrent_calls_from_both_processes_cannot_pass_the_cap(web, tmp_path, model):
     model.delay = 0.2
     cap = 0.003
@@ -834,6 +849,7 @@ async def test_concurrent_calls_from_both_processes_cannot_pass_the_cap(web, tmp
     assert status["spent_gbp"] == pytest.approx(model.calls * unit_cost())
 
 
+@needs_host_worker
 async def test_global_cap_spent_by_the_web_stops_stdio_in_any_session(
     env, tmp_path, model, monkeypatch
 ):

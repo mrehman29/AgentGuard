@@ -51,7 +51,7 @@ cp .env.example .env        # then set GEMINI_API_KEY in .env
 docker build -t agentguard-sandbox:latest sandbox
 ```
 
-`.env` is git-ignored. Never commit it. The sandbox never pulls an image at run time, so the `docker build` step is required.
+`.env` is git-ignored. Never commit it. The sandbox never pulls an image at run time, so the `docker build` step is required. Rebuild after updating AgentGuard; the first build downloads the pinned base image.
 
 Without an API key the server still starts and the regex and budget gates work, but every action that reaches the classifier is blocked, so nothing executes.
 
@@ -133,6 +133,10 @@ Settings come from `.env` in the project root; real environment variables overri
 | `SANDBOX_PROVIDER` | `docker` | `docker` or `cloudrun`. |
 | `SANDBOX_DOCKER_IMAGE` | `agentguard-sandbox:latest` | Local image for the Docker provider. |
 | `CLOUDRUN_SANDBOX_URL` | empty | HTTPS URL of a deployed worker. Calls use a `gcloud` identity token. |
+| `SANDBOX_DOCKER_HOST` | empty | `unix:///path` of the Docker daemon to use. |
+| `SANDBOX_DOCKER_RUNTIME` | empty | Container runtime, for example `runsc`. Empty: the daemon's default. |
+| `SANDBOX_REQUIRE_ROOTLESS` | `0` | `1`: run nothing unless the daemon is rootless and reports its resource limits. |
+| `SANDBOX_RUNTIME_LIMITS_VERIFIED` | `0` | `1`: you have [verified](docs/sandbox_hardening.md#verifying-a-runtime-or-a-rootless-daemon) that a runtime other than `runc` enforces the limits. |
 | `SQLITE_DB_PATH` | `data/guard_state.db` | Ledger database. Relative paths start at the project root. |
 | `CLASSIFIER_TIMEOUT_SEC` | `5` | Time limit for model calls (`AGENT_TIMEOUT_SEC` overrides it for the agent). |
 | `BUDGET_RESERVE_INPUT_TOKENS` | `610` | Input tokens assumed when reserving cost. |
@@ -235,6 +239,8 @@ CLASSIFIER_TIMEOUT_SEC=60
 
 ## Tests
 
+Build `agentguard-sandbox:latest` from the current source before running the tests: sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. With a Docker daemon, the gVisor test is skipped unless selected.
+
 ```bash
 .venv/bin/pytest
 ```
@@ -322,10 +328,12 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 
 **Sandbox and deployment**
 - **Cloud Run is not deployed**, so that provider has not run against a real service.
-- Its isolation is weaker than Docker's: network egress is open unless you block it yourself, and it lacks the Docker provider's read-only filesystem. Claim network isolation for Docker only.
-- **`/tmp` persists in the worker:** files that code writes outside its per-request directory can remain in a warm instance and be seen by later requests. The Docker provider uses a new container each time.
-- The base image (`python:3.11-slim`) is not pinned by digest, and only direct Python dependencies are pinned.
+- The worker's isolation is weaker than Docker's: code shares the instance and user id with the worker, there is no read-only filesystem, and it can stop the worker with a signal (observed in local Docker). Shared memory is bounded only by the instance's memory limit. Its network block (a system call filter) and per-request cleanup are tested in local Docker only; platform egress rules are yours to set.
+- Rootless Docker and gVisor can be configured but have **not been verified** here. By default the daemon is rootful, and access to it is equivalent to root on the host.
+- Only direct Python dependencies are pinned. The pinned base image gets no security fixes until its digest is updated.
 - Containers share the host kernel.
+
+See [Sandbox hardening](docs/sandbox_hardening.md).
 
 **Access**
 - No authentication. Any local process that can reach the server can run actions, choose session ids and reset a session's budget. The global cap still applies. Do not expose the server to a network.
