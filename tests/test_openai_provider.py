@@ -13,7 +13,6 @@ from contextlib import closing
 
 import pytest
 from dotenv import dotenv_values
-from starlette.testclient import TestClient
 
 from app import mcp_server
 from app.main import app
@@ -30,6 +29,7 @@ from test_providers import (  # noqa: F401 (fixtures)
     VERDICT,
     FakeGemini,
     FakeOpenAI,
+    TestClient,
     agent_entries,
     agent_turn,
     allow_every_action,
@@ -884,7 +884,11 @@ def run_through_the_api(monkeypatch) -> str:
     """/api/run and the ledger, with the prompt allowed so that the agent is called."""
     allow_every_action(monkeypatch)
     with TestClient(app, base_url="http://127.0.0.1") as web:
-        run = web.post("/api/run", json={"prompt": "add one and one"})
+        run = web.post(
+            "/api/run",
+            json={"prompt": "add one and one"},
+            headers={"X-Requested-With": "AgentGuard"},
+        )
         assert run.status_code == 200
         return run.text + web.get("/api/ledger/recent").text
 
