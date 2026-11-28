@@ -179,7 +179,7 @@ def test_console_assets_are_local_and_served(client_env):
     """No external URLs, and everything the console references exists (C-03)."""
     sources = {
         name: (STATIC_DIR / name).read_text(encoding="utf-8")
-        for name in ("index.html", "fonts.css", "style.css", "console.js")
+        for name in ("index.html", "fonts.css", "style.css", "access.js", "console.js")
     }
     for name, text in sources.items():
         assert not re.search(r"((https?|wss?)://|[\"'(]//[a-z])", text, re.IGNORECASE), name
@@ -190,7 +190,8 @@ def test_console_assets_are_local_and_served(client_env):
             f"/static/{path}"
             for path in re.findall(r'url\("(?!data:)([^"]+)"\)', sources[sheet])
         }
-    assert {"/static/fonts.css", "/static/style.css", "/static/console.js"} <= referenced
+    scripts = {"/static/access.js", "/static/console.js"}
+    assert {"/static/fonts.css", "/static/style.css", *scripts} <= referenced
     # Icons whose names the script builds from a state.
     for kind in ("idle", "checking", "allow", "flag", "block", "failed"):
         referenced.add(f"/static/icons/verdict-{kind}.svg")
@@ -263,7 +264,8 @@ def test_console_never_builds_markup_from_text():
 def test_console_leaves_preset_text_and_limits_to_the_config():
     """Preset text and caps come from /api/config (C-16)."""
     sources = "".join(
-        (STATIC_DIR / name).read_text(encoding="utf-8") for name in ("index.html", "console.js")
+        (STATIC_DIR / name).read_text(encoding="utf-8")
+        for name in ("index.html", "access.js", "console.js")
     )
     with TestClient(app, base_url="http://127.0.0.1") as client:
         presets = client.get("/api/config").json()["presets"]
