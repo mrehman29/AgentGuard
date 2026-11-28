@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import ssl
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,38 +10,23 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, ValidationError
 
+from core.providers import transport
 from core.providers.base import ModelError, ModelProvider, ModelReply, ToolCall, ToolSpec
+from core.providers.transport import MAX_CLIENTS  # noqa: F401 (the cache bound)
 from core.schemas import TokenUsage
 
-MAX_CLIENTS = 4
 _SCHEMA_KEYWORDS = {"type", "description", "properties", "required"}
 
 _clients: dict[tuple[str, str, asyncio.AbstractEventLoop], genai.Client] = {}
 
 
-def _ssl_context() -> ssl.SSLContext:
-    """What the SDK verifies with by default: SSL_CERT_FILE or SSL_CERT_DIR if set,
-    otherwise the operating system's trust store.
-    """
-    cafile, capath = os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR")
-    if cafile or capath:
-        return ssl.create_default_context(cafile=cafile, capath=capath)
-    return httpx2.create_ssl_context()
-
-
 def _new_client(api_key: str, base_url: str) -> genai.Client:
     # Our own clients, of the SDK's default library: the SDK's would follow
-    # redirects, carrying the key header to another server. No time limit here,
-    # because the caller sets one. Plain http is only allowed to this machine, so
-    # no proxy variable may affect it.
+    # redirects. Plain http is only allowed to this machine, so no proxy variable
+    # may affect it.
     local = urlsplit(base_url).scheme == "http"
     options: dict[str, Any] = {
-        "httpx_async_client": httpx2.AsyncClient(
-            follow_redirects=False,
-            timeout=None,
-            trust_env=not local,
-            verify=True if local else _ssl_context(),
-        ),
+        "httpx_async_client": transport.new_client(base_url, use_env_proxy=not local),
         # Not used for model calls. Passed so that the SDK builds none of its own.
         "httpx_client": httpx2.Client(follow_redirects=False, timeout=None, trust_env=False),
     }
@@ -53,22 +37,10 @@ def _new_client(api_key: str, base_url: str) -> genai.Client:
 
 
 def _client(api_key: str, base_url: str) -> genai.Client:
-    """One client per key, URL and event loop, so connections are reused. No retries.
-
-    A dropped client is not closed: a call may still be using it.
-    """
+    """A reused client. No retries."""
     # The variable the SDK would read itself; config has checked it.
     url = base_url or os.environ.get("GOOGLE_GEMINI_BASE_URL", "")
-    key = (api_key, url, asyncio.get_running_loop())
-    client = _clients.get(key)
-    if client is None:
-        client = _new_client(api_key, url)
-        for old in [old for old in _clients if old[2].is_closed()]:
-            del _clients[old]
-        while len(_clients) >= MAX_CLIENTS:
-            del _clients[next(iter(_clients))]
-        _clients[key] = client
-    return client
+    return transport.cached(_clients, api_key, url, lambda: _new_client(api_key, url))
 
 
 def _usage(response: Any) -> TokenUsage:

@@ -42,6 +42,9 @@ class Model:
         self.calls = []
         self.delay = 0.0
 
+    def classify_overhead_tokens(self, schema):
+        return 0
+
     async def classify(self, system, payload, schema):
         self.calls.append("classify")
         return ModelReply(USAGE, text=VERDICT, finished=True)

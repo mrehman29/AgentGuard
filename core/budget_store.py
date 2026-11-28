@@ -329,6 +329,8 @@ class SessionBudgetTracker:
                     input_cost_per_1m_usd=in_usd,
                     output_cost_per_1m_usd=out_usd,
                     usd_to_gbp=usd_gbp,
+                    # Not stored: reserve only takes zero rates from a free model.
+                    free=in_usd == 0 and out_usd == 0,
                 )
                 cost = token_cost_gbp(
                     stored_rates, usage.prompt_tokens, usage.candidates_tokens + usage.thoughts_tokens

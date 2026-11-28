@@ -6,6 +6,7 @@ Every estimate (rates, caps, timeouts, reserve sizes) comes from here.
 import ipaddress
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -15,7 +16,18 @@ from dotenv import dotenv_values
 from core.schemas import ModelRates
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PROVIDER_NAMES = ("gemini",)
+PROVIDER_NAMES = ("gemini", "openai")
+# Per role, for the openai provider only.
+OPENAI_SETTINGS = (
+    "STRUCTURED_OUTPUT",
+    "OUTPUT_LIMIT_PARAM",
+    "TEMPERATURE",
+    "REASONING_EFFORT",
+    "NO_API_KEY",
+    "FREE_MODEL",
+)
+STRUCTURED_OUTPUTS = ("json_schema", "json_object")
+OUTPUT_LIMIT_PARAMS = ("max_completion_tokens", "max_tokens")
 
 
 class ConfigError(ValueError):
@@ -34,6 +46,13 @@ class ModelSettings:
     output_cost_per_1m_usd: float
     timeout_sec: float
     max_output_tokens: int  # also the output size reserved before a call
+    structured_output: str = "json_schema"
+    output_limit_param: str = "max_completion_tokens"
+    temperature: float | None = 0.0  # None: not sent
+    reasoning_effort: str | None = None  # None: not sent
+    no_api_key: bool = False  # a loopback service that takes no key
+    free: bool = False  # declared to cost nothing: both rates are zero
+    reserve_input_tokens: int = 610  # input size reserved besides the content
 
 
 @dataclass(frozen=True)
@@ -61,10 +80,11 @@ class Settings:
             input_cost_per_1m_usd=model.input_cost_per_1m_usd,
             output_cost_per_1m_usd=model.output_cost_per_1m_usd,
             usd_to_gbp=self.usd_to_gbp,
+            free=model.free,
         )
 
 
-def _is_loopback(host: str) -> bool:
+def is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
     try:
@@ -80,7 +100,7 @@ def _check_url(name: str, url: str) -> None:
         parts.port  # raises ValueError if it is not a port number
         valid = (
             bool(parts.hostname)
-            and (parts.scheme == "https" or (parts.scheme == "http" and _is_loopback(parts.hostname)))
+            and (parts.scheme == "https" or (parts.scheme == "http" and is_loopback(parts.hostname)))
             and not any(char in parts.netloc for char in "@\\")
             # Even an empty one would swallow the API path appended to the URL.
             and "?" not in url
@@ -127,6 +147,48 @@ def get_settings() -> Settings:
             raise ConfigError(f"{name} must be printable ASCII without spaces")
         return key
 
+    def _flag(name: str) -> bool | None:
+        """None if unset."""
+        raw = _text(name, "")
+        if raw not in ("", "true", "false"):
+            raise ConfigError(f"{name} must be true or false")
+        return None if not raw else raw == "true"
+
+    def _choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+        value = _text(name, default)
+        if value not in choices:
+            raise ConfigError(f"{name} must be one of: {', '.join(choices)}")
+        return value
+
+    def _temperature(name: str, default: float | None) -> float | None:
+        raw = _text(name, "")
+        if not raw:
+            return default
+        if raw == "omit":
+            return None
+        try:
+            value = float(raw)
+        except ValueError:
+            value = math.nan
+        if not 0 <= value <= 2:
+            raise ConfigError(f"{name} must be a number from 0 to 2, or omit")
+        return value
+
+    def _effort(name: str, default: str | None) -> str | None:
+        raw = _text(name, "")
+        if not raw:
+            return default
+        # "omit" also cancels a value the fallback has: empty means inherit.
+        if not re.fullmatch(r"[a-z_]{1,32}", raw):
+            raise ConfigError(f"{name} must be lower-case letters or underscores, or omit")
+        return None if raw == "omit" else raw
+
+    def _rate(name: str, default: float, free_setting: str, free: bool) -> float:
+        value = _number(name, default, allow_zero=free)
+        if free and value != 0:
+            raise ConfigError(f"{name} must be 0 when {free_setting} is true")
+        return value
+
     def _model(role: str, fallback: ModelSettings) -> ModelSettings:
         """The role's own settings, each falling back to the fallback's."""
         provider = _text(f"{role}_PROVIDER", fallback.provider).lower()
@@ -140,14 +202,53 @@ def get_settings() -> Settings:
         model = _text(f"{role}_MODEL", fallback.model if same_provider else "")
         if not model:
             raise ConfigError(f"{role}_MODEL must be set for this provider")
-        api_key = _api_key(f"{role}_API_KEY")
-        if not api_key:
+        if provider == "openai":
+            if not base_url:
+                raise ConfigError(f"{role}_BASE_URL must be set for this provider")
+            if urlsplit(base_url).path.rstrip("/").endswith("/chat/completions"):
+                raise ConfigError(
+                    f"{role}_BASE_URL must be the API root, without /chat/completions"
+                )
+        else:
+            for name in OPENAI_SETTINGS:
+                if _text(f"{role}_{name}", ""):
+                    raise ConfigError(f"{role}_{name} applies to the openai provider only")
+        if role == "AGENT" and _text("AGENT_STRUCTURED_OUTPUT", ""):
+            raise ConfigError("AGENT_STRUCTURED_OUTPUT is not used: remove it")
+
+        same_endpoint = same_provider and base_url == fallback.base_url
+        same_model = same_endpoint and model == fallback.model
+        # Settings of the openai provider belong to the service they were set for.
+        inherited = fallback if same_endpoint else ModelSettings("", "", "", "", 0, 0, 0, 0)
+        local = bool(base_url) and is_loopback(urlsplit(base_url).hostname or "")
+
+        own_key = _api_key(f"{role}_API_KEY")
+        keyless = _flag(f"{role}_NO_API_KEY")
+        if keyless and own_key:
+            raise ConfigError(f"{role}_NO_API_KEY cannot be true when {role}_API_KEY is set")
+        if keyless is None:
+            keyless = inherited.no_api_key and not own_key
+        if keyless:
+            if not local:
+                raise ConfigError(f"{role}_NO_API_KEY is for a loopback URL only")
+            api_key = ""
+        elif own_key:
+            api_key = own_key
+        else:
             # A key is never sent to an endpoint it was not set for.
-            if not same_provider or base_url != fallback.base_url:
+            if not same_endpoint:
                 raise ConfigError(f"{role}_API_KEY must be set for a different provider or URL")
             api_key = fallback.api_key
+            if provider == "openai" and not api_key:
+                raise ConfigError(f"{role}_API_KEY must be set, or {role}_NO_API_KEY=true")
+
+        free = _flag(f"{role}_FREE_MODEL")
+        if free is None:
+            free = same_model and fallback.free
+        if free and not local:
+            raise ConfigError(f"{role}_FREE_MODEL is for a loopback URL only")
         # Rates set for another model or endpoint could under-charge this one.
-        if (provider, base_url, model) != (fallback.provider, fallback.base_url, fallback.model):
+        if not same_model:
             for name in ("INPUT_COST_PER_1M_USD", "OUTPUT_COST_PER_1M_USD"):
                 if not _text(f"{role}_{name}", ""):
                     raise ConfigError(
@@ -162,18 +263,39 @@ def get_settings() -> Settings:
             base_url=base_url,
             model=model,
             api_key=api_key,
-            input_cost_per_1m_usd=_number(
-                f"{role}_INPUT_COST_PER_1M_USD", fallback.input_cost_per_1m_usd
+            input_cost_per_1m_usd=_rate(
+                f"{role}_INPUT_COST_PER_1M_USD",
+                fallback.input_cost_per_1m_usd,
+                f"{role}_FREE_MODEL",
+                free,
             ),
-            output_cost_per_1m_usd=_number(
-                f"{role}_OUTPUT_COST_PER_1M_USD", fallback.output_cost_per_1m_usd
+            output_cost_per_1m_usd=_rate(
+                f"{role}_OUTPUT_COST_PER_1M_USD",
+                fallback.output_cost_per_1m_usd,
+                f"{role}_FREE_MODEL",
+                free,
             ),
             timeout_sec=_number(f"{role}_TIMEOUT_SEC", fallback.timeout_sec),
             max_output_tokens=_number(
                 f"{role}_MAX_OUTPUT_TOKENS", fallback.max_output_tokens, int
             ),
+            structured_output=_choice(
+                f"{role}_STRUCTURED_OUTPUT", inherited.structured_output, STRUCTURED_OUTPUTS
+            ),
+            output_limit_param=_choice(
+                f"{role}_OUTPUT_LIMIT_PARAM", inherited.output_limit_param, OUTPUT_LIMIT_PARAMS
+            ),
+            temperature=_temperature(f"{role}_TEMPERATURE", inherited.temperature),
+            reasoning_effort=_effort(f"{role}_REASONING_EFFORT", inherited.reasoning_effort),
+            no_api_key=keyless,
+            free=free,
+            # Not tied to the URL: it follows the role fallback.
+            reserve_input_tokens=_number(
+                f"{role}_RESERVE_INPUT_TOKENS", fallback.reserve_input_tokens, int
+            ),
         )
 
+    reserve_input_tokens = _number("BUDGET_RESERVE_INPUT_TOKENS", 610, int)
     gemini = ModelSettings(
         provider="gemini",
         base_url="",
@@ -183,6 +305,7 @@ def get_settings() -> Settings:
         output_cost_per_1m_usd=_number("OUTPUT_COST_PER_1M_USD", 2.50),
         timeout_sec=5.0,
         max_output_tokens=_number("BUDGET_RESERVE_OUTPUT_TOKENS", 512, int),
+        reserve_input_tokens=reserve_input_tokens,
     )
     classifier = _model("CLASSIFIER", gemini)
 
@@ -199,7 +322,7 @@ def get_settings() -> Settings:
         sandbox_docker_image=_text("SANDBOX_DOCKER_IMAGE", "agentguard-sandbox:latest"),
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
         sqlite_db_path=db_path,
-        budget_reserve_input_tokens=_number("BUDGET_RESERVE_INPUT_TOKENS", 610, int),
+        budget_reserve_input_tokens=reserve_input_tokens,
         preset3_session_cap_gbp=_number("PRESET3_SESSION_CAP_GBP", 0.0017, allow_zero=True),
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),

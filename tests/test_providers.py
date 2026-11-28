@@ -6,6 +6,7 @@ provider adds a fake of its API to FAKES.
 
 import ast
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ from core.providers import (
     ToolSpec,
     gemini,
     get_provider,
+    openai,
 )
 from core.schemas import Decision, ModelRates, OwaspVerdict, SandboxResult, TokenUsage
 
@@ -58,6 +60,25 @@ USAGE = TokenUsage(prompt_tokens=100, candidates_tokens=25, thoughts_tokens=15)
 
 
 class FakeGemini:
+    module = gemini
+    model_settings: dict = {}
+    key_header = staticmethod(lambda request: request.headers["x-goog-api-key"])
+    names_model = staticmethod(lambda request, model: model in request.path)
+    http_error, redirect_error, error_status = "ServerError", "APIError", "RESOURCE_EXHAUSTED"
+
+    @staticmethod
+    def corrupt_usage(body):
+        body["usageMetadata"]["promptTokenCount"] = -5
+
+    @staticmethod
+    def client_answering(pending_reply, text):
+        async def generate_content(**_):
+            response = types.GenerateContentResponse.model_validate(FakeGemini.reply(text=text))
+            return await pending_reply(response)
+
+        models = SimpleNamespace(generate_content=generate_content)
+        return SimpleNamespace(aio=SimpleNamespace(models=models))
+
     @staticmethod
     def reply(text=None, tool_call=None, finished=True, usage=True) -> dict:
         if tool_call:
@@ -82,14 +103,59 @@ class FakeGemini:
         return body
 
 
-FAKES = {"gemini": FakeGemini}
+class FakeOpenAI:
+    module = openai
+    model_settings = {"model": "local-model"}
+    key_header = staticmethod(
+        lambda request: request.headers["Authorization"].removeprefix("Bearer ")
+    )
+    names_model = staticmethod(lambda request, model: request.body["model"] == model)
+    http_error, redirect_error, error_status = "HTTPStatus", "HTTPStatus", None
+
+    @staticmethod
+    def reply(text=None, tool_call=None, finished=True, usage=True) -> dict:
+        """No refusal field, as many compatible servers send none."""
+        message = {"role": "assistant", "content": text}
+        if tool_call:
+            function = {"name": tool_call[0], "arguments": json.dumps(tool_call[1])}
+            if tool_call[0] is None:
+                del function["name"]
+            message["tool_calls"] = [{"id": "call_1", "type": "function", "function": function}]
+        finish = "tool_calls" if tool_call else "stop"
+        body = {"choices": [{"message": message, "finish_reason": finish if finished else "length"}]}
+        if usage:
+            body["usage"] = {
+                "prompt_tokens": 100,
+                "completion_tokens": 40,
+                "total_tokens": 140,
+                "completion_tokens_details": {"reasoning_tokens": 15},
+            }
+        return body
+
+    @staticmethod
+    def corrupt_usage(body):
+        body["usage"]["prompt_tokens"] = -5
+
+    @staticmethod
+    def client_answering(pending_reply, text):
+        async def post(*_, **__):
+            return await pending_reply(httpx2.Response(200, json=FakeOpenAI.reply(text=text)))
+
+        return SimpleNamespace(post=post)
+
+
+FAKES = {"gemini": FakeGemini, "openai": FakeOpenAI}
+GEMINI_ONLY = pytest.mark.parametrize("contract", ["gemini"], indirect=True)
 
 
 @contextmanager
 def fake_server(tls: ssl.SSLContext | None = None):
-    """Set .body, .status, .delay, .location or .hook. Requests are kept in .requests."""
+    """Set .body, .status, .reason, .headers, .delay, .location or .hook.
+    Requests are kept in .requests.
+    """
     state = SimpleNamespace(
-        body={}, status=200, delay=0.0, location=None, hook=None, requests=[]
+        body={}, status=200, reason=None, headers={}, delay=0.0, location=None, hook=None,
+        requests=[],
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -101,7 +167,9 @@ def fake_server(tls: ssl.SSLContext | None = None):
             time.sleep(state.delay)
             data = state.body if isinstance(state.body, bytes) else json.dumps(state.body).encode()
             try:
-                self.send_response(state.status)
+                self.send_response(state.status, state.reason)
+                for name, value in state.headers.items():
+                    self.send_header(name, value)
                 if state.location:
                     self.send_header("Location", state.location)
                 self.send_header("Content-Type", "application/json")
@@ -161,6 +229,7 @@ def settings_env(monkeypatch, tmp_path):
     monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "guard.db"))
     monkeypatch.setattr(budget_store, "_tracker", None)
     monkeypatch.setattr(gemini, "_clients", {})
+    monkeypatch.setattr(openai, "_clients", {})
 
 
 @pytest.fixture(params=PROVIDER_NAMES)
@@ -169,7 +238,9 @@ def contract(request, monkeypatch, server):
     monkeypatch.setenv("CLASSIFIER_BASE_URL", server.url)
     monkeypatch.setenv("CLASSIFIER_API_KEY", KEY)
     set_role(monkeypatch, "CLASSIFIER", input_cost_per_1m_usd=0.3, output_cost_per_1m_usd=2.5)
-    return FAKES[request.param]
+    fake = FAKES[request.param]
+    set_role(monkeypatch, "CLASSIFIER", **fake.model_settings)
+    return fake
 
 
 async def classify():
@@ -241,8 +312,8 @@ async def test_unbillable_reply_is_a_safe_error(contract, server, caplog, operat
     assert error.__suppress_context__ or error.__context__ is None
     assert KEY not in f"{error!s} {error!r} {caplog.text}"
     if case == "http error":
-        assert "code=429 status=RESOURCE_EXHAUSTED" in str(error)
-        assert (error.code, error.status) == (429, "RESOURCE_EXHAUSTED")
+        assert f"code=429 status={contract.error_status or 'unknown'}" in str(error)
+        assert (error.code, error.status) == (429, contract.error_status)
     else:
         assert (error.code, error.status) == (None, None)
     if case == "no usage":
@@ -253,7 +324,7 @@ async def test_unbillable_reply_is_a_safe_error(contract, server, caplog, operat
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_impossible_usage_is_a_safe_error(contract, server, operation):
     server.body = contract.reply(text="x")
-    server.body["usageMetadata"]["candidatesTokenCount"] = -1
+    contract.corrupt_usage(server.body)
     with pytest.raises(ModelError) as caught:
         await operation()
     assert caught.value.kind == "InvalidUsage"
@@ -280,15 +351,24 @@ async def test_cancellation_passes_through(contract, server, operation):
 @pytest.mark.parametrize("name", PROVIDER_NAMES)
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_missing_key_makes_no_call(monkeypatch, server, name, operation):
-    monkeypatch.setenv("CLASSIFIER_PROVIDER", name)
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("GOOGLE_API_KEY", "ambient-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-key")
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", server.url)
+    # Startup refuses an openai role without a key, so the setting is built here.
+    model = dataclasses.replace(
+        get_settings().classifier, provider=name, base_url=server.url if name == "openai" else ""
+    )
+    provider = get_provider(model)
     with pytest.raises(ModelError, match="MissingApiKey"):
-        await operation()
+        if operation is classify:
+            await provider.classify("rules", "data", OwaspVerdict)
+        else:
+            await provider.agent_turn("rules", "do it", [TOOL])
     assert server.requests == []
 
 
+@GEMINI_ONLY
 async def test_gemini_requests(contract, server):
     """What goes on the wire, including the tool schema."""
     server.body = contract.reply(text=VERDICT)
@@ -387,6 +467,7 @@ async def test_redirects_are_not_followed(contract, server, monkeypatch, operati
         assert len(server.requests) == 1 and other.requests == []
 
 
+@GEMINI_ONLY
 async def test_the_sdks_synchronous_client_follows_no_redirect(contract, server):
     with fake_server() as other:
         server.status, server.location = 307, f"{other.url}/elsewhere"
@@ -413,6 +494,7 @@ async def test_requests_go_through_httpx2(contract, server, monkeypatch, operati
     assert sent == [(False, httpx2.Timeout(None))]
 
 
+@GEMINI_ONLY
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_vertex_variables_are_ignored(contract, server, monkeypatch, operation):
     server.body = contract.reply(text=VERDICT)
@@ -433,9 +515,9 @@ async def test_two_roles_reuse_two_clients(contract, server, monkeypatch):
     seen = []
     for operation in (classify, agent_turn, classify, agent_turn):
         await operation()
-        seen.append(tuple(map(id, gemini._clients.values())))
-    assert len(gemini._clients) == 2 and seen[1] == seen[2] == seen[3]
-    keys = [r.headers["x-goog-api-key"] for r in server.requests]
+        seen.append(tuple(map(id, contract.module._clients.values())))
+    assert len(contract.module._clients) == 2 and seen[1] == seen[2] == seen[3]
+    keys = [contract.key_header(r) for r in server.requests]
     assert keys == [KEY, "agent-key", KEY, "agent-key"]
 
 
@@ -524,14 +606,20 @@ def certificate(tmp_path_factory):
     return SimpleNamespace(path=str(cert), context=context)
 
 
-@pytest.fixture
-def https(certificate, monkeypatch):
+@pytest.fixture(params=PROVIDER_NAMES)
+def https(request, certificate, monkeypatch):
     with fake_server(certificate.context) as state:
+        fake = FAKES[request.param]
         set_role(
-            monkeypatch, "CLASSIFIER", base_url=state.url, api_key=KEY,
-            input_cost_per_1m_usd=1, output_cost_per_1m_usd=1,
+            monkeypatch, "CLASSIFIER", provider=request.param, base_url=state.url,
+            api_key=KEY, input_cost_per_1m_usd=1, output_cost_per_1m_usd=1,
+            **fake.model_settings,
         )
-        state.body = FakeGemini.reply(text=VERDICT)
+        # So that the proxy rules for another machine apply to this server. What
+        # the openai provider does for a loopback host is tested separately.
+        monkeypatch.setattr(openai, "is_loopback", lambda host: False)
+        state.body = fake.reply(text=VERDICT)
+        state.clients = fake.module._clients
         yield state
 
 
@@ -602,7 +690,7 @@ async def test_https_with_an_ipv6_range_in_no_proxy(https, certificate, monkeypa
         assert proxy.requests == [] and len(https.requests) == 1
         # The range alone excludes nothing here: the proxy is used, without an error.
         monkeypatch.setenv("NO_PROXY", "::1/128")
-        gemini._clients.clear()
+        https.clients.clear()
         with pytest.raises(ModelError):
             await operation()
         assert [r.method for r in proxy.requests] == ["CONNECT"]
@@ -617,7 +705,7 @@ async def test_https_trusts_ssl_cert_file(https, certificate, monkeypatch, opera
         await operation()
     assert https.requests == []
     monkeypatch.setenv("SSL_CERT_FILE", certificate.path)
-    gemini._clients.clear()  # the certificate is read when a client is made
+    https.clients.clear()  # the certificate is read when a client is made
     assert (await operation()).text == VERDICT
 
 
@@ -632,7 +720,7 @@ async def test_https_honours_proxy_settings(https, certificate, monkeypatch, ope
         assert connect.method == "CONNECT" and KEY not in str(connect.headers)
         assert https.requests == []
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-        gemini._clients.clear()  # proxies are read when a client is made
+        https.clients.clear()  # proxies are read when a client is made
         assert (await operation()).text == VERDICT
         assert len(proxy.requests) == 1 and len(https.requests) == 1
 
@@ -983,10 +1071,10 @@ def broken_call(request, contract, server, monkeypatch):
     if case == "http error":
         server.status = 500
         server.body = {"error": {"code": 500, "status": "INTERNAL", "message": leak}}
-        return "ServerError"
+        return contract.http_error
     if case == "redirect":
         server.status, server.location = 307, "http://127.0.0.1:1/"
-        return "APIError"
+        return contract.redirect_error
     if case == "network error":
         monkeypatch.setenv("CLASSIFIER_BASE_URL", "http://127.0.0.1:1")
         return "ConnectError"
@@ -998,16 +1086,24 @@ def broken_call(request, contract, server, monkeypatch):
         return "MissingUsage"
     if case == "invalid usage":
         server.body = contract.reply(text=VERDICT)
-        server.body["usageMetadata"]["promptTokenCount"] = -5
+        contract.corrupt_usage(server.body)
         return "InvalidUsage"
     if case == "timeout":
         monkeypatch.setenv("CLASSIFIER_TIMEOUT_SEC", "0.2")
         server.body, server.delay = contract.reply(text=VERDICT), 1.0
         return "timed out"
     assert case == "no key"
-    monkeypatch.setenv("CLASSIFIER_API_KEY", "")
-    monkeypatch.setenv("CLASSIFIER_BASE_URL", "")
-    monkeypatch.setenv("GEMINI_API_KEY", "")
+    if contract is FakeGemini:
+        monkeypatch.setenv("CLASSIFIER_API_KEY", "")
+        monkeypatch.setenv("CLASSIFIER_BASE_URL", "")
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+    else:
+        # Startup refuses this for openai, so the callers are given it directly.
+        settings = get_settings()
+        keyless = dataclasses.replace(settings.classifier, api_key="")
+        broken = dataclasses.replace(settings, classifier=keyless, agent=keyless)
+        for caller in (guard_core, agent_loop):
+            monkeypatch.setattr(caller, "get_settings", lambda: broken)
     return "API key"
 
 
@@ -1089,10 +1185,13 @@ async def test_allowed_action_is_charged_at_classifier_rates(
     monkeypatch.setattr(tracker, "reserve", spy)
     result = await run_guarded()
     payload = json.dumps({"tool_name": "execute_python", "args": {"code": "1"}})
-    assert estimates == [pytest.approx(((610 + len(payload)) * 1 + 512 * 2) / 1_000_000 * 0.8)]
+    added = get_provider(get_settings().classifier).classify_overhead_tokens(OwaspVerdict)
+    assert (added > 0) is (rates is FakeOpenAI)
+    reserved_input = 610 + len(payload) + added
+    assert estimates == [pytest.approx((reserved_input * 1 + 512 * 2) / 1_000_000 * 0.8)]
     assert result.guard.decision is Decision.ALLOW and sandbox == ["1"]
     assert result.guard.cost_gbp == spent() == pytest.approx(CLASSIFIER_COST)
-    assert get_settings().classifier.model in server.requests[0].path
+    assert rates.names_model(server.requests[0], get_settings().classifier.model)
 
 
 CODE = {"code": "print(1)"}
@@ -1123,12 +1222,15 @@ async def test_agent_tool_calls(
 async def test_arguments_that_are_not_an_object_run_nothing(
     rates, server, sandbox, monkeypatch
 ):
-    """The SDK refuses the whole reply, so its usage is unknown: released."""
+    """The Gemini SDK refuses the whole reply, so its usage is unknown: released.
+    The openai provider knows the usage, so it charges.
+    """
     server.body = rates.reply(tool_call=("execute_python", "rm"))
     events = await run_agent(monkeypatch)
     assert events[-1].type == "run_error" and sandbox == []
-    assert agent_entries() == [("ERROR", 0)]
-    assert spent() == reserved() == 0
+    cost = 0 if rates is FakeGemini else pytest.approx(AGENT_COST)
+    assert agent_entries() == [("ERROR", cost)]
+    assert spent() == cost and reserved() == 0
 
 
 @pytest.mark.parametrize("arguments", [None, "print(1)", ["print(1)"]])
@@ -1170,7 +1272,7 @@ async def test_agent_is_reserved_and_charged_at_its_own_rates(rates, server, mon
     assert estimates == [pytest.approx((610 * 10 + 1000 * 20) / 1_000_000 * 0.8)]
     assert agent_entries() == [("OK", pytest.approx(AGENT_COST))]
     assert spent() == pytest.approx(AGENT_COST)
-    assert "agent-model" in server.requests[0].path
+    assert rates.names_model(server.requests[0], "agent-model")
 
 
 @pytest.mark.parametrize("role", ["classifier", "agent"])
@@ -1252,13 +1354,12 @@ async def test_cancelled_agent_call_releases(contract, server, sandbox, monkeypa
     assert_no_key(caplog, *events)
 
 
-def reply_at_the_deadline(monkeypatch, text, first):
+def reply_at_the_deadline(monkeypatch, fake, text, first):
     """The model answers in the same loop turn as the deadline; first says which wins."""
 
-    async def generate_content(**_):
+    async def pending_reply(response):
         loop = asyncio.get_running_loop()
         pending = loop.create_future()
-        response = types.GenerateContentResponse.model_validate(FakeGemini.reply(text=text))
 
         def arrive():
             time.sleep(0.1)  # past the deadline, without yielding to the loop
@@ -1270,9 +1371,8 @@ def reply_at_the_deadline(monkeypatch, text, first):
         loop.call_soon(arrive)
         return await pending
 
-    models = SimpleNamespace(generate_content=generate_content)
-    client = SimpleNamespace(aio=SimpleNamespace(models=models))
-    monkeypatch.setattr(gemini, "_client", lambda *_: client)
+    client = fake.client_answering(pending_reply, text)
+    monkeypatch.setattr(fake.module, "_client", lambda *_: client)
     monkeypatch.setenv("CLASSIFIER_TIMEOUT_SEC", "0.05")
 
 
@@ -1281,7 +1381,7 @@ async def test_classifier_reply_arriving_with_the_deadline(
     rates, sandbox, monkeypatch, caplog, first
 ):
     caplog.set_level(logging.DEBUG)
-    reply_at_the_deadline(monkeypatch, VERDICT, first)
+    reply_at_the_deadline(monkeypatch, rates, VERDICT, first)
     result = await run_guarded()
     charged = first == "reply"
     cost = pytest.approx(CLASSIFIER_COST if charged else 0)
@@ -1297,7 +1397,7 @@ async def test_agent_reply_arriving_with_the_deadline(
     rates, sandbox, monkeypatch, caplog, first
 ):
     caplog.set_level(logging.DEBUG)
-    reply_at_the_deadline(monkeypatch, "hello", first)
+    reply_at_the_deadline(monkeypatch, rates, "hello", first)
     events = await run_agent(monkeypatch)
     charged = first == "reply"
     cost = pytest.approx(AGENT_COST if charged else 0)

@@ -3,7 +3,7 @@
 A provider makes one request per call, with no retries and no redirects, and runs
 no tool. The caller sets the time limit, judges the output and settles the budget
 reservation. Text a provider adds to a request must be covered by the caller's
-input reserve.
+input reserve, or counted by classify_overhead_tokens.
 """
 
 import re
@@ -76,6 +76,12 @@ class ModelProvider(ABC):
 
     def __init__(self, model: ModelSettings) -> None:
         self.model = model
+
+    def classify_overhead_tokens(self, schema: type[BaseModel]) -> int:
+        """At most how many input tokens classify adds beyond the system text and
+        payload, over what the configured input reserve covers.
+        """
+        return 0
 
     @abstractmethod
     async def classify(self, system: str, payload: str, schema: type[BaseModel]) -> ModelReply:
