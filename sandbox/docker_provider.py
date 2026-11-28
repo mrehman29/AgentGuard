@@ -14,6 +14,7 @@ from weakref import WeakKeyDictionary
 from core.config import Settings, get_settings
 from core.schemas import MAX_OUTPUT_CHARS, SandboxRequest, SandboxResult
 from sandbox.base import SandboxProvider
+from sandbox.subprocesses import close_process
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +36,17 @@ DEFAULT_RUNTIMES = ("runc", "io.containerd.runc.v2")
 ROOTLESS_OPTION = "name=rootless"
 REQUIRED_LIMITS = ("MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit")
 
-# Run in the container as: sh -c <script> <marker> <seconds>. The marker shows
-# that the container started, so a start failure is never reported as a result.
+# Run in the container as: timeout --signal=KILL <seconds> python3 -I -u -c
+# <script> <marker>. The script reports the marker and then becomes the
+# interpreter that reads the code. So the marker shows that the container and the
+# interpreter started, and a start failure is never reported as a result.
+START_COMMAND = ("timeout", "--signal=KILL")
 START_SCRIPT = (
-    'printf "%s\\n" "$0" >&2; exec timeout --signal=KILL "$1" python3 -I -u -'
+    "import os, sys\n"
+    "sys.stderr.write(sys.argv[1] + '\\n')\n"
+    "sys.stderr.flush()\n"
+    "os.execv(sys.executable, ['python3', '-I', '-u', '-'])"
 )
-START_COMMAND = ("sh", "-c", START_SCRIPT)
 
 ISOLATION_FLAGS = (
     "--network", "none",
@@ -154,11 +160,7 @@ async def _docker(*args: str) -> tuple[int, str, str]:
     except TimeoutError:
         return UNAVAILABLE_EXIT_CODE, "", "docker command timed out"
     finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            with suppress(TimeoutError):  # reap it, so its pipes are closed now
-                await asyncio.wait_for(process.wait(), KILL_WAIT_SEC)
+        await close_process(process, KILL_WAIT_SEC)
     return (
         process.returncode,
         stdout.decode("utf-8", errors="replace"),
@@ -180,13 +182,13 @@ async def _destroy(name: str, process: asyncio.subprocess.Process, io: asyncio.F
         done, _pending = await asyncio.wait({io}, timeout=KILL_WAIT_SEC)
         if done or code == UNAVAILABLE_EXIT_CODE:  # finished, or docker is not answering
             break
-    if process.returncode is None:
-        with suppress(ProcessLookupError):
-            process.kill()
-    await asyncio.wait({io}, timeout=DOCKER_COMMAND_TIMEOUT_SEC)
+    # Also if something else still holds the client's pipes, which would keep io waiting.
+    await close_process(process, KILL_WAIT_SEC)
+    await asyncio.wait({io}, timeout=KILL_WAIT_SEC)
     if not io.done():
         io.cancel()
-    elif not io.cancelled():
+        await asyncio.wait({io})
+    if not io.cancelled():
         io.exception()  # mark as retrieved
     await _remove(name)
 
@@ -223,7 +225,7 @@ async def _remove_stale_containers() -> None:
     _, details, _ = await _docker("inspect", "--format", "{{.Name}} {{.Created}}", *names)
     for line in details.splitlines():
         try:
-            name, created = line.split()
+            name, created = line.split(maxsplit=1)
             age = time.time() - datetime.fromisoformat(created).timestamp()
         except ValueError:
             continue
@@ -322,7 +324,8 @@ class DockerSandboxProvider(SandboxProvider):
                 *ISOLATION_FLAGS,
                 *BLANK_PROXY_FLAGS,
                 "-i", settings.sandbox_docker_image,
-                *START_COMMAND, marker, str(request.timeout_sec + BACKSTOP_GRACE_SEC),
+                *START_COMMAND, str(request.timeout_sec + BACKSTOP_GRACE_SEC),
+                "python3", "-I", "-u", "-c", START_SCRIPT, marker,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

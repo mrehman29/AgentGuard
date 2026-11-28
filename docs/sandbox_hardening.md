@@ -67,7 +67,7 @@ A runtime that takes longer than the code's timeout plus 2 seconds to start give
 
 ### Verifying a runtime or a rootless daemon
 
-On that daemon and runtime, with the rootless requirement **off**:
+On that daemon and runtime, with the rootless requirement **off**. To verify a rootless daemon with `runc`, leave out the `AGENTGUARD_TEST_SANDBOX_DOCKER_RUNTIME` line; the gVisor test is then skipped.
 
 ```bash
 DOCKER_HOST=unix:///path/docker.sock \
@@ -77,7 +77,7 @@ SANDBOX_DOCKER_IMAGE=agentguard-sandbox:latest \
 .venv/bin/pytest tests/test_sandboxes.py -rs
 ```
 
-`DOCKER_HOST` is for the test helpers that call `docker` directly. The tests ignore your `SANDBOX_*` daemon settings unless given with the `AGENTGUARD_TEST_SANDBOX_` prefix.
+`DOCKER_HOST` is for the test helpers that call `docker` directly; `AGENTGUARD_TEST_SANDBOX_DOCKER_HOST` is for the provider under test. Give both. The tests do not read `.env`, and they ignore the `SANDBOX_*` daemon and runtime variables of your shell: `SANDBOX_DOCKER_HOST` and the like take effect only with the `AGENTGUARD_TEST_SANDBOX_` prefix.
 
 Before setting `SANDBOX_RUNTIME_LIMITS_VERIFIED=1`, these **behaviour** tests must pass, not skip:
 
@@ -146,10 +146,11 @@ Blocked egress has two layers:
 
 After each run, once every process of the code is dead:
 
-- the run's directory is removed; in the image also every file the worker's user owns in `/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm` and `/dev/mqueue` (also at startup);
+- the run's directory is removed. In the image, also at startup, every entry of `/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm` and `/dev/mqueue` that the worker's user owns is removed, with everything in it;
+- in the image, also at startup, other users' entries there are kept and checked, at any depth that can be reached. The worker **does not start**, or stops, if one of them is a directory or file its user can write to, belongs to its user (inside another user's directory), or is a directory it can enter but not list. Symbolic links are not followed;
 - every thread of the worker is compared with the limits, nice value, I/O priority, CPU affinity and scheduling recorded at startup.
 
-A failed removal (image) or any difference stops the worker. A legitimate outside change, for example of CPU affinity, also restarts it. Code can force a restart by making cleanup exceed its deadline; that costs its own request.
+The purge covers these five directories only. A failed removal or check (image), any difference, or any error while ending the code's processes or comparing the state stops the worker. A legitimate outside change, for example of CPU affinity, also restarts it. Code can force a restart by making cleanup exceed its deadline; that costs its own request.
 
 ### Limits on the code (image only)
 
@@ -161,25 +162,31 @@ A failed removal (image) or any difference stops the worker. A legitimate outsid
 | Processes | 128 |
 | Core dumps | 0 |
 
-They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
+They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those.
+
+**The data limit does not cover shared memory.** It counts the heap and private writable mappings (observed on Linux 7.0; Linux 4.7 and later document this). Code can map shared memory beyond it, and Python's `mmap.mmap(-1, size)` is shared by default. Only the instance's memory limit bounds that: in local Docker the kernel kills the code (`test_image_worker_shared_memory_is_bounded_only_by_the_instance`). No address-space limit is added: 50 ordinary threads reached about 3.7 GB of address space on an 8-CPU host, so a limit that spares them would exceed the instance's memory and bound nothing. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
 
 ### Residual risks
 
-- **Signals:** the code has the worker's user id. It can probably stop the worker with `SIGTERM` or `SIGINT`. Where the worker is not process 1 (a developer machine, or a platform that adds an init process), it may also send `SIGKILL` or `SIGSTOP`; a stopped worker hangs instead of restarting. Not probed; the filter does not block signals.
+- **Signals:** the code has the worker's user id and the filter does not block signals. With the worker as process 1 in local Docker, `SIGTERM` or `SIGINT` from the code let that request answer, then the container **exited with status 0** and the next request failed to connect. A restart policy that acts only on failures leaves such a worker down. `SIGSTOP`, `SIGKILL`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` and `SIGQUIT` had no effect there. Where the worker is not process 1 (a developer machine, or a platform that adds an init process), `SIGKILL` or `SIGSTOP` may work, and a stopped worker hangs instead of restarting; not probed.
 - Other ways for a process to alter another of the same user may exist. The tests cover the known calls, and the state check only the attributes it records.
-- `AF_UNIX` stays available: a platform socket on disk would be reachable.
+- `AF_UNIX` stays available: a platform socket would be reachable, whether on disk or in the abstract namespace (no file; listed in `/proc/net/unix` with a name starting with `@`).
+- A place the code can write to **outside** the five purged directories would carry files to the next request. The local image has none; the platform is unverified.
 - The kernel is shared (under `runc`, rootless or not).
 
 ## Cloud Run checklist
 
 For the owner, at deployment (#14). All unverified.
 
-- [ ] The worker starts: the platform accepts the filter and the self-test passes. If it does not start, do not work around it; that needs a new decision. Note any `int 0x80` warning in the log.
+- [ ] The worker starts: the platform accepts the filter, the self-test passes and the purge accepts the platform's files. If it does not start (for example `... survives the purge and the worker's user can change it`), do not work around it; that needs a new decision. Note any `int 0x80` warning in the log.
 - [ ] No `AGENTGUARD_WORKER_ALLOW_*` variable on the service, and `AGENTGUARD_WORKER_IMAGE` not overridden.
 - [ ] Is the worker process 1 in the instance? If not, see the signal risk above.
+- [ ] After code sends the worker `SIGTERM` (`os.kill(os.getppid(), 15)`), which ends it with status 0, the service serves the next request from a new instance.
 - [ ] The worker does not restart after ordinary requests (the state check is stable there).
 - [ ] The egress probe (`EGRESS` in `tests/test_sandboxes.py`) gives only refusals on the service.
-- [ ] A scan of writable paths and socket files on the service (`WORKER_ESCAPES`) finds nothing beyond the purged directories. The service's filesystem may differ from the local image.
+- [ ] The scan (`SCAN` in `tests/test_sandboxes.py`, part of `WORKER_ESCAPES`) run on the service finds no writable path outside the purged directories, none inside them that the purge would keep, and no socket file. Run it on a fresh instance, as that instance's first request. The service's filesystem may differ from the local image.
+- [ ] `/proc/net/unix` on the service lists no name starting with `@` (the scan's `abstract-sockets` line).
+- [ ] Record whether the platform lets the code create new user or network namespaces (`unshare`). The worker's filter does not refuse it; in local Docker the container profile does.
 - [ ] All egress through a VPC with deny-all rules.
 - [ ] Concurrency 1, request authentication on, memory and CPU limits set.
 - [ ] A service account with no roles.

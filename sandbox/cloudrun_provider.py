@@ -5,7 +5,6 @@ import base64
 import json
 import shutil
 import time
-from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -13,11 +12,13 @@ import httpx
 from core.config import get_settings
 from core.schemas import MAX_OUTPUT_CHARS, SandboxRequest, SandboxResult
 from sandbox.base import SandboxProvider
+from sandbox.subprocesses import close_process
 
 UNAVAILABLE_EXIT_CODE = 125
 REQUEST_GRACE_SEC = 10  # allowed on top of timeout_sec for network and cold start
 HEALTH_TIMEOUT_SEC = 5
 TOKEN_TIMEOUT_SEC = 10
+KILL_WAIT_SEC = 0.5
 TOKEN_EXPIRY_MARGIN_SEC = 60
 TOKEN_FALLBACK_LIFETIME_SEC = 300  # when the expiry cannot be read from the token
 # Both output streams at their cap, fully JSON-escaped, plus the other fields.
@@ -56,9 +57,7 @@ async def _gcloud_identity_token() -> str:
     except TimeoutError:
         raise _Unavailable("gcloud did not return an identity token in time.") from None
     finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
+        await close_process(process, KILL_WAIT_SEC)
     token = stdout.decode("ascii", errors="replace").strip()
     if process.returncode != 0 or not token or not token.isascii() or len(token.split()) != 1:
         raise _Unavailable("no identity token; run 'gcloud auth login'.")

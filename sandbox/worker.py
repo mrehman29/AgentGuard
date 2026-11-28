@@ -465,8 +465,8 @@ def _check_state() -> None:
             if current != _baseline:
                 logger.error("the state of thread %s changed; stopping the worker", name)
                 _stop()
-    except (OSError, ValueError):
-        logger.exception("cannot read the worker's state; stopping the worker")
+    except BaseException:
+        logger.exception("cannot check the worker's state; stopping the worker")
         _stop()
 
 
@@ -531,8 +531,45 @@ def _remove_entry(parent: int, name: str, deadline: float) -> None:
     os.rmdir(name, dir_fd=parent)
 
 
+def _refuse_writable(
+    root: str, directory: int, names: list[str], uid: int, deadline: float
+) -> None:
+    """Raise if the code could leave something in an entry that the purge keeps.
+
+    names are other users' entries of root. The purge does not look inside them,
+    so nothing reachable there may be writable by this process or owned by uid.
+    A directory that can be entered but not listed counts as such: it raises too.
+    """
+    pending = list(names)
+    while pending:
+        if time.monotonic() > deadline:
+            raise TimeoutError("checking files took too long")
+        path = pending.pop()
+        try:
+            info = os.stat(path, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        is_directory = stat.S_ISDIR(info.st_mode)
+        needed = os.W_OK | os.X_OK if is_directory else os.W_OK
+        if info.st_uid == uid or os.access(path, needed, dir_fd=directory):
+            raise OSError(f"{root}/{path} survives the purge and the worker's user can change it")
+        if is_directory and os.access(path, os.X_OK, dir_fd=directory):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            inside = os.open(path, flags, dir_fd=directory)
+            try:
+                pending += [f"{path}/{name}" for name in os.listdir(inside)]
+            finally:
+                os.close(inside)
+
+
 def _purge(roots: tuple[str, ...], uid: int, deadline: float) -> None:
-    """Remove every entry owned by uid from each root. Raises if one remains."""
+    """Remove every entry owned by uid from each root.
+
+    Raises if one remains, or if another user's entry there could carry something
+    to a later run.
+    """
     for root in roots:
         try:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -551,6 +588,7 @@ def _purge(roots: tuple[str, ...], uid: int, deadline: float) -> None:
                 _remove_entry(directory, name, deadline)
             if owned():
                 raise OSError(f"entries remain in {root}")
+            _refuse_writable(root, directory, os.listdir(directory), uid, deadline)
         finally:
             os.close(directory)
 
@@ -568,10 +606,12 @@ def _clean(workdir: str | None) -> None:
                 os.close(parent)
         if _mode.image:
             _purge(PURGE_ROOTS, os.getuid(), deadline)
-    except Exception:
+    except BaseException as error:
         logger.exception("could not remove the files of a run")
         if _mode.image:
             _stop()
+        elif not isinstance(error, Exception):
+            raise
 
 
 def _descendants() -> list[int]:
@@ -650,10 +690,15 @@ def _run(request: ExecuteRequest) -> ExecuteResponse:
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            _kill_leftovers()
+            try:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                _kill_leftovers()
+            except BaseException:
+                # Processes of the code may be alive: serve nothing more.
+                logger.exception("could not end the processes of a run; stopping the worker")
+                _stop()
             for thread in threads:
                 if thread.ident is not None:
                     thread.join(CLEANUP_DEADLINE_SEC)

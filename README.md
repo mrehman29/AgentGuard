@@ -174,9 +174,9 @@ Model calls:
 .venv/bin/pytest
 ```
 
-The suite has 819 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 859 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image (without a daemon: 758 passed, 61 skipped; with one, the gVisor test is skipped unless selected). Build `agentguard-sandbox:latest` from the current source first: the end-to-end tests look for that tag, and sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
+Docker tests are skipped without a daemon or sandbox image (without a daemon: 789 passed, 70 skipped; with one, the gVisor test is skipped unless selected). Build `agentguard-sandbox:latest` from the current source first: the end-to-end tests look for that tag, and sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
 
 ## Demo
 
@@ -227,7 +227,7 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 
 **Sandbox and deployment**
 - **Cloud Run is not deployed**, so that provider has not run against a real service.
-- The worker's isolation is weaker than Docker's: code shares the instance and user id with the worker, there is no read-only filesystem, and it can probably stop the worker with a signal. Its network block (a system call filter) and per-request cleanup are tested in local Docker only; platform egress rules are yours to set.
+- The worker's isolation is weaker than Docker's: code shares the instance and user id with the worker, there is no read-only filesystem, and it can stop the worker with a signal (observed in local Docker). Shared memory is bounded only by the instance's memory limit. Its network block (a system call filter) and per-request cleanup are tested in local Docker only; platform egress rules are yours to set.
 - Rootless Docker and gVisor can be configured but have **not been verified** here. By default the daemon is rootful, and access to it is equivalent to root on the host.
 - Only direct Python dependencies are pinned. The pinned base image gets no security fixes until its digest is updated.
 - Containers share the host kernel.
