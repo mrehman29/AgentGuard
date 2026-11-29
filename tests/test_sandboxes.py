@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -2512,6 +2513,45 @@ def test_image_worker_blocks_egress_with_the_network_available(strict_worker):
     ).stdout  # fmt: skip
     assert "bridge" in networks  # nothing but the filter is in the way
     assert_blocked(url)
+
+
+MIB = 1 << 20
+STACK_LIMIT = "import resource; print(resource.getrlimit(resource.RLIMIT_STACK))"
+
+
+@needs_docker
+def test_image_worker_starts_threads_under_a_large_inherited_stack_limit():
+    """containerd on Ubuntu 24.04 starts containers with 64 MiB."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    with container_worker("--ulimit", f"stack={64 * MIB}:{64 * MIB}") as (url, _):
+        assert post(url, STACK_LIMIT)["stdout"] == f"({8 * MIB}, {8 * MIB})\n"
+        allowed = post(url, STILL_WORKS)
+        assert allowed["stdout"].endswith("\nthreads 50\n"), allowed["stderr"]
+
+
+@pytest.mark.parametrize("inherited,expected", [(64 * MIB, 8 * MIB), (8 * MIB, 8 * MIB), (4 * MIB, 4 * MIB)])
+def test_launcher_caps_the_stack_and_keeps_a_lower_hard_limit(tmp_path, inherited, expected):
+    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    if hard != resource.RLIM_INFINITY and hard < inherited:
+        pytest.skip("the hard stack limit here is lower than the test needs")
+    # Not the process limit, which counts everything this user runs on the host.
+    limits = {name: worker.CODE_LIMITS[name] for name in ("RLIMIT_DATA", "RLIMIT_STACK")}
+    process, status = worker._launch(
+        worker.CODE_ARGV, limits, b"",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=tmp_path,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (inherited, inherited)),
+    )  # fmt: skip
+    try:
+        assert worker._wait_ready(status)
+        code = f"{STACK_LIMIT}\n{STILL_WORKS}"
+        stdout, stderr = process.communicate(code.encode(), timeout=30)
+    finally:
+        process.kill()
+        process.wait()
+    lines = stdout.decode().splitlines()
+    assert (lines[:1], lines[-1:]) == ([f"({expected}, {expected})"], ["threads 50"]), stderr
 
 
 def test_host_worker_blocks_egress_without_docker_profile():
