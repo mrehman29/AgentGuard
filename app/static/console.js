@@ -29,8 +29,8 @@ const TEXT = {
 
 const $ = (id) => document.getElementById(id);
 const View = globalThis.AccessView;
-// The identity bar adds 52 px to the height the wide layout needs.
-const wideLayout = window.matchMedia('(min-width: 1900px) and (min-height: 1112px)');
+// Also the projector: 1920x1080, identity bar included.
+const wideLayout = window.matchMedia('(min-width: 1900px) and (min-height: 1060px)');
 const SUCCESS_MS = 8000;
 
 /* All of one signed-in console. null while nobody is identified. */

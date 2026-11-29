@@ -113,7 +113,7 @@ Paste a key and choose **Sign in**. The page sends it once and keeps a temporary
 
 A call refused for budget reads "Budget cap: the call was not made", without naming the cap. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
 
-The wide layout needs a viewport of at least 1900x1112 pixels. A smaller one, including 1920x1080, gets the compact layout stretched to fit.
+The wide layout needs a viewport of at least 1900x1060: present in full screen (F11). A smaller one gets the compact layout stretched to fit.
 
 To check the server and the sandbox providers:
 
