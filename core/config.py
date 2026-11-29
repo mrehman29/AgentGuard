@@ -96,6 +96,14 @@ class Settings:
     auth_mode: str = "required"
     auth_db_path: Path = PROJECT_ROOT / "data" / "auth.db"
     console_session_hours: float = 12.0
+    limits_db_path: Path = PROJECT_ROOT / "data" / "limits.db"
+    rate_limit_rpm: int = 60
+    rate_limit_burst: int = 10
+    max_concurrent_runs_per_client: int = 2
+    run_lease_ttl_sec: float = 300.0
+    sandbox_max_containers: int = 4
+    sandbox_slot_wait_sec: float = 30.0
+    max_request_body_bytes: int = 262_144
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -377,18 +385,51 @@ def get_settings() -> Settings:
     if auth_mode not in ("required", "disabled"):
         raise ConfigError("AUTH_MODE must be required or disabled")
     auth_db_path = _path("AUTH_DB_PATH", "data/auth.db")
+    limits_db_path = _path("LIMITS_DB_PATH", "data/limits.db")
     ledger_file, auth_file = str(db_path.resolve()), str(auth_db_path.resolve())
-    if _same_file(auth_file, ledger_file):
-        raise ConfigError("AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH")
-    # SQLite or AgentGuard would write one database's side file over the other database.
-    if any(
-        _same_file(auth_file, ledger_file + suffix) or _same_file(ledger_file, auth_file + suffix)
-        for suffix in SIDE_FILES
-    ):
-        raise ConfigError(
-            "AUTH_DB_PATH and SQLITE_DB_PATH must not name each other's side files: "
-            + ", ".join(SIDE_FILES)
-        )
+    limits_file = str(limits_db_path.resolve())
+
+    def _ensure_distinct(
+        first_name: str, first_file: str, second_name: str, second_file: str, *, same_msg: str
+    ) -> None:
+        if _same_file(first_file, second_file):
+            raise ConfigError(same_msg)
+        # SQLite or AgentGuard would write one database's side file over the other database.
+        if any(
+            _same_file(first_file, second_file + suffix)
+            or _same_file(second_file, first_file + suffix)
+            for suffix in SIDE_FILES
+        ):
+            raise ConfigError(
+                f"{first_name} and {second_name} must not name each other's side files: "
+                + ", ".join(SIDE_FILES)
+            )
+
+    _ensure_distinct(
+        "AUTH_DB_PATH",
+        auth_file,
+        "SQLITE_DB_PATH",
+        ledger_file,
+        same_msg="AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH",
+    )
+    _ensure_distinct(
+        "LIMITS_DB_PATH",
+        limits_file,
+        "SQLITE_DB_PATH",
+        ledger_file,
+        same_msg="LIMITS_DB_PATH must not be the ledger, SQLITE_DB_PATH",
+    )
+    _ensure_distinct(
+        "LIMITS_DB_PATH",
+        limits_file,
+        "AUTH_DB_PATH",
+        auth_file,
+        same_msg="LIMITS_DB_PATH must not be AUTH_DB_PATH",
+    )
+
+    max_request_body_bytes = _number("MAX_REQUEST_BODY_BYTES", 262_144, int)
+    if max_request_body_bytes < 1024:
+        raise ConfigError("MAX_REQUEST_BODY_BYTES must be at least 1024")
     session_hours = _number("CONSOLE_SESSION_HOURS", 12.0)
     # Within these a session has a finite end, after its start.
     if not MIN_SESSION_HOURS <= session_hours <= MAX_SESSION_HOURS:
@@ -428,6 +469,14 @@ def get_settings() -> Settings:
         auth_mode=auth_mode,
         auth_db_path=auth_db_path,
         console_session_hours=session_hours,
+        limits_db_path=limits_db_path,
+        rate_limit_rpm=_number("RATE_LIMIT_RPM", 60, int),
+        rate_limit_burst=_number("RATE_LIMIT_BURST", 10, int),
+        max_concurrent_runs_per_client=_number("MAX_CONCURRENT_RUNS_PER_CLIENT", 2, int),
+        run_lease_ttl_sec=_number("RUN_LEASE_TTL_SEC", 300.0),
+        sandbox_max_containers=_number("SANDBOX_MAX_CONTAINERS", 4, int),
+        sandbox_slot_wait_sec=_number("SANDBOX_SLOT_WAIT_SEC", 30.0),
+        max_request_body_bytes=max_request_body_bytes,
     )
 
 
