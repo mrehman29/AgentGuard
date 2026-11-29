@@ -474,7 +474,9 @@ def test_each_mypy_suppression_is_noticed(source):
 def test_ruff_settings():
     config = tomllib.loads((ROOT / "ruff.toml").read_text(encoding="utf-8"))
     assert config["respect-gitignore"] is False
-    assert set(config) == {"target-version", "line-length", "respect-gitignore", "lint"}
+    assert set(config) == {"target-version", "line-length", "respect-gitignore", "exclude", "lint"}
+    # The default list also names directories such as dist, venv and site-packages.
+    assert config["exclude"] == [".venv", ".git"]
     lint = config["lint"]
     assert set(lint) == {"select", "ignore", "per-file-ignores"}
     assert lint["select"] == ["E4", "E7", "E9", "F", "B", "ASYNC", "S"] and lint["ignore"] == ["S110"]
@@ -658,8 +660,13 @@ def test_the_lock_check(tmp_path, committed, fresh, passes):
     fake = tmp_path / "uv"
     fake.write_text('#!/usr/bin/env bash\ncp "$FRESH" "${@: -1}"\n')
     fake.chmod(0o755)
-    done = bash('bash ci/check_lock.sh "$UV"', cwd=tmp_path, UV=str(fake), FRESH=str(tmp_path / "fresh"))
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    done = bash(
+        'bash ci/check_lock.sh "$UV"', cwd=tmp_path, UV=str(fake), FRESH=str(tmp_path / "fresh"), TMPDIR=str(temp)
+    )
     assert (done.returncode == 0) is passes, done.stdout + done.stderr
+    assert list(temp.iterdir()) == []
 
 
 # --- the report check ---

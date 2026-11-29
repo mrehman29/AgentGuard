@@ -12,6 +12,7 @@ set -euo pipefail
 uv=$1
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 status=0
 
 # A hash on its own line, as uv writes it. Anything else counts as a requirement line.

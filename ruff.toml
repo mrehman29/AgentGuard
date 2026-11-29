@@ -1,7 +1,9 @@
 target-version = "py311"
 line-length = 120
-# A .gitignore entry must not hide a file from the lint. The default excludes still skip .venv.
+# A .gitignore entry must not hide a file from the lint, and neither must the default
+# excludes, which skip directories such as dist, venv and site-packages.
 respect-gitignore = false
+exclude = [".venv", ".git"]
 
 [lint]
 select = ["E4", "E7", "E9", "F", "B", "ASYNC", "S"]
