@@ -1,0 +1,5 @@
+# Lint, type check and audit tools. Compile with the command in README.md.
+ruff==0.17.6
+mypy==2.4.1
+pip-audit==2.10.1
+zizmor==1.33.1

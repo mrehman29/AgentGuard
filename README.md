@@ -35,6 +35,7 @@ Request (web console or MCP client)
 | `core/` | Pipeline, regex gate and classifier, model providers, budget ledger, schemas, settings |
 | `sandbox/` | Docker and Cloud Run providers, the worker and its image |
 | `app/` | Web API, demo agent, console (`app/static/`), MCP server |
+| `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
 | `tests/` | Test suite |
 | `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md) |
 
@@ -304,15 +305,62 @@ Before releasing, and for each new paid service or model, the owner runs `script
 
 ## Tests
 
-Build `agentguard-sandbox:latest` from the current source before running the tests: sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. With a Docker daemon, the gVisor test is skipped unless selected.
+Build `agentguard-sandbox:latest` from the current source before running the tests (`docker build -t agentguard-sandbox:latest sandbox`): sandbox tests fail on an outdated image, and the end-to-end tests look for that tag. One test may use the network to fetch the pinned base image.
 
 ```bash
 .venv/bin/pytest
 ```
 
-The suite has 1538 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 1917 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 1844 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on pull requests (forks included), pushes to `main`, weekly and on demand. It uses no secrets and a read-only token.
+
+| Job | Checks |
+|---|---|
+| `test` | Builds the sandbox image and runs the suite. A skipped test, a missing Docker test or fewer tests than the floor in `ci/check_junit.py` fails the job. The one skip allowed is the gVisor test, for want of the runtime. Rejected tests are also listed as error annotations, readable without signing in |
+| `lint` | `ruff` and `mypy`, the console JavaScript syntax, `actionlint` and `zizmor` on the workflow |
+| `secrets` | `gitleaks` on the history of the checked-out commit and on the files, with its default rules and no path exempt (`ci/gitleaks.toml`). Files that git takes for binary are read as text; compressed archives and UTF-16 text are not scanned |
+| `audit` | The lock files match their sources; `pip-audit` on them and on the packages in the sandbox image |
+| `ci-ok` | Succeeds only if the four jobs above did |
+
+The workflow reports a result; it does not by itself block a merge. That needs a repository rule that requires `ci-ok`. A pull request also runs its own copy of the checks, so read any change to `.github/`, `ci/`, `tests/`, the tool settings or ignore files before trusting a green run.
+
+### Run the checks locally
+
+CI installs the hashed locks in `ci/`, which include the tools:
+
+```bash
+uv pip install --python .venv/bin/python --require-hashes -r ci/requirements.lock
+uv pip install --python .venv/bin/python --require-hashes -r ci/tools.lock
+.venv/bin/ruff check --config ruff.toml --ignore-noqa .
+.venv/bin/mypy --config-file mypy.ini
+bash ci/check_lock.sh "$(command -v uv)"
+bash ci/scan_secrets.sh /path/to/gitleaks    # in a fresh clone without a .env file
+```
+
+`ruff` also reads directories that git ignores. If you keep other files in one, add `--extend-exclude <directory>`. The scan and audit versions and checksums are in the workflow.
+
+### Change a dependency
+
+Edit `requirements.txt` (or `ci/tools.in`, `ci/bootstrap.in`), then recompile with uv 0.13.10, in this order. `uv` keeps the versions and hashes already in a lock. Add `--upgrade-package <name>` for a new version, or `--upgrade-package <name>==<version>` to read the hashes of that version again, for example when the `audit` job rejects one.
+
+```bash
+C="uv pip compile --no-config --generate-hashes --only-binary :all: --python-version 3.11 --python-platform x86_64-manylinux_2_28 --no-header"
+$C requirements.txt -o ci/requirements.lock
+$C ci/tools.in -c ci/requirements.lock -o ci/tools.lock
+$C ci/bootstrap.in -o ci/bootstrap.lock
+```
+
+### Lint baseline and exceptions
+
+- `ruff.toml` and `mypy.ini` list the findings that existed when CI was added. Fix them over time and remove each entry with its last finding. Inline comments do not suppress anything in CI.
+- `.gitleaksignore` holds reviewed false positives, by fingerprint. Never add a real credential: rotate it.
+- `ci/audit-ignores.txt` holds advisory exceptions with a review date; the audit fails after it.
+- CI sets `AGENTGUARD_CI_TIMING_SCALE=3`, which triples the speed and event loop lag bounds of a few tests on shared runners. Unset, the bounds are as written. Timeouts and security bounds are never scaled.
 
 ## Demo
 

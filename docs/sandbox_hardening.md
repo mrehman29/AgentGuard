@@ -158,12 +158,13 @@ The purge covers these five directories only. A failed removal or check (image),
 | Limit | Value |
 |---|---|
 | Data (`RLIMIT_DATA`) | 512 MB |
+| Stack, of each thread too (`RLIMIT_STACK`) | 8 MB |
 | File size | 32 MB |
 | Open files | 1024 |
 | Processes | 128 |
 | Core dumps | 0 |
 
-They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
+A hard limit that is already lower is kept. They are per process and do **not** bound total memory, total file size or CPU: set instance limits for those. The process limit counts all processes of user 65534 in the same user namespace, so on a rootful local daemon other containers using that user count too. Rootless Docker separates them by namespace. How Cloud Run counts them is not verified.
 
 **The data limit does not cover shared memory.** It counts the heap and private writable mappings (observed on Linux 7.0; Linux 4.7 and later document this). Code can map shared memory beyond it, and Python's `mmap.mmap(-1, size)` is shared by default. Only the instance's memory limit bounds that: in local Docker the kernel kills the code (`test_image_worker_shared_memory_is_bounded_only_by_the_instance`). No address-space limit is added: 50 ordinary threads reached about 3.7 GB of address space on an 8-CPU host, so a limit that spares them would exceed the instance's memory and bound nothing.
 

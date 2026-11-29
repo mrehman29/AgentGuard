@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -506,6 +507,42 @@ async def test_docker_leaves_no_open_transport(monkeypatch, tmp_path, transports
     # More than a pipe holds, so some input is still unwritten when the run ends.
     result = await docker_run("#" + "\U0001f600" * 19_000, timeout_sec=1)
     assert result.exit_code == 125
+    assert transports and all(map(released, transports))
+
+
+async def test_docker_closes_a_client_that_ended_before_it_was_awaited(monkeypatch, tmp_path, transports):
+    """As on a busy machine: wait() then returns at once, with input still unwritten."""
+    # Something holds the input unread for longer than all of this takes. A shorter hold
+    # would empty the pipe before the cleanup, which would then have nothing to close.
+    script = 'case "$1" in run) exec 3<&0; /bin/sleep 10 <&3 >/dev/null 2>&1 & ;; esac'
+    holding_client(tmp_path, monkeypatch, "docker", script)
+    real = asyncio.subprocess.Process.wait
+
+    async def late(process):
+        while process.returncode is None:
+            await asyncio.sleep(0.01)
+        return await real(process)
+
+    destroyed, unwritten = [], []
+    close, destroy = docker_provider.close_process, docker_provider._destroy
+
+    async def closing(process, wait_sec):
+        if process.stdin:  # the run, not the short commands around it
+            unwritten.append(process.stdin.transport.get_write_buffer_size())
+        await close(process, wait_sec)
+
+    async def destroying(name, *args):
+        destroyed.append(name)
+        await destroy(name, *args)
+
+    monkeypatch.setattr(docker_provider, "close_process", closing)
+    monkeypatch.setattr(docker_provider, "_destroy", destroying)
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", late)
+    monkeypatch.setattr(docker_provider, "KILL_WAIT_SEC", 0.1)
+    result = await docker_run("#" + "\U0001f600" * 19_000, timeout_sec=1)
+    assert result.exit_code == 125
+    # The cleanup of a run whose I/O had completed, with input left to discard.
+    assert destroyed == [] and len(unwritten) == 1 and unwritten[0] > 0
     assert transports and all(map(released, transports))
 
 
@@ -2495,6 +2532,45 @@ def test_image_worker_blocks_egress_with_the_network_available(strict_worker):
     ).stdout  # fmt: skip
     assert "bridge" in networks  # nothing but the filter is in the way
     assert_blocked(url)
+
+
+MIB = 1 << 20
+STACK_LIMIT = "import resource; print(resource.getrlimit(resource.RLIMIT_STACK))"
+
+
+@needs_docker
+def test_image_worker_starts_threads_under_a_large_inherited_stack_limit():
+    """containerd on Ubuntu 24.04 starts containers with 64 MiB."""
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    with container_worker("--ulimit", f"stack={64 * MIB}:{64 * MIB}") as (url, _):
+        assert post(url, STACK_LIMIT)["stdout"] == f"({8 * MIB}, {8 * MIB})\n"
+        allowed = post(url, STILL_WORKS)
+        assert allowed["stdout"].endswith("\nthreads 50\n"), allowed["stderr"]
+
+
+@pytest.mark.parametrize("inherited,expected", [(64 * MIB, 8 * MIB), (8 * MIB, 8 * MIB), (4 * MIB, 4 * MIB)])
+def test_launcher_caps_the_stack_and_keeps_a_lower_hard_limit(tmp_path, inherited, expected):
+    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    if hard != resource.RLIM_INFINITY and hard < inherited:
+        pytest.skip("the hard stack limit here is lower than the test needs")
+    # Not the process limit, which counts everything this user runs on the host.
+    limits = {name: worker.CODE_LIMITS[name] for name in ("RLIMIT_DATA", "RLIMIT_STACK")}
+    process, status = worker._launch(
+        worker.CODE_ARGV, limits, b"",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=tmp_path,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (inherited, inherited)),
+    )  # fmt: skip
+    try:
+        assert worker._wait_ready(status)
+        code = f"{STACK_LIMIT}\n{STILL_WORKS}"
+        stdout, stderr = process.communicate(code.encode(), timeout=30)
+    finally:
+        process.kill()
+        process.wait()
+    lines = stdout.decode().splitlines()
+    assert (lines[:1], lines[-1:]) == ([f"({expected}, {expected})"], ["threads 50"]), stderr
 
 
 def test_host_worker_blocks_egress_without_docker_profile():

@@ -56,6 +56,9 @@ LAUNCH_DEADLINE_SEC = 5.0
 # Set on the code only. Per process, except NPROC which counts the user's processes.
 CODE_LIMITS = {
     "RLIMIT_DATA": 512 * 1024 * 1024,  # not AS, which stops ordinary threaded code
+    # Also the size of a thread's stack, which counts as data. Some runtimes start
+    # containers with 64 MB: eight threads would use up the data limit.
+    "RLIMIT_STACK": 8 * 1024 * 1024,
     "RLIMIT_FSIZE": 32 * 1024 * 1024,
     "RLIMIT_NOFILE": 1024,
     "RLIMIT_NPROC": 128,
@@ -218,7 +221,11 @@ try:
 
     prctl(38, 1)  # PR_SET_NO_NEW_PRIVS
     for name, value in spec["limits"].items():
-        resource.setrlimit(getattr(resource, name), (value, value))
+        number = getattr(resource, name)
+        hard = resource.getrlimit(number)[1]
+        if hard != resource.RLIM_INFINITY:
+            value = min(value, hard)  # a hard limit that is already lower stays
+        resource.setrlimit(number, (value, value))
     if spec["filter"]:
         raw = bytes.fromhex(spec["filter"])
 
