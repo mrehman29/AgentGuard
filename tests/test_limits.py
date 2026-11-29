@@ -126,6 +126,89 @@ async def test_run_concurrency_limiter_leases_and_ttl_expiry(monkeypatch, tmp_pa
     assert lease4 is not None
 
 
+async def test_acquire_lease_cancellable_releases_on_mid_acquire_cancel(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "1")
+    limiter = limits.RunConcurrencyLimiter(db_path=tmp_path / "limits.db")
+
+    in_acquire = asyncio.Event()
+    proceed = asyncio.Event()
+    orig_aacquire = limiter.aacquire
+
+    async def slow_aacquire(key, *, settings=None):
+        in_acquire.set()
+        await proceed.wait()
+        return await orig_aacquire(key, settings=settings)
+
+    monkeypatch.setattr(limiter, "aacquire", slow_aacquire)
+
+    task = asyncio.create_task(limits.acquire_lease_cancellable(limiter, "alice"))
+    await in_acquire.wait()
+    task.cancel()
+    proceed.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Lease must have been released, so alice can still acquire the single slot.
+    lease = await orig_aacquire("alice")
+    assert lease is not None
+
+
+async def test_run_lease_heartbeat_keeps_active_run_alive_past_ttl(monkeypatch, tmp_path):
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "ledger.db"))
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("RATE_LIMIT_BURST", "20")
+    monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "1")
+    monkeypatch.setenv("RUN_LEASE_TTL_SEC", "0.3")
+    key_a = auth.create_key("alice", "client")
+
+    started = asyncio.Event()
+
+    async def slow_workflow(**kwargs):
+        started.set()
+        await asyncio.sleep(0.6)
+        if False:
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(app_main, "run_agent_workflow", slow_workflow)
+
+    async with app_main.lifespan(app_main.app):
+        transport = httpx.ASGITransport(app=app_main.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            async def hold_run():
+                async with client.stream(
+                    "POST",
+                    "/api/run",
+                    json={"prompt": "hold"},
+                    headers={**API, "Authorization": f"Bearer {key_a}"},
+                ) as resp:
+                    assert resp.status_code == 200
+                    await resp.aread()
+
+            task = asyncio.create_task(hold_run())
+            await started.wait()
+
+            # Wait past initial 0.3s TTL; heartbeat (0.1s cadence) keeps lease alive.
+            await asyncio.sleep(0.45)
+            resp_2 = await client.post(
+                "/api/run",
+                json={"prompt": "second"},
+                headers={**API, "Authorization": f"Bearer {key_a}"},
+            )
+            assert resp_2.status_code == 429
+            assert resp_2.json() == {"detail": "Too many concurrent runs for this client."}
+
+            await task
+            resp_3 = await client.post(
+                "/api/run",
+                json={"prompt": "after"},
+                headers={**API, "Authorization": f"Bearer {key_a}"},
+            )
+            assert resp_3.status_code == 200
+
+
 # --- AC1: HTTP /api/run & /mcp rate and concurrency limits ---
 
 
@@ -269,6 +352,7 @@ async def test_leased_streaming_response_releases_on_early_cancel(monkeypatch):
 def test_http_mcp_rate_limit(monkeypatch, tmp_path):
     monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "ledger.db"))
     monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("RATE_LIMIT_RPM", "60")
     monkeypatch.setenv("RATE_LIMIT_BURST", "1")
     key_a = auth.create_key("alice", "client")
     key_b = auth.create_key("bob", "client")
@@ -314,6 +398,7 @@ def test_http_mcp_rate_limit(monkeypatch, tmp_path):
 async def test_mcp_stdio_rate_limit_no_ledger_write(monkeypatch, tmp_path):
     db_path = tmp_path / "ledger.db"
     monkeypatch.setenv("SQLITE_DB_PATH", str(db_path))
+    monkeypatch.setenv("RATE_LIMIT_RPM", "60")
     monkeypatch.setenv("RATE_LIMIT_BURST", "1")
     auth.mark_stdio()
 

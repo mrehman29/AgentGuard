@@ -88,4 +88,7 @@ def test_limits(monkeypatch, tmp_path):
     """Isolate rate/concurrency DB and sandbox slot lockfiles per test."""
     for name in LIMIT_SETTINGS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RATE_LIMIT_BURST", "1000")
+    monkeypatch.setenv("RATE_LIMIT_RPM", "6000")
+    monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "100")
     monkeypatch.setenv("LIMITS_DB_PATH", str(tmp_path / "limits.db"))
