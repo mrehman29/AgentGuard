@@ -1,0 +1,305 @@
+// console.js against a stand-in page: what it sends, and what it removes. Layout,
+// focus and drawing need a browser and are not tested here.
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const STATIC = path.join(__dirname, '../../app/static');
+const KEY = `ag_0123456789ab_${'k'.repeat(43)}`;
+
+/* Just enough of an element. Anything the script writes is simply kept. */
+function element(id = '') {
+  const listeners = {};
+  const children = [];
+  const base = {
+    id,
+    dataset: {},
+    style: {},
+    options: [],
+    children,
+    value: '',
+    textContent: '',
+    hidden: false,
+    isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    get childElementCount() { return children.length; },
+    // Not enumerable work: a failed assertion must be able to print an element.
+    get firstElementChild() { return (this.child ??= { style: {} }); },
+    get lastElementChild() { return children.at(-1); },
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+    fire: (type) => listeners[type]?.({ preventDefault() {} }),
+    append: (...items) => children.push(...items),
+    insertBefore: (item) => children.push(item),
+    replaceChildren(...items) { children.splice(0, children.length, ...items); },
+    setAttribute() {},
+    removeAttribute() {},
+    querySelector: () => element(),
+    querySelectorAll: () => [],
+    getClientRects: () => [1],
+    cloneNode: () => element(),
+    remove() { base.removed?.(id); },
+    focus() { base.focused?.(id); },
+  };
+  return base;
+}
+
+const reply = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+
+/* Loads the console with a fake server. `routes` maps "METHOD path" to a reply. */
+function load(routes) {
+  const elements = new Map();
+  const requests = [];
+  const intervals = new Set();
+  const page = { focus: '', storageUsed: false };
+  const outside = new Set(['signin', 'signin-checking', 'signin-form', 'signin-message',
+    'signin-title', 'signin-body', 'key-input', 'btn-show-key', 'btn-signin',
+    'console-root', 'console-template']);
+  const root = () => byId('console-root');
+  function byId(id) {
+    // The console's elements exist only while it is in the page.
+    if (!outside.has(id) && root().childElementCount === 0) return null;
+    if (!elements.has(id)) {
+      const made = element(id);
+      made.focused = (name) => { page.focus = name; };
+      made.removed = (name) => elements.set(name, null);
+      elements.set(id, made);
+    }
+    return elements.get(id);
+  }
+  const template = byId('console-template');
+  template.content = element();
+  root().replaceChildren = (...items) => {
+    root().children.splice(0, root().childElementCount, ...items);
+    for (const id of [...elements.keys()]) if (!outside.has(id)) elements.delete(id);
+  };
+  const forbidden = new Proxy({}, { get() { page.storageUsed = true; return () => null; } });
+  const context = {
+    console: { error() {}, log() {} },
+    document: {
+      getElementById: byId,
+      querySelectorAll: () => [],
+      createElement: () => element(),
+      addEventListener() {},
+      fonts: { ready: Promise.resolve() },
+      activeElement: null,
+    },
+    window: {
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      addEventListener() {},
+    },
+    localStorage: forbidden,
+    sessionStorage: forbidden,
+    navigator: {},
+    Option: function Option(text, value) { return { text, value }; },
+    AbortController,
+    DOMException,
+    TextDecoder,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: (handler) => { intervals.add(handler); return handler; },
+    clearInterval: (handler) => intervals.delete(handler),
+    fetch: async (url, options = {}) => {
+      const method = options.method ?? 'GET';
+      requests.push({ method, url, headers: options.headers ?? {}, body: options.body });
+      const route = routes[`${method} ${url.split('?')[0]}`];
+      if (route === undefined) return reply(503, {});
+      return typeof route === 'function' ? route() : route;
+    },
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  for (const name of ['access.js', 'console.js']) {
+    vm.runInContext(fs.readFileSync(path.join(STATIC, name), 'utf8'), context, { filename: name });
+  }
+  return {
+    byId,
+    requests,
+    intervals,
+    page,
+    open: () => root().childElementCount > 0,
+    // A timer cleared by an earlier one does not fire.
+    tick: async () => {
+      for (const handler of [...intervals]) if (intervals.has(handler)) await handler();
+      await settle();
+    },
+  };
+}
+
+const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+const viewer = (role, extra = {}) => ({
+  name: role === 'admin' ? 'alice' : 'ops-bot', role, auth_mode: 'required',
+  csrf_token: 'csrf-1', ...extra,
+});
+const budget = {
+  session_id: 'demo', prompt_tokens: 0, candidates_tokens: 0, thoughts_tokens: 0, total_tokens: 0,
+  spent_gbp: 0, reserved_gbp: 0, cap_gbp: 0.05, remaining_gbp: 0.05, global_spent_gbp: null,
+  global_cap_gbp: null, is_exceeded: false, client_id: 'ops-bot', client_spent_gbp: 0,
+  client_reserved_gbp: 0, client_cap_gbp: 0.1,
+};
+const signedIn = (who, extra = {}) => ({
+  'GET /api/auth/session': reply(200, who),
+  'GET /api/budget/demo': reply(200, { ...budget, client_id: who.name }),
+  'GET /api/ledger/recent': reply(200, []),
+  'GET /api/clients': reply(200, { clients: ['alice', 'local', 'ops-bot'] }),
+  ...extra,
+});
+
+test('without a session the plain sign-in is shown and no console exists', async () => {
+  const app = load({ 'GET /api/auth/session': reply(401, {}) });
+  await settle();
+  assert.equal(app.open(), false);
+  assert.equal(app.byId('signin-form').hidden, false);
+  assert.equal(app.byId('signin-title').textContent, '');
+  assert.equal(app.page.focus, 'key-input');
+  assert.equal(app.requests.length, 1);
+});
+
+test('an unreachable session check says so', async () => {
+  const app = load({ 'GET /api/auth/session': () => { throw new TypeError('refused'); } });
+  await settle();
+  assert.equal(app.byId('signin-title').textContent, '! Could not complete sign-in');
+});
+
+for (const [status, title, kept] of [
+  [401, '✕ Key not accepted', ''],
+  [429, '! Too many attempts', KEY],
+  [503, '! Could not complete sign-in', KEY],
+]) {
+  test(`sign-in answered ${status}`, async () => {
+    const app = load({
+      'GET /api/auth/session': reply(401, {}),
+      'POST /api/auth/login': reply(status, {}),
+    });
+    await settle();
+    app.byId('key-input').value = KEY;
+    app.byId('signin-form').fire('submit');
+    await settle();
+    assert.equal(app.byId('signin-title').textContent, title);
+    assert.equal(app.byId('key-input').value, kept);
+    assert.equal(app.page.focus, 'key-input');
+  });
+}
+
+test('the key travels once, in the body, and is not kept', async () => {
+  const app = load({
+    ...signedIn(viewer('client')),
+    'GET /api/auth/session': reply(401, {}),
+    'POST /api/auth/login': reply(200, viewer('client')),
+  });
+  await settle();
+  app.byId('key-input').value = `  ${KEY}  `;
+  app.byId('signin-form').fire('submit');
+  app.byId('signin-form').fire('submit');       // ignored while submitting
+  await settle();
+  const logins = app.requests.filter((r) => r.url === '/api/auth/login');
+  assert.equal(logins.length, 1);
+  assert.deepEqual(JSON.parse(logins[0].body), { key: KEY });
+  assert.equal(logins[0].headers['X-Requested-With'], 'AgentGuard');
+  const rest = app.requests.filter((r) => r.url !== '/api/auth/login');
+  assert.doesNotMatch(JSON.stringify(rest), /ag_0123/);
+  assert.equal(app.byId('key-input').value, '');
+  assert.equal(app.page.storageUsed, false);
+  assert.equal(app.open(), true);
+  assert.equal(app.page.focus, 'prompt-input');
+});
+
+test('a client console asks for no client list and has no reset controls', async () => {
+  const app = load(signedIn(viewer('client')));
+  await settle();
+  assert.equal(app.requests.some((r) => r.url.startsWith('/api/clients')), false);
+  // The stand-in removes only what is named: view-box holds the selector.
+  for (const id of ['btn-reset', 'btn-reset-client', 'view-box']) {
+    assert.ok(app.byId(id) === null, id);
+  }
+});
+
+for (const [name, who, header] of [
+  ['signed in', viewer('admin'), { 'X-CSRF-Token': 'csrf-1' }],
+  ['disabled mode', viewer('admin', { name: 'local', auth_mode: 'disabled', csrf_token: null }),
+    { 'X-Requested-With': 'AgentGuard' }],
+]) {
+  test(`state-changing requests, ${name}`, async () => {
+    const app = load(signedIn(who, {
+      'POST /api/budget/demo/reset': reply(200, budget),
+      'POST /api/run': reply(500, {}),
+    }));
+    await settle();
+    app.byId('btn-reset').fire('click');
+    await settle();
+    app.byId('prompt-input').value = 'hello';
+    app.byId('btn-run').fire('click');
+    await settle();
+    const posts = app.requests.filter((r) => r.method === 'POST');
+    assert.equal(posts.length, 2);
+    for (const post of posts) {
+      const { 'Content-Type': _, ...sent } = post.headers;
+      assert.deepEqual({ ...sent }, header);
+    }
+  });
+}
+
+test('a 401 during use removes the console and says the session ended', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  assert.equal(app.open(), true);
+  routes['GET /api/auth/session'] = reply(401, {});
+  await app.tick();
+  assert.equal(app.open(), false);
+  assert.equal(app.intervals.size, 0);
+  assert.equal(app.byId('signin').hidden, false);
+  assert.equal(app.byId('signin-title').textContent, '! Your session has ended');
+});
+
+test('an answer that arrives after the session ended is dropped', async () => {
+  let answer;
+  const routes = signedIn(viewer('client'), {
+    'GET /api/ledger/recent': () => new Promise((resolve) => { answer = resolve; }),
+    'GET /api/budget/demo': reply(401, {}),
+  });
+  const app = load(routes);
+  await settle();
+  assert.equal(app.open(), false);
+  answer(reply(200, [{ client: 'ops-bot', session_id: 'demo' }]));
+  await settle();
+  assert.equal(app.open(), false);
+});
+
+for (const [name, change] of [
+  ['another name', { name: 'bob' }],
+  ['a new session', { csrf_token: 'csrf-2' }],
+]) {
+  test(`the cookie replaced by ${name} ends this console`, async () => {
+    const routes = signedIn(viewer('client'));
+    const app = load(routes);
+    await settle();
+    routes['GET /api/auth/session'] = reply(200, viewer('client', change));
+    await app.tick();
+    assert.equal(app.open(), false);
+  });
+}
+
+test('sign-out: success gives the plain sign-in, failure stays signed in', async () => {
+  const routes = signedIn(viewer('client'), { 'POST /api/auth/logout': reply(503, {}) });
+  const app = load(routes);
+  await settle();
+  app.byId('btn-signout').fire('click');
+  await settle();
+  assert.equal(app.open(), true);
+  assert.match(app.byId('id-failure').textContent, /^✕ Sign-out failed\. Still signed in/);
+  assert.equal(app.page.focus, 'btn-signout');
+  routes['POST /api/auth/logout'] = reply(200, {});
+  app.byId('btn-signout').fire('click');
+  await settle();
+  assert.equal(app.open(), false);
+  assert.equal(app.byId('signin-title').textContent, '');
+});

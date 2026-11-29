@@ -6,10 +6,44 @@
   <title>AgentGuard · Red-Team Console</title>
   <link rel="stylesheet" href="/static/fonts.css">
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/access.js" defer></script>
   <script src="/static/console.js" defer></script>
 </head>
 <body>
-  <div class="app">
+  <main id="signin" class="signin">
+    <div class="signin-card">
+      <h1>AgentGuard</h1>
+      <p class="subtitle-line">Agent firewall · cost circuit breaker</p>
+      <p id="signin-checking" class="checking" role="status">Checking your session…</p>
+      <form id="signin-form" class="signin-form" method="post" novalidate hidden>
+        <h2>Sign in</h2>
+        <div id="signin-message" class="signin-message" role="alert" data-tone=""><strong id="signin-title"></strong><span id="signin-body"></span></div>
+        <div class="key-field">
+          <label for="key-input">Access key</label>
+          <div class="key-row">
+            <!-- No name: a form submitted without the script carries no key. -->
+            <input id="key-input" type="password" autocomplete="off" autocapitalize="off"
+                   spellcheck="false" placeholder="ag_…  paste your key"
+                   aria-describedby="signin-message">
+            <button id="btn-show-key" class="btn-show" type="button" aria-pressed="false"
+                    aria-controls="key-input">Show</button>
+          </div>
+        </div>
+        <button id="btn-signin" class="btn-signin" type="submit">Sign in</button>
+        <div class="key-hint">
+          <p>No key? An administrator creates one on the server:</p>
+          <pre>python -m core.auth create &lt;name&gt; \
+    --role client</pre>
+        </div>
+        <p class="key-note">The key is shown once when created. This console keeps a temporary session, not the key.</p>
+      </form>
+    </div>
+  </main>
+
+  <div id="console-root"></div>
+
+  <template id="console-template">
+  <div id="app" class="app">
     <header class="header">
       <div class="brand">
         <h1>AgentGuard</h1>
@@ -21,11 +55,28 @@
       <div id="meter" class="meter">
         <p id="meter-text" class="meter-text">demo · loading budget…</p>
         <div class="meter-track"><div id="meter-bar" class="meter-bar"></div></div>
-        <p id="meter-global" class="meter-global">Global —</p>
+        <p id="meter-detail" class="meter-detail">Available now £—</p>
       </div>
 
       <button id="btn-reset" class="btn btn-secondary" type="button">Reset session</button>
     </header>
+
+    <div id="idbar" class="idbar" role="region" aria-label="Access" data-tone="normal">
+      <p id="id-text" class="id-text"></p>
+      <p id="id-success" class="id-message ok" role="status"></p>
+      <p id="id-failure" class="id-message bad" role="alert"></p>
+      <button id="btn-dismiss" class="btn btn-secondary btn-small" type="button" hidden>Dismiss</button>
+      <label id="view-box" class="view-box"><span>View:</span>
+        <select id="view-select" disabled></select>
+      </label>
+      <span id="view-allowance" class="view-allowance" hidden></span>
+      <button id="btn-retry-list" class="btn btn-secondary btn-small" type="button" hidden>Retry list</button>
+      <button id="btn-reset-client" class="btn btn-secondary btn-small" type="button" disabled>Reset client…</button>
+      <div id="allowance-meter" class="allowance-meter unknown" role="meter" aria-label="Allowance left"
+           aria-valuemin="0" aria-valuemax="0" aria-valuetext="—"><div></div></div>
+      <button id="btn-signout" class="btn btn-secondary btn-small" type="button">Sign out</button>
+      <p id="announce" class="sr-only" aria-live="polite"></p>
+    </div>
 
     <main class="body">
       <section class="left" aria-label="Agent and presets">
@@ -38,7 +89,7 @@
           <p id="presets-loading" class="presets-loading">Loading presets…</p>
         </div>
         <div class="ledger">
-          <h2 class="caps">LEDGER · ALL SESSIONS · newest last</h2>
+          <h2 id="ledger-title" class="caps">LEDGER · newest last</h2>
           <div id="ledger-rows" class="ledger-rows" tabindex="0">No activity yet.</div>
         </div>
       </section>
@@ -92,7 +143,7 @@
           <div class="card-body scroll">
             <p id="c3-headline" class="headline" hidden></p>
             <div class="metrics">
-              <div class="metric"><span class="metric-label">Exit code</span><span id="c3-exit" class="metric-value">—</span></div>
+              <div class="metric metric-exit"><span class="metric-label">Exit code</span><span id="c3-exit" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Duration</span><span id="c3-duration" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Timed out</span><span id="c3-timeout" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Truncated</span><span id="c3-truncated" class="metric-value">—</span></div>
@@ -118,7 +169,7 @@
             <div class="money">
               <div class="metric"><span class="metric-label">Spent</span><span id="c4-spent" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Reserved</span><span id="c4-reserved" class="metric-value">—</span></div>
-              <div class="metric"><span class="metric-label">Remaining</span><span id="c4-remaining" class="metric-value">—</span></div>
+              <div class="metric"><span class="metric-label">Available now</span><span id="c4-available" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Session cap</span><span id="c4-cap" class="metric-value">—</span></div>
             </div>
             <div class="metrics tokens">
@@ -127,7 +178,7 @@
               <div class="metric"><span class="metric-label">Thoughts</span><span id="c4-thoughts" class="metric-value">—</span></div>
               <div class="metric"><span class="metric-label">Total tokens</span><span id="c4-total" class="metric-value">—</span></div>
             </div>
-            <p id="c4-global" class="global-line">Global — · all sessions</p>
+            <p id="c4-line" class="global-line">—</p>
             <p id="c4-note" class="budget-note">Loading budget…</p>
           </div>
         </article>
@@ -136,27 +187,42 @@
           <div class="mcp-head">
             <div>
               <h2 class="caps">CONNECT YOUR AGENT (MCP)</h2>
-              <p class="mcp-short">stdio, or HTTP at <span class="mcp-url"></span></p>
+              <p id="mcp-short" class="mcp-short">Loading configuration…</p>
             </div>
             <button id="btn-show-config" class="btn btn-secondary compact-only" type="button"
-                    aria-expanded="false" aria-controls="mcp-overlay" disabled>Show config</button>
-            <button class="btn btn-secondary btn-copy" type="button" disabled>Copy config</button>
+                    aria-haspopup="dialog" aria-expanded="false" aria-controls="mcp-dialog" disabled>Show config</button>
+            <button class="btn btn-secondary btn-copy" type="button" data-label="Copy config" disabled>Copy config</button>
           </div>
-          <pre class="mcp-json wide-only" tabindex="0">Loading configuration…</pre>
-          <p class="mcp-foot wide-only">Same policy and budget over stdio, or Streamable HTTP at <span class="mcp-url"></span></p>
-        </div>
-
-        <div id="mcp-overlay" class="mcp mcp-overlay" role="dialog" aria-label="MCP client configuration" hidden>
-          <div class="mcp-head">
-            <h2 class="caps">CONNECT YOUR AGENT (MCP)</h2>
-            <button id="btn-hide-config" class="btn btn-secondary" type="button">Hide config (Esc)</button>
-            <button class="btn btn-secondary btn-copy" type="button" disabled>Copy config</button>
-          </div>
-          <pre class="mcp-json" tabindex="0">Loading configuration…</pre>
-          <p class="mcp-foot">Same policy and budget over stdio, or Streamable HTTP at <span class="mcp-url"></span></p>
+          <pre id="mcp-json" class="mcp-json wide-only" tabindex="0">Loading configuration…</pre>
+          <p id="mcp-foot" class="mcp-foot wide-only"></p>
         </div>
       </section>
     </main>
   </div>
+
+  <div id="mcp-dialog" class="scrim" hidden>
+    <div class="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+      <h2 id="mcp-title">Connect your agent (MCP)</h2>
+      <pre id="mcp-text" class="dialog-code" tabindex="0"></pre>
+      <div class="dialog-actions">
+        <button id="btn-close-config" class="btn btn-secondary btn-small" type="button">Close</button>
+        <button id="btn-copy-dialog" class="btn btn-primary btn-small btn-copy" type="button" data-label="Copy config" disabled>Copy config</button>
+        <button id="btn-copy-stdio" class="btn btn-primary btn-small btn-copy" type="button" data-label="Copy stdio" hidden>Copy stdio</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="reset-dialog" class="scrim" hidden>
+    <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="reset-title"
+         aria-describedby="reset-text">
+      <h2 id="reset-title">Reset client?</h2>
+      <p id="reset-text">This clears the client's recorded spend and its session caps. Reservations for calls still running are kept. Global spend does not change.</p>
+      <div class="dialog-actions">
+        <button id="btn-reset-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+        <button id="btn-reset-confirm" class="btn btn-primary btn-small" type="button">Reset client</button>
+      </div>
+    </div>
+  </div>
+  </template>
 </body>
 </html>
