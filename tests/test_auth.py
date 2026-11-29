@@ -30,7 +30,7 @@ from app import agent_loop, mcp_server
 from app.main import _same_origin, app, lifespan
 from core import auth, budget_store, guard_core, pipeline
 from core.config import PROJECT_ROOT, ConfigError, get_settings
-from core.providers import ModelReply
+from core.providers import ModelReply, openai
 from core.schemas import (
     CommitCancelled,
     CommitResult,
@@ -39,6 +39,7 @@ from core.schemas import (
     SandboxResult,
     TokenUsage,
 )
+from test_providers import FakeOpenAI, fake_server
 
 TestClient = functools.partial(
     testclient.TestClient, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
@@ -85,6 +86,9 @@ def model(monkeypatch):
     class Model:
         def __init__(self, settings):
             pass
+
+        def classify_overhead_tokens(self, schema):
+            return 0
 
         async def classify(self, system, payload, schema):
             calls.append(payload)
@@ -1138,6 +1142,88 @@ def test_no_api_resets_a_local_session_in_required_mode(web, keys, model):
     run(web, keys["root"], "demo", budget_cap_gbp=1.0)
     after = budget(web, keys["root"], client="local")
     assert (after["spent_gbp"], after["cap_gbp"]) == (before, 0.05)
+
+
+@pytest.fixture
+def openai_roles(monkeypatch, tmp_path):
+    """Both roles on the openai provider, each with its own key and URL."""
+    # /health asks both sandbox providers: no cloud credentials may be in reach.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLOUDRUN_SANDBOX_URL", raising=False)
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name.startswith(("GOOGLE_", "GEMINI_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(openai, "_clients", {})
+    with fake_server() as server:
+        server.body = FakeOpenAI.reply(text=VERDICT)
+        secrets_ = {"GEMINI_API_KEY": "unused-gemini-key-for-tests"}
+        for role in ("CLASSIFIER", "AGENT"):
+            settings = {
+                "PROVIDER": "openai",
+                "BASE_URL": f"{server.url}/{role.lower()}-root",
+                "MODEL": f"{role.lower()}-model",
+                "API_KEY": f"{role.lower()}-model-key-for-tests",
+                "INPUT_COST_PER_1M_USD": "1",
+                "OUTPUT_COST_PER_1M_USD": "2",
+            }
+            for name, value in settings.items():
+                monkeypatch.setenv(f"{role}_{name}", value)
+                if name in ("API_KEY", "BASE_URL"):
+                    secrets_[f"{role}_{name}"] = value
+        monkeypatch.setenv("GEMINI_API_KEY", secrets_["GEMINI_API_KEY"])
+        yield server, secrets_
+
+
+@pytest.mark.parametrize("mode", ["required", "disabled"])
+def test_authentication_with_openai_roles_exposes_no_model_key(
+    openai_roles, monkeypatch, caplog, mode
+):
+    server, secrets_ = openai_roles
+    monkeypatch.setenv("AUTH_MODE", mode)
+    caplog.set_level(logging.DEBUG)
+    callers = {}
+    if mode == "required":
+        callers = {
+            "admin": auth.create_key("root", "admin"),
+            "client": auth.create_key("alice", "client"),
+        }
+    seen = []
+    with TestClient(app) as web:
+        if callers:
+            assert web.get("/api/config").status_code == 401
+        for key in callers.values() or [None]:
+            headers = bearer(key) if key else {}
+            if key:
+                signed_in = sign_in(web, key)
+                seen.append(signed_in.text)
+                web.cookies.clear()
+            run_response = web.post(
+                "/api/run", json={"prompt": "Add two numbers."}, headers={**headers, **XRW}
+            )
+            assert run_response.status_code == 200, run_response.text
+            events = [json.loads(line) for line in run_response.text.splitlines() if line]
+            assert [event["type"] for event in events][-1] == "run_finished", events
+            assert events[-1]["budget"]["spent_gbp"] > 0
+            seen.append(run_response.text)
+            for path in (
+                "/api/config", "/api/auth/session", "/health", "/api/budget/demo",
+                "/api/ledger/recent",
+            ):
+                response = web.get(path, headers=headers)
+                assert response.status_code == 200, path
+                seen.append(response.text + repr(dict(response.headers)))
+
+    # Each role's own key went to the model service, and no AgentGuard key did.
+    sent = {(r.path, r.headers["Authorization"]) for r in server.requests}
+    assert sent == {
+        (f"/{role}-root/chat/completions", f"Bearer {role}-model-key-for-tests")
+        for role in ("classifier", "agent")
+    }
+    assert not any(key in repr(server.requests) for key in callers.values())
+    for text in (*seen, caplog.text):
+        for name, value in secrets_.items():
+            assert value not in text, name
+        assert not any(key in text for key in callers.values())
 
 
 def test_a_run_always_acts_in_the_callers_own_sessions(web, keys, model):
