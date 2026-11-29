@@ -185,11 +185,16 @@ jobs:
             python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"
       - name: Check that the list holds the pinned packages
         run: |
-          # pip allows a comment after a pin; pip freeze does not repeat it.
-          pins=$(sed -nE 's/[[:space:]]+#.*$//; s/[[:space:]]+$//; /^[A-Za-z0-9]/p' sandbox/requirements.txt)
+          # As pip compares them: comments and spaces dropped, names in one spelling.
+          normal() {
+            awk '{ sub(/(^|[ \t]+)#.*/, ""); gsub(/[ \t\r]/, "") }
+              $0 != "" { split($0, p, "=="); name = tolower(p[1]); gsub(/[-_.]+/, "-", name); print name "==" p[2] }' "$1"
+          }
+          pins=$(normal sandbox/requirements.txt)
+          listed=$(normal "$RUNNER_TEMP/image.txt")
           [ -n "$pins" ]
           while read -r pin; do
-            grep -qxF -- "$pin" "$RUNNER_TEMP/image.txt" || { echo "missing from the image list: $pin" >&2; exit 1; }
+            grep -qxF -- "$pin" <<<"$listed" || { echo "missing from the image list: $pin" >&2; exit 1; }
           done <<<"$pins"
       - name: Audit the sandbox image packages
         run: |

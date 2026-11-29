@@ -46,45 +46,62 @@ REPORT_STEP = {
     "run": '.venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"',
 }
 TEST_RUN = '.venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"'
-# Commands that must be the whole of a step, so that nothing can stand around them.
-OWN_STEP = {
+DOWNLOAD = r'''
+curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/TOOL.tar.gz" "$URL"
+echo "$SHA256  $RUNNER_TEMP/TOOL.tar.gz" | sha256sum -c -
+mkdir "$RUNNER_TEMP/TOOL"
+tar -xzf "$RUNNER_TEMP/TOOL.tar.gz" -C "$RUNNER_TEMP/TOOL"
+'''
+# What each job must run. Each is the whole of a step, so that nothing can stand in
+# front of a command, after it or around it (a function that is never called).
+RUNS = {
     "test": ["docker build -t agentguard-sandbox:latest sandbox", TEST_RUN, REPORT_STEP["run"]],
     "lint": [
         ".venv/bin/ruff check --config ruff.toml --ignore-noqa .",
         ".venv/bin/python ci/check_suppressions.py .venv/bin/ruff",
         ".venv/bin/mypy --config-file mypy.ini",
+        r'''
+node --version
+[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]
+node --check app/static/console.js
+''',
+        DOWNLOAD.replace("TOOL", "actionlint"),
         '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=',
         ".venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows",
     ],
-    "secrets": ['bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"'],
-    "audit": ['bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"'],
-}
-
-# What each job must still run. Removing or loosening one of these fails the tests.
-COMMANDS = {
-    "test": [
-        "docker build -t agentguard-sandbox:latest sandbox",
-        '.venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"',
-        '.venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"',
-    ],
-    "lint": [
-        ".venv/bin/ruff check --config ruff.toml --ignore-noqa .",
-        ".venv/bin/python ci/check_suppressions.py .venv/bin/ruff",
-        ".venv/bin/mypy --config-file mypy.ini",
-        '[ "$(node -p \'process.versions.node.split(".")[0]\')" -ge 20 ]',
-        "node --check app/static/console.js",
-        '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=',
-        ".venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows",
-    ],
-    "secrets": ['bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"'],
+    "secrets": [DOWNLOAD.replace("TOOL", "gitleaks"), 'bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"'],
     "audit": [
         'bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"',
-        "for target in requirements tools bootstrap; do",
-        '.venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"',
-        "docker build -t agentguard-sandbox:audit sandbox",
-        'python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"',
-        "ignores=$(.venv/bin/python ci/audit_ignores.py image)",
-        '.venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"',
+        r'''
+for target in requirements tools bootstrap; do
+  ignores=$(.venv/bin/python ci/audit_ignores.py "$target")
+  read -ra flags <<<"$ignores"
+  .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
+done
+''',
+        r'''
+docker build -t agentguard-sandbox:audit sandbox
+docker run --rm --name agentguard-audit-freeze --network none agentguard-sandbox:audit \
+  python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"
+''',
+        r'''
+# As pip compares them: comments and spaces dropped, names in one spelling.
+normal() {
+  awk '{ sub(/(^|[ \t]+)#.*/, ""); gsub(/[ \t\r]/, "") }
+    $0 != "" { split($0, p, "=="); name = tolower(p[1]); gsub(/[-_.]+/, "-", name); print name "==" p[2] }' "$1"
+}
+pins=$(normal sandbox/requirements.txt)
+listed=$(normal "$RUNNER_TEMP/image.txt")
+[ -n "$pins" ]
+while read -r pin; do
+  grep -qxF -- "$pin" <<<"$listed" || { echo "missing from the image list: $pin" >&2; exit 1; }
+done <<<"$pins"
+''',
+        r'''
+ignores=$(.venv/bin/python ci/audit_ignores.py image)
+read -ra flags <<<"$ignores"
+.venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
+''',
     ],
 }
 
@@ -170,13 +187,9 @@ def workflow_problems(text: str) -> list[str]:
                 if "--proto '=https'" not in script or not 0 <= check < script.find("tar -x"):
                     found.append(f"{name}: download is not checked before unpacking")
 
-    for name, commands in COMMANDS.items():
-        # Whole lines, so that nothing can be put in front of a command or after it.
-        lines = {line.strip() for line in run_text(jobs.get(name, {})).splitlines()}
-        found += [f"{name}: missing command {command}" for command in commands if command not in lines]
-    for name, commands in OWN_STEP.items():
-        scripts = [str(step.get("run", "")).strip() for step in jobs.get(name, {}).get("steps", [])]
-        found += [f"{name}: no step runs only {command}" for command in commands if command not in scripts]
+    for name, scripts in RUNS.items():
+        steps = [str(step.get("run", "")).strip() for step in jobs.get(name, {}).get("steps", [])]
+        found += [f"{name}: no step runs only {script.strip()}" for script in scripts if script.strip() not in steps]
     for line in text.splitlines():
         if "pip install" in line and not ("--require-hashes" in line and "--only-binary :all:" in line):
             found.append(f"install without hashes or wheels only: {line.strip()}")
@@ -295,6 +308,21 @@ def test_workflow_keeps_every_rule():
             "run: .venv/bin/mypy --config-file mypy.ini",
             "run: |\n          check() {\n            .venv/bin/mypy --config-file mypy.ini\n          }",
         ),
+        # The same for the commands of longer steps.
+        ("          for target in requirements", "          exit 0\n          for target in requirements"),
+        (
+            "          ignores=$(.venv/bin/python ci/audit_ignores.py image)",
+            "          exit 0\n          ignores=$(.venv/bin/python ci/audit_ignores.py image)",
+        ),
+        (
+            'echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -',
+            'check() {\n            echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -\n          }',
+        ),
+        (
+            "          node --check app/static/console.js",
+            "          check() {\n            node --check app/static/console.js\n          }",
+        ),
+        ('grep -qxF -- "$pin" <<<"$listed" ||', "true ||"),
         (" --strict --require-hashes", " --require-hashes"),
         (" --strict --no-deps", " --no-deps"),
         ("      - name: Lint\n", "      - name: Lint\n        continue-on-error: true\n"),
@@ -363,8 +391,11 @@ def test_ci_ok_passes_only_when_every_job_succeeded(results, passes):
 
 @pytest.mark.parametrize(
     "change,passes",
-    [("none", True), ("comment", True), ("drop", False), ("version", False), ("empty", False), ("no-pins", False)],
-)
+    [
+        ("none", True), ("comment", True), ("spelling", True), ("drop", False), ("version", False), ("empty", False),
+        ("no-pins", False), ("indented", False), ("unpinned", False), ("longer-name", False),
+    ],
+)  # fmt: skip
 def test_the_image_list_must_hold_every_pinned_package(tmp_path, change, passes):
     steps = yaml.safe_load(CI_YML)["jobs"]["audit"]["steps"]
     [script] = [s["run"] for s in steps if s.get("name") == "Check that the list holds the pinned packages"]
@@ -374,10 +405,16 @@ def test_the_image_list_must_hold_every_pinned_package(tmp_path, change, passes)
         "drop": pins[1:],
         "version": [pins[0] + "1", *pins[1:]],
         "empty": [],
-        "comment": pins,
-        "no-pins": pins,
-    }[change]
-    source = {"comment": [f"{x}  # a reason" for x in pins], "no-pins": ["# nothing"]}.get(change, pins)
+        "spelling": [*pins, "demo-name==1.0"],
+        "longer-name": ["x" + pins[0], *pins[1:]],
+    }.get(change, pins)
+    source = {
+        "comment": [f"{x}  # a reason" for x in pins],
+        "spelling": [*pins, "Demo_.Name == 1.0"],
+        "no-pins": ["# nothing"],
+        "indented": [*pins, "  demo==1.0"],
+        "unpinned": [*pins, pins[0].split("==")[0]],
+    }.get(change, pins)
     (tmp_path / "sandbox").mkdir()
     (tmp_path / "sandbox" / "requirements.txt").write_text("".join(f"{x}\n" for x in source))
     (tmp_path / "image.txt").write_text("".join(f"{x}\n" for x in listed))
