@@ -1,8 +1,10 @@
 """Console sign-in and access (#33): what can be checked without a browser."""
 
+import re
 import shutil
 import subprocess
 from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 
@@ -20,17 +22,80 @@ def _node_version() -> int:
     return int(found.stdout.lstrip("v").split(".")[0] or 0)
 
 
-@pytest.mark.skipif(_node_version() < 20, reason="needs Node 20 or later")
-@pytest.mark.parametrize("name", ["access.test.js", "console.test.js"])
-def test_console_scripts(name):
-    result = subprocess.run(
-        [NODE, "--test", str(PROJECT_ROOT / "tests" / "console" / name)],
+# A skip fails CI: ci/check_junit.py allows none of these tests to be skipped.
+needs_node = pytest.mark.skipif(_node_version() < 20, reason="needs Node 20 or later")
+
+# Tests that must pass in each file. Raise a number when tests are added.
+SCRIPT_TESTS = {"access.test.js": 17, "console.test.js": 14}
+
+
+def _run_node_tests(path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [NODE, "--test", "--test-reporter=tap", str(path)],
         capture_output=True,
         text=True,
         timeout=60,
         stdin=subprocess.DEVNULL,
     )
+
+
+def node_problems(output: str, floor: int) -> list[str]:
+    """Why a TAP report with exit status 0 still does not show that the tests ran.
+
+    Node exits 0 for skipped and todo tests, and counts no skipped or todo suite.
+    """
+    # Node escapes a "#" in a test's name, so only a directive matches.
+    found = re.findall(r"^\s*(?:not )?ok \d+ .*(?<!\\)# (?:SKIP|TODO).*$", output, re.MULTILINE)
+    passed = re.search(r"^# pass (\d+)$", output, re.MULTILINE)
+    if passed is None or int(passed[1]) < floor:
+        found.append(f"fewer than {floor} tests passed")
+    return found
+
+
+@needs_node
+@pytest.mark.parametrize("name", sorted(SCRIPT_TESTS))
+def test_console_scripts(name):
+    result = _run_node_tests(PROJECT_ROOT / "tests" / "console" / name)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert node_problems(result.stdout, SCRIPT_TESTS[name]) == [], result.stdout
+
+
+def test_every_console_script_is_run():
+    assert {path.name for path in (PROJECT_ROOT / "tests" / "console").glob("*.test.js")} == set(SCRIPT_TESTS)
+
+
+@needs_node
+@pytest.mark.parametrize(
+    "body,floor",
+    [
+        # One test passes, so only the mark can give these away.
+        ("test('a', () => {}); test.skip('b', () => {});", 1),
+        ("test('a', () => {}); test('b', { skip: 'why' }, () => {});", 1),
+        ("test('a', () => {}); test.todo('b');", 1),
+        ("test('a', () => {}); describe.skip('s', () => { it('b', () => {}); });", 1),
+        ("test('a', () => {}); describe('s', { todo: true }, () => { it('b', () => {}); });", 1),
+        ("test('a', async (t) => { await t.test('b', { skip: true }, () => {}); });", 1),
+        # Nothing is marked. Node reports an empty file as one passing test.
+        ("test('a', () => {});", 2),
+        ("", 2),
+    ],
+    ids=["skip", "skip-option", "todo", "skipped-suite", "todo-suite", "skipped-subtest", "too-few", "empty"],
+)
+def test_a_console_test_that_did_not_run_is_noticed(tmp_path, body, floor):
+    script = tmp_path / "sample.test.js"
+    script.write_text("const { describe, it, test } = require('node:test');\n" + body)
+    result = _run_node_tests(script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert node_problems(result.stdout, floor)
+
+
+@needs_node
+def test_a_complete_console_run_is_accepted(tmp_path):
+    script = tmp_path / "sample.test.js"
+    script.write_text("const test = require('node:test');\ntest('a # SKIP', () => {}); test('b', () => {});")
+    result = _run_node_tests(script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert node_problems(result.stdout, floor=2) == []
 
 
 class _Page(HTMLParser):

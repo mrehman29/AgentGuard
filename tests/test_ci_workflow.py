@@ -753,10 +753,11 @@ def test_the_gvisor_test_may_be_skipped_for_its_own_reason(tmp_path):
         ("tests.test_sandboxes::test_docker_runs_code", GVISOR_REASON, 1),
         ("tests.test_sandboxes::test_image_starts_from_the_pinned_base",
          "the registry cannot supply the pinned base: dial tcp", 1),
+        ("tests.test_console::test_console_scripts[access.test.js]", "needs Node 20 or later", 1),
         (GVISOR, GVISOR_REASON, 2),
         (GVISOR, GVISOR_REASON, 0),
     ],
-    ids=["no-docker", "another-test", "base-image", "an-unlisted-skip", "count-too-low"],
+    ids=["no-docker", "another-test", "base-image", "console-without-node", "an-unlisted-skip", "count-too-low"],
 )  # fmt: skip
 def test_any_other_skip_fails_the_report(tmp_path, name, reason, count):
     path = report(tmp_path, [*PASSED, skipped(name, reason)], (count, 0, 0))
@@ -808,7 +809,12 @@ def test_a_real_report_with_a_skip_is_rejected(tmp_path):
 
 def test_the_floor_and_required_tests_are_set():
     assert check_junit.FLOOR > 695
-    for name in ("test_e2e_presets::test_provider_contract[docker]", "test_sandboxes::test_image_is_current"):
+    for name in (
+        "test_e2e_presets::test_provider_contract[docker]",
+        "test_sandboxes::test_image_is_current",
+        "test_console::test_console_scripts[access.test.js]",
+        "test_console::test_console_scripts[console.test.js]",
+    ):
         assert f"tests.{name}" in check_junit.REQUIRED
 
 

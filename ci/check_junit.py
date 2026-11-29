@@ -35,6 +35,9 @@ REQUIRED = (
     # Skips itself when the registry cannot be reached, which fails the report.
     "tests.test_sandboxes::test_image_starts_from_the_pinned_base",
     "tests.test_e2e_presets::test_provider_contract[docker]",
+    # Skipped without Node 20 or later, which fails the report.
+    "tests.test_console::test_console_scripts[access.test.js]",
+    "tests.test_console::test_console_scripts[console.test.js]",
     "tests.test_ci_workflow::test_workflow_triggers",
     "tests.test_ci_workflow::test_no_forbidden_tracked_files",
     # Must be in the report, run or skipped as above.
