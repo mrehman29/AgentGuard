@@ -47,6 +47,7 @@ function newState(viewer) {
     running: false,
     resetting: false,
     hasRun: false,           // a web request is on screen
+    refused: false,          // card 2 shows a budget refusal
     breaker: null,           // why the latest step was refused on budget: View.refusalCause
     budget: null,            // of the session on screen
     ownBudget: null,         // the latest own budget: carries the allowance
@@ -261,6 +262,19 @@ function renderBudget() {
   note.classList.toggle('alert-text', alert);
   $('card-4').classList.toggle('alert', alert);
   note.textContent = text;
+  fitCard('card-4', true);
+}
+
+/* A long budget refusal or block note makes room by dropping what is shown
+   elsewhere too. Measured, so that a card whose text fits is left alone. */
+function fitCard(id, wanted) {
+  const card = $(id);
+  const body = card.querySelector('.card-body');
+  card.classList.remove('dense', 'denser');
+  for (const name of wanted ? ['dense', 'denser'] : []) {
+    if (!(body.scrollHeight > body.clientHeight + 1)) return;
+    card.classList.add(name);
+  }
 }
 
 /* Always the caller's own session: the view selector never changes it. */
@@ -399,6 +413,8 @@ function setVerdict(kind, word, tag, risk, reason) {
   $('c2-reason').textContent = reason;
   $('card-2').classList.toggle('alert', kind === 'block' || kind === 'failed');
   $('card-2').querySelector('.card-body').scrollTop = 0;
+  state.refused = false;
+  fitCard('card-2', false);
 }
 
 function setChip(name, chipState) {
@@ -424,6 +440,7 @@ function showGuard(guard, sandbox, sandboxPending, budget) {
   const refused = decision !== 'ALLOW' && guard.stage === 'BUDGET';
   const reason = refused ? View.refusalReason(guard.reason, budget) : guard.reason;
   setVerdict(kind, decision, guard.owasp_tag, risk, reason);
+  state.refused = refused;
 
   const passed = guard.gates_passed ?? [];
   for (const [name, gate] of Object.entries(GATES)) {
@@ -436,6 +453,7 @@ function showGuard(guard, sandbox, sandboxPending, budget) {
   if (decision !== 'ALLOW') setChip('sandbox', 'skipped');
   else if (sandbox) setChip('sandbox', ranCleanly(sandbox) ? 'passed' : 'stopped');
   else setChip('sandbox', sandboxPending ? 'waiting' : 'skipped');
+  fitCard('card-2', refused);
 }
 
 /* ---------- Card 3: sandbox execution ---------- */
@@ -505,6 +523,8 @@ function showSandbox(sandbox) {
 
 /* Scroll hints depend on the rendered height, so they are measured. */
 function fitOutputs() {
+  fitCard('card-2', state.refused);
+  fitCard('card-4', true);
   const lineCount = (element) => ({
     shown: Math.round(element.clientHeight / 22),
     total: Math.round(element.scrollHeight / 22),
