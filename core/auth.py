@@ -34,9 +34,9 @@ from typing import Any, TypeVar
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from starlette._utils import get_route_path  # the path the router matches
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from core.budget_store import split_session_key
+from core.budget_store import only_dots, split_session_key
 from core.config import get_settings
 from core.schemas import BudgetStatus, LedgerEntry, LedgerView
 
@@ -56,6 +56,9 @@ SECURE_COOKIE_NAME = "__Host-agentguard_session"
 CSRF_HEADER = "x-csrf-token"
 CONSOLE_HEADER = "x-requested-with"
 CONSOLE_HEADER_VALUE = "AgentGuard"
+# How deep a request path is followed when expiring a repeated session cookie.
+MAX_EXPIRED_SEGMENTS = 8
+_PATH_SEGMENT = re.compile(r"[A-Za-z0-9_.~-]{1,64}")
 PRINCIPAL_SCOPE_KEY = "agentguard.principal"
 # The console session token, set only when the cookie identified the caller.
 SESSION_SCOPE_KEY = "agentguard.session"
@@ -116,7 +119,11 @@ class AuthStoreError(RuntimeError):
 
 
 def is_client_name(name: str) -> bool:
-    return NAME_PATTERN.fullmatch(name) is not None and name not in RESERVED_NAMES
+    return (
+        NAME_PATTERN.fullmatch(name) is not None
+        and name not in RESERVED_NAMES
+        and not only_dots(name)
+    )
 
 
 # --- stdio trust ---
@@ -243,7 +250,9 @@ def _hash(key: str, salt: bytes) -> bytes:
 def create_key(name: str, role: str) -> str:
     """Store a new key's hash and return the key, which is not kept anywhere."""
     if not is_client_name(name):
-        raise ValueError("name must match [a-z0-9_.-]{1,32} and not be 'local' or 'invalid'")
+        raise ValueError(
+            "name must match [a-z0-9_.-]{1,32}, not be only dots, and not be 'local' or 'invalid'"
+        )
     if role not in ROLES:
         raise ValueError(f"role must be one of: {', '.join(ROLES)}")
     key_id = secrets.token_hex(6)
@@ -457,19 +466,23 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _insert_session(token_hash: str, key_id: str) -> bool:
+def _insert_session(token_hash: str, key_id: str, replaced: Sequence[str]) -> bool:
+    """Add a session for an active key and delete the sessions it replaces."""
     lifetime = get_settings().console_session_hours * 3600
     with _write_transaction() as db:
         now = time.time()
         db.execute("DELETE FROM console_sessions WHERE expires_at <= ?", (now,))
-        return (
-            db.execute(
-                "INSERT INTO console_sessions (token_hash, key_id, created_at, expires_at)"
-                " SELECT ?, key_id, ?, ? FROM api_keys WHERE key_id = ? AND revoked_at IS NULL",
-                (token_hash, now, now + lifetime, key_id),
-            ).rowcount
-            == 1
+        added = db.execute(
+            "INSERT INTO console_sessions (token_hash, key_id, created_at, expires_at)"
+            " SELECT ?, key_id, ?, ? FROM api_keys WHERE key_id = ? AND revoked_at IS NULL",
+            (token_hash, now, now + lifetime, key_id),
+        ).rowcount
+        if added != 1:
+            return False
+        db.executemany(
+            "DELETE FROM console_sessions WHERE token_hash = ?", [(old,) for old in replaced]
         )
+        return True
 
 
 def _session_row(token_hash: str) -> tuple[str, str] | None:
@@ -489,14 +502,21 @@ def _delete_session(token_hash: str) -> None:
         )
 
 
-async def open_console_session(key: str) -> tuple[str, Principal] | None:
-    """Exchange a key for a new session token, or None. Raises AuthBusy."""
+async def open_console_session(
+    key: str, replaced: Sequence[str] = ()
+) -> tuple[str, Principal] | None:
+    """Exchange a key for a new session token, or None. Raises AuthBusy.
+
+    `replaced` are the session cookies sent with the sign-in. Their sessions end
+    only if it succeeds; what they hold changes nothing else about it.
+    """
     principal = await verify_key(key)
     if principal is None:
         return None
     token = f"ags_{secrets.token_urlsafe(32)}"
     key_id = key.split("_", 2)[1]
-    if not await _run(_write_pool, _insert_session, _token_hash(token), key_id):
+    old = [_token_hash(value) for value in set(replaced) if TOKEN_PATTERN.fullmatch(value)]
+    if not await _run(_write_pool, _insert_session, _token_hash(token), key_id, old):
         return None
     return token, principal
 
@@ -625,16 +645,57 @@ def _header_values(scope: Any, name: str) -> list[str]:
     ]
 
 
-def _session_cookie(scope: Any) -> str | None:
+def session_cookies(scope: Any) -> list[str]:
+    """The value of every cookie sent under the console session's name."""
     # Not http.cookies: one odd cookie from another local app would make it drop
     # every cookie in the header.
     wanted = cookie_name(scope.get("scheme", "http"))
+    values = []
     for header in _header_values(scope, "cookie"):
         for part in header.split(";"):
             name, separator, value = part.strip().partition("=")
             if separator and name == wanted:
-                return value
-    return None
+                values.append(value)
+    return values
+
+
+def _cookie_paths(path: str) -> list[str]:
+    """The cookie Path values under which a browser could have sent one here."""
+    paths = ["/"]
+    prefix = ""
+    for segment in path.split("/")[1 : MAX_EXPIRED_SEGMENTS + 1]:
+        # Anything else could change the meaning of the Set-Cookie header.
+        if _PATH_SEGMENT.fullmatch(segment) is None:
+            break
+        prefix += f"/{segment}"
+        paths += [prefix, f"{prefix}/"]
+    return paths
+
+
+def _expiring_cookies(scope: Any, send: Any) -> Any:
+    """Send, first telling the browser to drop the session cookie.
+
+    These come before the response's own headers, so a sign-in's new cookie
+    survives them. A cookie set with a Domain attribute is not reached.
+    """
+    expired = Response()
+    scheme = scope.get("scheme", "http")
+    for path in _cookie_paths(scope.get("path", "/")):
+        expired.delete_cookie(
+            cookie_name(scheme),
+            path=path,
+            httponly=True,
+            samesite="strict",
+            secure=scheme == "https",
+        )
+    cookies = [header for header in expired.raw_headers if header[0] == b"set-cookie"]
+
+    async def sender(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            message = {**message, "headers": [*cookies, *message.get("headers", [])]}
+        await send(message)
+
+    return sender
 
 
 @dataclass(frozen=True)
@@ -644,6 +705,7 @@ class _Identity:
     status: int = 0  # of the refusal, if principal is None
     reason: str = ""
     always: bool = False  # refuse on public paths too
+    repeated_cookie: bool = False  # sent more than once: expire it
 
 
 async def _identify(scope: Any, mcp: bool) -> _Identity:
@@ -663,9 +725,15 @@ async def _identify(scope: Any, mcp: bool) -> _Identity:
             return _Identity(status=401, reason="unknown or revoked key")
         return _Identity(principal)
 
-    token = None if mcp else _session_cookie(scope)
-    if token is None:
+    tokens = [] if mcp else session_cookies(scope)
+    if not tokens:
         return _Identity(status=401, reason="no credentials")
+    if len(tokens) > 1:
+        # Another server on this host can set one: neither is trusted.
+        return _Identity(
+            status=401, reason="session cookie sent more than once", repeated_cookie=True
+        )
+    token = tokens[0]
     principal = await verify_console_session(token)
     if principal is None:
         return _Identity(status=401, reason="invalid or expired console session")
@@ -683,6 +751,10 @@ async def _refuse(scope: Any, receive: Any, send: Any, status: int, reason: str)
         headers={"WWW-Authenticate": "Bearer"} if status == 401 else None,
     )
     await response(scope, receive, send)
+
+
+def is_mcp_path(path: str) -> bool:
+    return path == "/mcp" or path.startswith("/mcp/")
 
 
 class AuthMiddleware:
@@ -705,7 +777,7 @@ class AuthMiddleware:
 
         path = get_route_path(scope)
         method = scope.get("method")
-        mcp = path == "/mcp" or path.startswith("/mcp/")
+        mcp = is_mcp_path(path)
         login = path == LOGIN_PATH and method == "POST"
         public = login or path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIX)
 
@@ -718,6 +790,9 @@ class AuthMiddleware:
             logger.error("authentication unavailable: %s", type(exc).__name__)
             identity = _Identity(status=503, reason="authentication unavailable", always=True)
 
+        if identity.repeated_cookie:
+            send = _expiring_cookies(scope, send)
+
         principal = identity.principal
         if principal is None and (identity.always or not public):
             if path == "/favicon.ico" and identity.reason == "no credentials":
@@ -728,9 +803,9 @@ class AuthMiddleware:
 
         if method not in SAFE_METHODS and not mcp and (login or principal is not None):
             if identity.token is not None and not login:
-                sent = "".join(_header_values(scope, CSRF_HEADER))
-                if not hmac.compare_digest(
-                    sent.encode("latin-1"), csrf_token(identity.token).encode()
+                sent = _header_values(scope, CSRF_HEADER)
+                if len(sent) != 1 or not hmac.compare_digest(
+                    sent[0].encode("latin-1"), csrf_token(identity.token).encode()
                 ):
                     return await _refuse(scope, receive, send, 403, "missing or wrong CSRF token")
             elif _header_values(scope, CONSOLE_HEADER) != [CONSOLE_HEADER_VALUE]:

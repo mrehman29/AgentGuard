@@ -178,6 +178,11 @@ def _block_if_over(
     )
 
 
+def only_dots(name: str) -> bool:
+    """"." and "..", which URL normalisation removes from a path, and longer runs."""
+    return not name.strip(".")
+
+
 def session_key(client_id: str | None, session_id: str) -> str:
     """Compose a session key. Bare key when client_id is None."""
     if client_id is None:

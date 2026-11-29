@@ -81,7 +81,7 @@ A name is `a-z`, `0-9`, `_`, `.` or `-`, up to 32 characters; `local` and `inval
 
 No API changes settings: they are changed only in `.env` on the server.
 
-**Identity and budgets.** The key's name is the client. The ledger stores each of its sessions as `<name>:<session id>`, so two clients using `demo` have separate budgets and neither can name the other's. Responses show the bare id. Keys with one name share one identity, so a key can be rotated; they must have the same role, and a name created again after revocation gets its old history and spend. Besides the session and global caps, each client, admins included, has `CLIENT_BUDGET_CAP_GBP` across all its sessions, so new session ids do not raise its allowance. It lasts until an admin resets the client (or, for an admin's own client, resets the session that holds the spend). A refused call can show that the global cap is used up, although a client cannot see the figures.
+**Identity and budgets.** The key's name is the client. A name is 1 to 32 of `a-z 0-9 _ . -`, and a session id 1 to 64 of those or capital letters; neither may be only dots, which a URL cannot carry. Ledger entries stored under such a session id are still listed. The ledger stores each of its sessions as `<name>:<session id>`, so two clients using `demo` have separate budgets and neither can name the other's. Responses show the bare id. Keys with one name share one identity, so a key can be rotated; they must have the same role, and a name created again after revocation gets its old history and spend. Besides the session and global caps, each client, admins included, has `CLIENT_BUDGET_CAP_GBP` across all its sessions, so new session ids do not raise its allowance. It lasts until an admin resets the client (or, for an admin's own client, resets the session that holds the spend). A refused call can show that the global cap is used up, although a client cannot see the figures.
 
 ### Upgrading from a version without authentication
 
@@ -105,7 +105,7 @@ The console is at <http://127.0.0.1:8000>. Keep the server bound to `127.0.0.1`:
 
 ### Sign in to the console
 
-Paste a key and choose **Sign in**. The page sends it once and keeps a temporary session cookie, not the key. When the session expires or is revoked, the console removes its data and asks you to sign in again. Signing in from another tab replaces the session in every tab of that browser; the other tabs then return to sign-in.
+Paste a key and choose **Sign in**. The page sends it once and keeps a temporary session cookie, not the key. When the session expires or is revoked, the console removes its data and asks you to sign in again. Signing in from another tab replaces the session in every tab of that browser, and the server ends the earlier one; the other tabs then return to sign-in.
 
 - **A client** sees its own sessions and ledger entries and its remaining allowance. It sees no global figures and has no reset.
 - **An administrator** also has **Reset session** (one of their own sessions), a **View** selector and **Reset client…**. The selector changes only the ledger shown, the allowance beside it and which client **Reset client…** acts on. The header meter, card 4, **Run through AgentGuard** and **Reset session** always act on the administrator's own sessions. `local` can be viewed, not reset.
@@ -146,9 +146,9 @@ curl -N -H "Authorization: Bearer $AGENTGUARD_KEY" -H "X-Requested-With: AgentGu
 | `GET /api/clients` | Admin | Names that have a key (revoked ones too) or ledger data, `local` and the caller. |
 | `POST /api/clients/{name}/reset` | Admin | Clears the client's spend and session caps. Live reservations and global spend stay. |
 
-`/docs`, `/redoc` and `/openapi.json` need credentials. A missing or invalid credential gets 401; a wrong role, another client's data, a foreign `Origin` or a missing header gets 403; an unusable key database, or too many keys being checked at once, gets 503. Nothing runs in any of these cases. A request that sends an `Origin` on a state-changing call must name the server's own scheme, host and port. Each refusal is logged on one line without credentials, paths or bodies.
+`/docs`, `/redoc` and `/openapi.json` need credentials. A missing or invalid credential gets 401; a wrong role, another client's data, a foreign `Origin` or a missing header gets 403; an unusable key database, or too many keys being checked at once, gets 503. Nothing runs in any of these cases. A request that sends an `Origin` on a state-changing call, or on any `/mcp` call, must name the server's own scheme, host and port. `/mcp` also refuses a host other than `127.0.0.1`, `localhost` or `testserver` (421) and a `POST` that is not JSON (400 or 415). Each of these refusals, and a `/mcp` request for an unknown, ended or another caller's MCP session (404), is logged on one line without credentials, session ids, paths or bodies. The MCP SDK's own server log messages are replaced by the place in the SDK that wrote them, because they can quote headers, session ids and bodies. Uvicorn's access log is separate and records each URL.
 
-**Console session.** Sign-in exchanges a key for a random session token, valid for `CONSOLE_SESSION_HOURS` (12) in an `HttpOnly`, `SameSite=Strict` cookie (`agentguard_session`; `__Host-agentguard_session` and `Secure` over HTTPS). The server stores only its hash. State-changing calls made with the cookie send the `csrf_token` from sign-in as `X-CSRF-Token`. Signing out ends the session. **Whoever obtains the cookie has the session until it ends**, and cookies are not separated by port, so another web server on the same host name receives it if your browser visits it.
+**Console session.** Sign-in exchanges a key for a random session token, valid for `CONSOLE_SESSION_HOURS` (12) in an `HttpOnly`, `SameSite=Strict` cookie (`agentguard_session`; `__Host-agentguard_session` and `Secure` over HTTPS). The server stores only its hash. State-changing calls made with the cookie send the `csrf_token` from sign-in as one `X-CSRF-Token` header. Signing out ends the session, and so does signing in again with its cookie. **Whoever obtains the cookie has the session until it ends**, and cookies are not separated by port, so another web server on the same host name receives it if your browser visits it. Such a server can also set a cookie of the same name. A request carrying the name twice is refused (401) and the browser is told to drop the cookies; sign in again. A cookie set for a whole domain is not removed this way: clear the browser's cookies for the host.
 
 ## Use the MCP server
 
@@ -197,7 +197,7 @@ Start the web console (above); it serves MCP at `http://127.0.0.1:8000/mcp`. For
 }
 ```
 
-Claude Code fills `${AGENTGUARD_KEY}` from its environment; keep the key itself out of files you share. Other clients may name these fields differently. `/mcp` takes only a bearer key, never the console cookie, and needs no `X-Requested-With`. Only loopback host names are accepted.
+Claude Code fills `${AGENTGUARD_KEY}` from its environment; keep the key itself out of files you share. Other clients may name these fields differently. `/mcp` takes only a bearer key, never the console cookie, and needs no `X-Requested-With`. Only the host names `127.0.0.1`, `localhost` and `testserver` are accepted there.
 
 ## Configuration
 

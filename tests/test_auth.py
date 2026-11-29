@@ -290,6 +290,63 @@ def test_bad_names_and_roles_are_refused(keys, name, role):
         auth.create_key(name, role)
 
 
+@pytest.mark.parametrize("name", [".", "..", "...", "." * 32])
+def test_a_name_of_only_dots_is_refused(web, keys, name):
+    with pytest.raises(ValueError, match="only dots"):
+        auth.create_key(name, "client")
+    # As sent by a caller that does not normalise the URL.
+    encoded = name.replace(".", "%2E")
+    reset = web.post(f"/api/clients/{encoded}/reset", headers=writes(keys["root"]))
+    assert reset.status_code == 422, reset.text
+    named = web.get("/api/budget/demo", params={"client": name}, headers=bearer(keys["root"]))
+    assert named.status_code == 422
+
+
+def test_names_with_dots_and_other_characters_are_still_accepted(keys):
+    for name in (".a", "a.", "a..b", "-", "_."):
+        auth.create_key(name, "client")
+
+
+@pytest.mark.parametrize("session_id", [".", "..", "." * 64])
+def test_a_session_id_of_only_dots_is_refused_over_web(web, keys, model, session_id):
+    encoded = session_id.replace(".", "%2E")
+    read = web.get(f"/api/budget/{encoded}", headers=bearer(keys["root"]))
+    assert read.status_code == 422, read.text
+    reset = web.post(f"/api/budget/{encoded}/reset", headers=writes(keys["root"]))
+    assert reset.status_code == 422, reset.text
+    body = {"prompt": "Add.", "session_id": session_id}
+    assert web.post("/api/run", json=body, headers=writes(keys["root"])).status_code == 422
+    assert model == []
+    stored = {e.session_id for e in budget_store.get_tracker().recent_entries()}
+    assert stored == {"root:invalid"}
+
+
+@pytest.mark.parametrize("session_id", [".", ".."])
+async def test_a_session_id_of_only_dots_is_refused_over_mcp(keys, model, session_id):
+    async with asyncio.timeout(60), lifespan(app):
+        async with mcp_over_http(keys["alice"]) as (alice, _, _):
+            for tool, arguments in (
+                ("guard_check_action", CODE),
+                ("guard_execute_sandbox", {"code": "print(1)"}),
+                ("guard_get_budget_status", {}),
+            ):
+                refused = await call(alice, tool, session_id=session_id, **arguments)
+                assert refused.get("decision", "BLOCK") != "ALLOW"
+                assert "spent_gbp" not in refused
+    assert model == []
+    stored = {e.session_id for e in budget_store.get_tracker().recent_entries()}
+    assert stored == {"alice:invalid"}
+
+
+def test_rows_already_stored_under_dots_are_still_listed_and_reset(web, keys):
+    spend("alice:..")
+    budget_store.get_tracker().record(entry("alice:.."))
+    assert [e["session_id"] for e in ledger(web, keys["alice"])] == [".."]
+    assert budget(web, keys["alice"])["client_spent_gbp"] > 0
+    assert web.post("/api/clients/alice/reset", headers=writes(keys["root"])).status_code == 200
+    assert budget(web, keys["alice"])["client_spent_gbp"] == 0
+
+
 def test_a_name_can_change_role_once_its_keys_are_revoked(keys):
     auth.revoke(name="alice")
     auth.create_key("alice", "admin")
@@ -912,6 +969,157 @@ def test_a_failed_sign_out_is_reported_and_keeps_the_cookie(web, keys, monkeypat
     assert response.status_code == 503 and "set-cookie" not in response.headers
 
 
+def sessions() -> int:
+    with closing(sqlite3.connect(get_settings().auth_db_path)) as db:
+        return db.execute("SELECT COUNT(*) FROM console_sessions").fetchone()[0]
+
+
+def cookie_of(token: str, name: str = auth.COOKIE_NAME) -> dict[str, str]:
+    return {"Cookie": f"{name}={token}"}
+
+
+def test_signing_in_again_ends_the_session_that_was_sent(web, keys):
+    first = token_of(sign_in(web, keys["alice"]))
+    elsewhere = token_of(sign_in(TestClient(app), keys["alice"]))
+    # The client sends its cookie with the second sign-in, here with another key.
+    second = token_of(sign_in(web, keys["bob"]))
+    assert asyncio.run(auth.verify_console_session(first)) is None
+    assert asyncio.run(auth.verify_console_session(elsewhere)) is not None
+    assert asyncio.run(auth.verify_console_session(second)).name == "bob"
+    assert sessions() == 2
+
+
+@pytest.mark.parametrize("sent", ["junk", "ags_" + "a" * 43, ""])
+def test_a_useless_cookie_changes_nothing_about_signing_in(web, keys, sent):
+    response = web.post(
+        "/api/auth/login", headers={**XRW, **cookie_of(sent)}, json={"key": keys["alice"]}
+    )
+    assert response.status_code == 200 and sessions() == 1
+
+
+def test_a_failed_sign_in_ends_no_session(web, keys):
+    token = token_of(sign_in(web, keys["alice"]))
+    revoked = keys["bob"]
+    auth.revoke(name="bob")
+    for key in ("wrong", revoked):
+        assert web.post("/api/auth/login", headers=XRW, json={"key": key}).status_code == 401
+    assert asyncio.run(auth.verify_console_session(token)) is not None
+
+
+async def test_a_key_revoked_during_sign_in_ends_no_session(keys, monkeypatch):
+    token, _ = await auth.open_console_session(keys["alice"])
+    real = auth.verify_key
+
+    async def revoked_after_the_check(key):
+        principal = await real(key)
+        auth.revoke(name="bob")
+        return principal
+
+    monkeypatch.setattr(auth, "verify_key", revoked_after_the_check)
+    assert await auth.open_console_session(keys["bob"], replaced=[token]) is None
+    assert await auth.verify_console_session(token) is not None
+
+
+def expired_paths(response, name: str = auth.COOKIE_NAME) -> list[str]:
+    paths = []
+    for header in response.headers.get_list("set-cookie"):
+        if header.startswith(f'{name}=""') and "max-age=0" in header.lower():
+            paths.append(header.split("Path=")[1].split(";")[0])
+    return paths
+
+
+@pytest.mark.parametrize("planted_first", [False, True])
+@pytest.mark.parametrize("planted", ["junk", "valid"])
+def test_a_cookie_sent_twice_is_refused_and_expired(web, keys, caplog, planted_first, planted):
+    token = token_of(sign_in(web, keys["alice"]))
+    other = token_of(sign_in(TestClient(app), keys["bob"])) if planted == "valid" else "junk"
+    web.cookies.clear()
+    values = [other, token] if planted_first else [token, other]
+    header = "; ".join(f"{auth.COOKIE_NAME}={value}" for value in values)
+    with caplog.at_level(logging.WARNING, "core.auth"):
+        response = web.get("/api/budget/demo", headers={"Cookie": header})
+    assert response.status_code == 401
+    [line] = refusals(caplog)
+    assert "reason=session cookie sent more than once" in line and token not in line
+    assert expired_paths(response) == [
+        "/", "/api", "/api/", "/api/budget", "/api/budget/", "/api/budget/demo",
+        "/api/budget/demo/",
+    ]
+    # Two headers count the same as one.
+    two = [("Cookie", f"{auth.COOKIE_NAME}={value}") for value in values]
+    assert web.get("/api/config", headers=two).status_code == 401
+    # Only the browser's cookies are dropped: a refused request ends no session.
+    assert asyncio.run(auth.verify_console_session(token)) is not None
+
+
+def test_signing_in_works_when_the_cookie_is_sent_twice(web, keys):
+    token = token_of(sign_in(web, keys["alice"]))
+    web.cookies.clear()
+    header = f"{auth.COOKIE_NAME}=junk; {auth.COOKIE_NAME}={token}"
+    response = web.post(
+        "/api/auth/login", headers={**XRW, "Cookie": header}, json={"key": keys["alice"]}
+    )
+    assert response.status_code == 200
+    cookies = response.headers.get_list("set-cookie")
+    # The expiries first, so that the new cookie survives them.
+    assert cookies[-1].startswith(f"{auth.COOKIE_NAME}=ags_")
+    assert expired_paths(response)[:2] == ["/", "/api"] and len(cookies) > 1
+    assert all("max-age=0" in cookie.lower() for cookie in cookies[:-1])
+    assert asyncio.run(auth.verify_console_session(token)) is None and sessions() == 1
+    web.cookies.clear()
+    fresh = cookies[-1].split(";")[0]
+    assert web.get("/api/config", headers={"Cookie": fresh}).status_code == 200
+
+
+def test_expiring_over_https_and_with_an_odd_path(keys):
+    with TestClient(app, base_url="https://127.0.0.1") as client:
+        name = "__Host-agentguard_session"
+        twice = {"Cookie": f"{name}=a; {name}=b"}
+        response = client.get("/api/x%3B%20Domain%3Devil/y", headers=twice)
+        assert response.status_code == 401
+        assert expired_paths(response, name) == ["/", "/api", "/api/"]
+        for header in response.headers.get_list("set-cookie"):
+            assert "secure" in header.lower() and "evil" not in header
+        deep = client.get("/a" * 100, headers=twice)
+        assert len(expired_paths(deep, name)) == 1 + 2 * auth.MAX_EXPIRED_SEGMENTS
+
+
+def test_a_repeated_cookie_matters_only_where_the_cookie_is_used(web, keys):
+    twice = {"Cookie": f"{auth.COOKIE_NAME}=a; {auth.COOKIE_NAME}=b"}
+    response = web.get("/api/config", headers={**bearer(keys["alice"]), **twice})
+    assert response.status_code == 200 and "set-cookie" not in response.headers
+    mcp = web.post("/mcp", json={}, headers=twice)
+    assert mcp.status_code == 401 and "set-cookie" not in mcp.headers
+
+
+@pytest.mark.parametrize("shape", ["halves", "twice", "right and wrong", "wrong and right"])
+def test_exactly_one_csrf_header_is_accepted(web, keys, shape):
+    token = token_of(sign_in(web, keys["root"]))
+    right = auth.csrf_token(token)
+    values = {
+        "halves": [right[:32], right[32:]], "twice": [right, right],
+        "right and wrong": [right, "x"], "wrong and right": ["x", right],
+    }[shape]
+    headers = [("X-CSRF-Token", value) for value in values]
+    assert web.post("/api/budget/demo/reset", headers=headers).status_code == 403
+    one = {"X-CSRF-Token": right}
+    assert web.post("/api/budget/demo/reset", headers=one).status_code == 200
+
+
+def test_the_csrf_token_is_compared_in_constant_time(web, keys, monkeypatch):
+    token = token_of(sign_in(web, keys["root"]))
+    compared = []
+    real = auth.hmac.compare_digest
+
+    def watching(first, second):
+        compared.append((first, second))
+        return real(first, second)
+
+    monkeypatch.setattr(auth.hmac, "compare_digest", watching)
+    web.post("/api/budget/demo/reset", headers={"X-CSRF-Token": "wrong"})
+    assert (b"wrong", auth.csrf_token(token).encode()) in compared
+
+
 # --- Origin, header and CSRF rules (A1, A2) ---
 
 UNSAFE_ROUTES = [
@@ -1019,6 +1227,192 @@ def test_mcp_in_disabled_mode_needs_json_and_the_same_origin(disabled, web):
     assert form.status_code >= 400
     foreign = web.post("/mcp", json={}, headers={**accept, "Origin": "http://evil.example"})
     assert foreign.status_code == 403
+
+
+# --- /mcp refusals and the MCP SDK's own log messages ---
+
+ACCEPT = {"accept": "application/json, text/event-stream"}
+INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-06-18", "capabilities": {},
+    "clientInfo": {"name": "t", "version": "1"},
+}}
+SDK_WITHHELD = "MCP SDK message, details withheld:"
+
+
+def server_log(caplog) -> str:
+    # httpx is the test client logging its own URLs, not the server.
+    return "\n".join(
+        r.getMessage() + (r.exc_text or "") for r in caplog.records
+        if not r.name.startswith("httpx")
+    )
+
+
+def secret_parts(key: str) -> tuple[str, str]:
+    return key, key.split("_", 2)[2]
+
+
+@pytest.mark.parametrize("mode", ["required", "disabled"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize(
+    ("header", "value", "status", "reason"),
+    [("Host", "{key}.localhost", 421, "host not allowed for MCP"),
+     ("Host", "x.localhost", 421, "host not allowed for MCP"),
+     ("Host", "{key}.example", 400, "host not allowed"),
+     ("Origin", "http://evil.example/?k={key}", 403, "foreign origin"),
+     ("Origin", "http://127.0.0.1:{key}", 403, "foreign origin"),
+     # The web rule ignores case; the SDK's list does not.
+     ("Origin", "HTTP://127.0.0.1", 403, "foreign origin"),
+     ("Content-Type", "text/plain; {key}", 400, "content type is not JSON"),
+     ("Content-Type", "application/jsonx; {key}", 415, "content type is not JSON")],
+)
+def test_mcp_header_refusals_are_agentguards_own(
+    keys, web, caplog, monkeypatch, mode, method, header, value, status, reason
+):
+    monkeypatch.setenv("AUTH_MODE", mode)
+    secret = keys["alice"]
+    headers = {**bearer(secret), **ACCEPT, header: value.format(key=secret)}
+    body = {"json": INITIALIZE} if method == "POST" else {}
+    with caplog.at_level(logging.DEBUG):
+        response = web.request(method, "/mcp", headers=headers, **body)
+    for hidden in secret_parts(secret):
+        assert hidden not in server_log(caplog)
+    if method == "GET" and header == "Content-Type":
+        return  # a GET has no body, so its content type is not a rule
+    assert response.status_code == status, response.text
+    [line] = refusals(caplog)
+    assert f"status={status} reason={reason} method={method} area=/mcp" in line
+    # Refused before the SDK: it said nothing and opened no session.
+    assert not [r for r in caplog.records if r.name.startswith("mcp.server")]
+    assert mcp_server.mcp.session_manager._server_instances == {}
+
+
+def test_a_post_to_mcp_without_a_content_type_is_refused_and_logged(web, keys, caplog):
+    with caplog.at_level(logging.WARNING, "core.auth"):
+        response = web.post("/mcp", content=b"{}", headers={**bearer(keys["alice"]), **ACCEPT})
+    assert response.status_code == 400
+    assert len(refusals(caplog)) == 1
+
+
+def test_mcp_accepts_its_own_origins_and_json_with_parameters(web, keys, caplog):
+    headers = {
+        **bearer(keys["alice"]), **ACCEPT, "Origin": "http://127.0.0.1",
+        "content-type": "application/json; charset=utf-8",
+    }
+    with caplog.at_level(logging.WARNING, "core.auth"):
+        response = web.post("/mcp", content=json.dumps(INITIALIZE), headers=headers)
+    assert response.status_code == 200 and refusals(caplog) == []
+
+
+@pytest.mark.parametrize("mode", ["required", "disabled"])
+async def test_a_lost_mcp_session_is_logged_as_a_refusal_without_its_id(
+    keys, model, caplog, monkeypatch, mode
+):
+    monkeypatch.setenv("AUTH_MODE", mode)
+    request = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
+    async with asyncio.timeout(60), lifespan(app):
+        async with mcp_over_http(keys["alice"]) as (_, client, session_id):
+            opened = session_id()
+            # Disabled mode has one local caller, so only an unknown id is lost.
+            wanted, extra = (
+                (opened, bearer(keys["bob"])) if mode == "required"
+                else (keys["alice"], {})
+            )
+            for method in ("POST", "GET", "DELETE"):
+                caplog.clear()
+                with caplog.at_level(logging.DEBUG):
+                    response = await client.request(
+                        method, "/mcp", headers={**ACCEPT, "mcp-session-id": wanted, **extra},
+                        **({"json": request} if method == "POST" else {}),
+                    )
+                assert response.status_code == 404
+                [line] = refusals(caplog)
+                assert "status=404 reason=MCP session not found for this caller" in line
+                assert f"method={method} area=/mcp " in line
+                for hidden in (wanted, *secret_parts(keys["alice"])):
+                    assert hidden not in server_log(caplog)
+            caplog.clear()
+            own = await client.post(
+                "/mcp", json=request, headers={**ACCEPT, "mcp-session-id": opened}
+            )
+            assert own.status_code == 200 and refusals(caplog) == []
+
+
+async def test_the_sdk_logs_no_session_id_or_part_of_a_request(keys, model, caplog):
+    secret = keys["alice"]
+    bodies = [
+        {"method": "tools/call", "params": {"name": 5, "x": secret}},
+        {"method": "tools/call", "params": {"name": secret, "arguments": {}}},
+        {"method": "prompts/get", "params": {"name": secret}},
+        {"method": secret},
+    ]
+    with caplog.at_level(logging.DEBUG, "mcp"), caplog.at_level(logging.DEBUG):
+        async with asyncio.timeout(60), lifespan(app):
+            async with mcp_over_http(secret) as (_, client, session_id):
+                opened = session_id()
+                for number, body in enumerate(bodies, 100):
+                    await client.post(
+                        "/mcp", json={"jsonrpc": "2.0", "id": number, **body},
+                        headers={**ACCEPT, "mcp-session-id": opened},
+                    )
+    sdk = [r for r in caplog.records if r.name.startswith("mcp.server") or "/mcp/" in r.pathname]
+    assert any(r.name == "mcp.server.streamable_http_manager" for r in sdk)
+    # The client half of the SDK runs in this test too; only the server's half is filtered.
+    for record in sdk:
+        if record.name.startswith("mcp.server"):
+            assert record.getMessage().startswith(SDK_WITHHELD), record.getMessage()
+    written = "\n".join(
+        r.getMessage() for r in sdk if not r.name.startswith("mcp.client")
+    )
+    for hidden in (opened, *secret_parts(secret)):
+        assert hidden not in written
+
+
+def test_every_logger_of_the_sdks_server_side_is_filtered():
+    sdk = Path(mcp_server.mcp_sdk.__file__).parent
+    names = {
+        ".".join(("mcp", *path.relative_to(sdk).with_suffix("").parts))
+        for folder in ("server", "shared")
+        for path in (sdk / folder).rglob("*.py")
+        if "getLogger(__name__)" in path.read_text() or "get_logger(__name__)" in path.read_text()
+    }
+    names = {name.removesuffix(".__init__") for name in names}
+    assert "mcp.server.transport_security" in names
+    loaded = {name for name in names if name in sys.modules}
+    assert "mcp.server.streamable_http_manager" in loaded
+    for name in loaded | {None}:
+        assert mcp_server._withhold in logging.getLogger(name).filters, name
+
+
+@pytest.mark.parametrize(
+    "name", ["mcp.server.transport_security", "mcp.server.streamable_http_manager"]
+)
+def test_any_sdk_message_is_withheld_whatever_it_says(caplog, name):
+    secret = "ag_0123456789ab_not-to-be-written"
+    logger = logging.getLogger(name)
+    with caplog.at_level(logging.DEBUG):
+        logger.warning(f"Some other version's wording: {secret}")
+        logger.info("Another %s", secret)
+        try:
+            raise RuntimeError(secret)
+        except RuntimeError:
+            logger.exception("Session %s crashed", secret)
+    assert len(caplog.records) == 3
+    for record in caplog.records:
+        assert record.getMessage().startswith(SDK_WITHHELD)
+    assert caplog.records[-1].getMessage().endswith("error=RuntimeError")
+    assert secret not in caplog.text
+
+
+def test_only_the_sdks_messages_are_withheld_from_the_root_logger(caplog):
+    root = logging.getLogger()
+    sdk_file = str(Path(mcp_server.mcp_sdk.__file__).parent / "shared" / "session.py")
+    with caplog.at_level(logging.DEBUG):
+        for path in (sdk_file, __file__):
+            root.handle(
+                root.makeRecord("root", logging.WARNING, path, 1, "said %s", ("this",), None)
+            )
+    first, second = (record.getMessage() for record in caplog.records)
+    assert first.startswith(SDK_WITHHELD) and second == "said this"
 
 
 # --- a root path (A1) ---

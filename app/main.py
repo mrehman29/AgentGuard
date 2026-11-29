@@ -20,9 +20,9 @@ from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
-from app.mcp_server import mcp
+from app.mcp_server import allows_host, allows_origin, mcp
 from core import auth, budget_store
-from core.budget_store import session_key, split_session_key
+from core.budget_store import only_dots, session_key, split_session_key
 from core.config import PROJECT_ROOT, get_settings
 from core.schemas import BudgetStatus, LedgerEntry, LedgerView, Outcome, RunEvent
 from sandbox import PROVIDERS, get_sandbox_provider
@@ -83,6 +83,10 @@ def _public_event(event: RunEvent, principal: auth.Principal) -> RunEvent:
     return event.model_copy(update=changes) if changes else event
 
 
+def _is_session_id(val: str) -> bool:
+    return re.fullmatch(SESSION_ID_PATTERN, val) is not None and not only_dots(val)
+
+
 def _reject_surrogates(val: str | None, name: str) -> str | None:
     if val is not None:
         try:
@@ -113,6 +117,8 @@ class RunRequest(BaseModel):
     @classmethod
     def validate_session_id(cls, v: str) -> str:
         _reject_surrogates(v, "session_id")
+        if only_dots(v):
+            raise ValueError("session_id must not be only dots.")
         return v
 
     @field_validator("provider")
@@ -183,18 +189,24 @@ def _same_origin(origin: str, scheme: str, host: str) -> bool:
 
 
 class OriginMiddleware:
-    """Refuse an unsafe request that a page from another origin sent (C-02, C-13)."""
+    """Refuse a request that a page from another origin sent (C-02, C-13).
+
+    Outside /mcp only unsafe methods are checked. On /mcp every method is, and
+    the origin must also be one that the MCP SDK accepts.
+    """
 
     def __init__(self, app: Any) -> None:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and scope["method"] not in auth.SAFE_METHODS:
+        mcp_path = scope["type"] == "http" and auth.is_mcp_path(get_route_path(scope))
+        if mcp_path or (scope["type"] == "http" and scope["method"] not in auth.SAFE_METHODS):
             headers = Headers(scope=scope)
             origins = headers.getlist("origin")
             if origins and not (
                 len(origins) == 1
                 and _same_origin(origins[0], scope.get("scheme", "http"), headers.get("host", ""))
+                and (not mcp_path or allows_origin(origins[0]))
             ):
                 auth.log_refusal(scope, 403, "foreign origin")
                 response = Response("Forbidden: invalid origin header", status_code=403)
@@ -222,6 +234,64 @@ class HostMiddleware:
             auth.log_refusal(scope, 400, "host not allowed")
 
 
+class McpHostMiddleware:
+    """Refuse on /mcp a Host that the MCP SDK would refuse, so that we log it.
+
+    The SDK accepts fewer names than the web check does.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope["type"] == "http"
+            and auth.is_mcp_path(get_route_path(scope))
+            and not allows_host(Headers(scope=scope).get("host", ""))
+        ):
+            auth.log_refusal(scope, 421, "host not allowed for MCP")
+            response = Response("Invalid Host header", status_code=421)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+class McpRequestMiddleware:
+    """For an identified MCP request: check its content type, log a lost session.
+
+    A POST must be JSON, refused here with the statuses the SDK would use. A 404
+    for a request naming a session (unknown, ended or another caller's) is
+    logged as a refusal, without the id.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or not auth.is_mcp_path(get_route_path(scope)):
+            return await self.app(scope, receive, send)
+        headers = Headers(scope=scope)
+        if scope["method"] == "POST":
+            content_type = headers.get("content-type", "")
+            types = [part.strip() for part in content_type.split(";")[0].split(",")]
+            if "application/json" not in types:
+                status = 415 if content_type.lower().startswith("application/json") else 400
+                auth.log_refusal(scope, status, "content type is not JSON")
+                response = Response("Invalid Content-Type header", status_code=status)
+                return await response(scope, receive, send)
+        if "mcp-session-id" not in headers:
+            return await self.app(scope, receive, send)
+
+        # A copy: the mount below rewrites the scope, and with it the logged area.
+        received = dict(scope)
+
+        async def log_not_found(message: Any) -> None:
+            if message["type"] == "http.response.start" and message["status"] == 404:
+                auth.log_refusal(received, 404, "MCP session not found for this caller")
+            await send(message)
+
+        await self.app(scope, receive, log_not_found)
+
+
 class RewriteMcpMiddleware:
     """Route exact /mcp directly to /mcp/ without a 307 redirect (C-21)."""
 
@@ -235,10 +305,13 @@ class RewriteMcpMiddleware:
         await self.app(scope, receive, send)
 
 
-# The last added runs first: Host check, Origin check, authentication, route.
+# The last added runs first: Host checks, Origin check, authentication, MCP
+# request checks, route.
+app.add_middleware(McpRequestMiddleware)
 app.add_middleware(auth.AuthMiddleware)
 app.add_middleware(RewriteMcpMiddleware)
 app.add_middleware(OriginMiddleware)
+app.add_middleware(McpHostMiddleware)
 app.add_middleware(
     HostMiddleware,
     allowed_hosts=["127.0.0.1", "localhost", "testserver", "*.localhost"],
@@ -282,7 +355,9 @@ def _session_info(principal: auth.Principal, token: str | None) -> dict[str, Any
 async def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     """Exchange a key for a console session cookie. The key travels only in the body."""
     try:
-        opened = await auth.open_console_session(body.key.strip())
+        opened = await auth.open_console_session(
+            body.key.strip(), replaced=auth.session_cookies(request.scope)
+        )
     except Exception as exc:
         raise _unavailable(request, exc) from None
     if opened is None:
@@ -427,7 +502,7 @@ async def get_config(request: Request) -> dict[str, Any]:
 async def get_budget(session_id: str, request: Request, client: str | None = None) -> BudgetStatus:
     target = _target_client(request, client)
     _reject_surrogates(session_id, "session_id")
-    if not re.fullmatch(SESSION_ID_PATTERN, session_id):
+    if not _is_session_id(session_id):
         raise HTTPException(status_code=422, detail="Invalid session_id.")
     tracker = budget_store.get_tracker()
     status = await tracker.acheck_budget(session_key(target, session_id))
@@ -468,7 +543,7 @@ async def reset_budget(session_id: str, request: Request, client: str | None = N
     if client is not None and client != (target or auth.LOCAL_NAME):
         raise HTTPException(status_code=422, detail="A session reset acts on your own sessions.")
     _reject_surrogates(session_id, "session_id")
-    if not re.fullmatch(SESSION_ID_PATTERN, session_id):
+    if not _is_session_id(session_id):
         try:
             tracker = budget_store.get_tracker()
             await tracker.arecord(_reset_entry(session_key(target, "invalid"), "BLOCK error"))

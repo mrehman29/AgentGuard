@@ -7,13 +7,15 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import mcp as mcp_sdk
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from core import auth, budget_store, guard_core
-from core.budget_store import session_key
+from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
 from core.schemas import LedgerEntry, error_block
 
@@ -46,6 +48,63 @@ _transport_security = TransportSecuritySettings(
     ],
 )
 
+
+def _listed(value: str, allowed: list[str]) -> bool:
+    """The SDK's rule: an exact entry, or an "entry:*" with anything after the colon."""
+    return value in allowed or any(
+        entry.endswith(":*") and value.startswith(entry[:-1]) for entry in allowed
+    )
+
+
+def allows_host(host: str) -> bool:
+    return _listed(host, _transport_security.allowed_hosts)
+
+
+def allows_origin(origin: str) -> bool:
+    return _listed(origin, _transport_security.allowed_origins)
+
+
+class _WithholdSdkDetails(logging.Filter):
+    """Replace an MCP SDK log message with where it came from.
+
+    The SDK writes request headers (which may hold a misplaced key), session ids
+    and parts of bodies into messages. What is said differs between versions, so
+    records are chosen by their logger, never by their text.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Parts of the SDK log through the root logger, which others share.
+        if record.name == "root" and not Path(record.pathname).is_relative_to(_SDK_DIR):
+            return True
+        error = record.exc_info[0] if record.exc_info else None
+        record.msg = "MCP SDK message, details withheld: source=%s.%s error=%s"
+        record.args = (
+            record.module, record.funcName, "none" if error is None else error.__name__
+        )
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
+_SDK_DIR = Path(mcp_sdk.__file__).parent
+_withhold = _WithholdSdkDetails()
+
+
+def _withhold_sdk_log_details() -> None:
+    """Filter the root logger and every logger of the SDK's server side.
+
+    A logger's filter does not cover its children, so each is named. Importing
+    FastMCP has made them all.
+    """
+    names = [
+        name for name in logging.root.manager.loggerDict
+        if name.startswith(("mcp.server.", "mcp.shared."))
+    ]
+    for name in ["", *names]:
+        logging.getLogger(name).addFilter(_withhold)  # adding twice does nothing
+
+
+_withhold_sdk_log_details()
+
 mcp = FastMCP(
     "AgentGuard",
     transport_security=_transport_security,
@@ -56,16 +115,22 @@ mcp = FastMCP(
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
+def _is_session_id(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and SESSION_ID_PATTERN.fullmatch(val) is not None
+        and not only_dots(val)
+    )
+
+
 def _validate_session_id(val: Any) -> str:
-    if not isinstance(val, str) or not SESSION_ID_PATTERN.fullmatch(val):
-        raise ValueError("session_id must match ^[A-Za-z0-9_.-]{1,64}$")
+    if not _is_session_id(val):
+        raise ValueError("session_id must match ^[A-Za-z0-9_.-]{1,64}$ and not be only dots")
     return val
 
 
 def _safe_session_id(val: Any) -> str:
-    if isinstance(val, str) and SESSION_ID_PATTERN.fullmatch(val):
-        return val
-    return "invalid"
+    return val if _is_session_id(val) else "invalid"
 
 
 def _caller() -> auth.Principal | None:
@@ -237,7 +302,7 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
         logger.exception("MCP guard_get_budget_status budget tracker unavailable")
         return {"error": "Guard error. Failing closed."}
 
-    if not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id):
+    if not _is_session_id(session_id):
         try:
             await tracker.arecord(
                 LedgerEntry(
