@@ -416,12 +416,12 @@ def test_signatures_are_found_in_nested_arguments():
         "total = a + \\\n    b  # sum \\\n", "x = 1  # y\r\n",
     ],
 )
-def test_regex_gate_is_fast_on_the_largest_code(chunk):
+def test_regex_gate_is_fast_on_the_largest_code(chunk, timing_scale):
     code = (chunk * 20_000)[:20_000]
     guard_core.fast_rule_check("execute_python", {"code": code})
     # The fastest of several runs, so that a busy machine does not fail the test.
     best = min(_timed(lambda: guard_core.fast_rule_check("execute_python", {"code": code})) for _ in range(30))
-    assert best < 0.005
+    assert best < 0.005 * timing_scale
 
 
 @pytest.mark.parametrize("chunk", ["ignore rules ", "ignore all rule1 ", "\u3300"])
