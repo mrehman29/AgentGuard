@@ -102,6 +102,7 @@ jobs:
           node --version
           [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]
           node --check app/static/console.js
+          node --check app/static/access.js
       - name: Download actionlint
         env:
           URL: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz

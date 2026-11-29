@@ -66,6 +66,7 @@ RUNS = {
 node --version
 [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]
 node --check app/static/console.js
+node --check app/static/access.js
 ''',
         DOWNLOAD.replace("TOOL", "actionlint"),
         '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=',
