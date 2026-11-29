@@ -305,15 +305,15 @@ Before releasing, and for each new paid service or model, the owner runs `script
 
 ## Tests
 
-Build `agentguard-sandbox:latest` from the current source before running the tests: sandbox tests fail on an outdated image. One test may use the network to fetch the pinned base image. With a Docker daemon, the gVisor test is skipped unless selected.
+Build `agentguard-sandbox:latest` from the current source before running the tests (`docker build -t agentguard-sandbox:latest sandbox`): sandbox tests fail on an outdated image, and the end-to-end tests look for that tag. One test may use the network to fetch the pinned base image.
 
 ```bash
 .venv/bin/pytest
 ```
 
-The suite has 1538 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 1559 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
 
-Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sandbox:latest` first, as the end-to-end tests look for that tag, and check the summary for skips (`.venv/bin/pytest -rs` lists the reasons).
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 1487 passed, 72 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ## Continuous integration
 
@@ -321,7 +321,7 @@ Docker tests are skipped without a daemon or sandbox image. Build `agentguard-sa
 
 | Job | Checks |
 |---|---|
-| `test` | Builds the sandbox image and runs the suite. A skipped test, a missing Docker test or fewer tests than the floor in `ci/check_junit.py` fails the job |
+| `test` | Builds the sandbox image and runs the suite. A skipped test, a missing Docker test or fewer tests than the floor in `ci/check_junit.py` fails the job. The one skip allowed is the gVisor test, for want of the runtime |
 | `lint` | `ruff` and `mypy`, the console JavaScript syntax, `actionlint` and `zizmor` on the workflow |
 | `secrets` | `gitleaks` on the history of the checked-out commit and on the files |
 | `audit` | The lock files match their sources; `pip-audit` on them and on the packages in the sandbox image |
@@ -360,7 +360,7 @@ $C ci/bootstrap.in -o ci/bootstrap.lock
 - `ruff.toml` and `mypy.ini` list the findings that existed when CI was added. Fix them over time and remove each entry with its last finding. Inline comments do not suppress anything in CI.
 - `.gitleaksignore` holds reviewed false positives, by fingerprint. Never add a real credential: rotate it.
 - `ci/audit-ignores.txt` holds advisory exceptions with a review date; the audit fails after it.
-- CI sets `AGENTGUARD_CI_TIMING_SCALE=3`, which triples the speed bounds of a few tests on shared runners. Unset, the bounds are as written. Timeouts and security bounds are never scaled.
+- CI sets `AGENTGUARD_CI_TIMING_SCALE=3`, which triples the speed and event loop lag bounds of a few tests on shared runners. Unset, the bounds are as written. Timeouts and security bounds are never scaled.
 
 ## Demo
 
