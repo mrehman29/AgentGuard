@@ -2338,7 +2338,7 @@ AUTH_BLOCKING = (
 TRACKER_BLOCKING = (
     "_create_schema", "check_budget", "try_reserve", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "recent_local_entries",
-    "client_ids", "budget_refusal",
+    "client_ids", "budget_refusal", "audit_page",
 )
 
 
@@ -2386,6 +2386,7 @@ async def test_no_key_or_ledger_work_runs_on_the_event_loop(keys, model, monkeyp
                 client.get("/api/ledger/recent?client=bob", headers=admin),
                 client.get("/api/ledger/recent", headers=admin),
                 client.get("/api/clients", headers=admin),
+                client.get("/api/audit/export", headers=admin),
                 client.post("/api/budget/demo/reset", headers=admin),
                 client.post("/api/clients/alice/reset", headers=admin),
             ]
@@ -2408,14 +2409,14 @@ NO_STORE_PATHS = (
 
 @pytest.mark.parametrize("name", ["root", "alice"])
 def test_responses_for_one_identity_are_never_stored(web, keys, name):
-    for path in (*NO_STORE_PATHS, *(["/api/clients"] if name == "root" else [])):
+    for path in (*NO_STORE_PATHS, *(["/api/clients", "/api/audit/export"] if name == "root" else [])):
         response = web.get(path, headers=bearer(keys[name]))
         assert response.status_code == 200, path
         assert response.headers["cache-control"] == "no-store", path
 
 
 def test_responses_are_never_stored_in_disabled_mode(disabled, web):
-    for path in (*NO_STORE_PATHS, "/api/clients"):
+    for path in (*NO_STORE_PATHS, "/api/clients", "/api/audit/export"):
         assert web.get(path).headers["cache-control"] == "no-store", path
 
 

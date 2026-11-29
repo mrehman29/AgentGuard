@@ -1,7 +1,9 @@
 """AgentGuard web application and API (PLAN.md sections 2, 5, 9, C.1, C.2)."""
 
 import asyncio
+import json
 import logging
+from datetime import datetime
 import re
 import sys
 from collections.abc import AsyncIterator, Awaitable
@@ -23,7 +25,11 @@ from app.mcp_server import allows_host, allows_origin, mcp
 from core import audit, auth, budget_store
 from core.budget_store import only_dots, session_key, split_session_key
 from core.config import PROJECT_ROOT, get_settings
-from core.schemas import BudgetStatus, LedgerEntry, LedgerView, Outcome, RunEvent, error_block
+from core.schemas import (
+    BudgetStatus, LedgerEntry, LedgerView, Outcome, OwaspTag, RunEvent, Source, Stage,
+    error_block,
+)
+from core.storage import AUDIT_PAGE_LIMIT, AuditQuery
 from sandbox import PROVIDERS, get_sandbox_provider
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -632,6 +638,86 @@ async def get_recent_ledger(
     else:  # no filter would show everything
         raise _forbid(request, "client without a name")
     return auth.public_ledger(entries)
+
+
+
+_AUDIT_EXPORT_PARAMS = frozenset({
+    "client", "session_id", "request_id", "source", "outcome",
+    "stage", "tag", "model", "since", "until", "after", "limit", "include_input",
+})
+
+
+def _parse_zoned_param(value: str | None, name: str) -> float | None:
+    if value is None:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{name} must be an ISO-8601 time with a timezone.",
+        )
+    return moment.timestamp()
+
+
+@app.get("/api/audit/export")
+async def export_audit(
+    request: Request,
+    client: str | None = None,
+    session_id: str | None = None,
+    request_id: str | None = None,
+    source: Source | None = None,
+    outcome: Outcome | None = None,
+    stage: Stage | None = None,
+    tag: OwaspTag | None = None,
+    model: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=AUDIT_PAGE_LIMIT, ge=1, le=AUDIT_PAGE_LIMIT),
+    include_input: bool = Query(default=False),
+) -> Response:
+    """Admin-only filtered NDJSON export of the audit ledger."""
+    principal = _admin(request)
+    unknown = set(request.query_params) - _AUDIT_EXPORT_PARAMS
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown query parameter(s): {', '.join(sorted(unknown))}",
+        )
+    if session_id is not None and client is None:
+        raise HTTPException(status_code=422, detail="session_id requires client.")
+    since_ts = _parse_zoned_param(since, "since")
+    until_ts = _parse_zoned_param(until, "until")
+    query = AuditQuery(
+        client=client,
+        session_id=session_id,
+        request_id=request_id,
+        source=source,
+        outcome=outcome,
+        stage=stage.value if stage is not None else None,
+        tag=tag.value if tag is not None else None,
+        model=model,
+        since=since_ts,
+        until=until_ts,
+    )
+    tracker = budget_store.get_tracker()
+    page = await tracker.aaudit_page(query, after=after, limit=limit, include_input=include_input)
+    logger.info(
+        "audit export: admin=%s rows=%d include_input=%s",
+        principal.name, len(page.rows), include_input,
+    )
+    body = "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in page.rows)
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": 'attachment; filename="audit-export.ndjson"',
+    }
+    if page.next_after is not None:
+        headers["X-Next-After"] = str(page.next_after)
+    return Response(content=body, media_type="application/x-ndjson", headers=headers)
 
 
 @app.post("/api/run")

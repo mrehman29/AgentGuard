@@ -654,7 +654,7 @@ def public_ledger(entries: list[LedgerEntry]) -> list[LedgerView]:
 def _area(path: str) -> str:
     """A fixed label for logs: a request path can contain anything, even a key."""
     for area in (
-        "/mcp", "/api/run", "/api/budget", "/api/ledger", "/api/config", "/api/auth",
+        "/mcp", "/api/run", "/api/budget", "/api/ledger", "/api/audit", "/api/config", "/api/auth",
         "/api/clients", "/health",
     ):
         if path == area or path.startswith(area + "/"):

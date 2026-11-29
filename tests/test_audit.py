@@ -442,3 +442,325 @@ def test_entries_are_built_only_in_the_audit_module():
             ):
                 found.append(path.name)
     assert found == ["audit.py", "audit.py"]
+
+
+# --- remaining AC1/AC2/AC3/AC4 tests ---
+
+import asyncio
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_unbounded_input_logs_warning(monkeypatch, caplog):
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "0")
+    with caplog.at_level("WARNING"):
+        audit.warn_if_unbounded_input(get_settings())
+    assert "kept for ever" in caplog.text
+
+
+async def test_cancellation_stores_model_only_when_entered(env, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_generate(**kwargs):
+        entered.set()
+        await release.wait()
+        return reply()
+
+    client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=slow_generate))
+    )
+    monkeypatch.setattr(gemini, "_client", lambda api_key, base_url: client)
+
+    task = asyncio.create_task(guard_core.evaluate_action(*SAFE_CALL, "s"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [row] = rows(env)
+    assert row["model"] == "gemini/gemini-3.5-flash-lite"
+    assert row["stage"] == "OWASP_LLM"
+    assert json.loads(row["entry"])["outcome"] == "BLOCK error"
+
+
+async def test_agent_turn_budget_refusal_uses_decision_entry(env, monkeypatch):
+    from app import agent_loop
+
+    tracker = budget_store.get_tracker()
+    tracker.set_session_cap("s", 0.001)
+    # Screen passes with ALLOW; then spend everything before agent turn reserves.
+    async def allow_screen(*args, **kwargs):
+        tracker.set_session_cap("s", 0.0)
+        return guard_core.GuardEvaluation(
+            decision=guard_core.Decision.ALLOW, risk_score=0,
+            owasp_tag=guard_core.OwaspTag.SAFE, reason="ok",
+            stage=guard_core.Stage.OWASP_LLM, latency_ms=0, gates_passed=[], cost_gbp=0.0,
+        )
+
+    monkeypatch.setattr(guard_core, "evaluate_action", allow_screen)
+    events = [e async for e in agent_loop.run_agent_workflow("hello", session_id="s")]
+    run_id = events[0].run_id
+    [row] = rows(env)
+    assert row["request_id"] == run_id[4:]
+    assert row["stage"] == "BUDGET"
+    assert row["model"] is None
+    assert json.loads(row["entry"])["outcome"] == "BLOCK budget"
+
+
+async def test_mcp_budget_status_invalid_session_records_decision(env, monkeypatch):
+    from app import mcp_server
+
+    monkeypatch.setattr(auth, "_stdio", True)
+    res = await mcp_server.guard_get_budget_status("..")
+    assert res == {"error": "Invalid session_id", "session_id": "invalid"}
+    [row] = rows(env)
+    assert row["stage"] == "OWASP_LLM" and row["model"] is None
+    assert row["input_sha256"] == sha(
+        json.dumps({"tool_name": "guard_get_budget_status", "raw": ".."}, ensure_ascii=False)
+    )
+
+
+def test_ledger_recent_withholds_audit_and_stored_input_for_client(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "guard.db"))
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setattr(budget_store, "_tracker", None)
+
+    alice_key = auth.create_key("alice", role="client")
+    secret_marker = "SECRET-USER-PROMPT-XYZ"
+    tracker = budget_store.get_tracker()
+    tr = audit.trace("a" * 32, "execute_python", {"code": secret_marker}, store_input=True)
+    tr.model = "gemini/gemini-3.5-flash-lite"
+    guard = guard_core.GuardEvaluation(
+        decision=guard_core.Decision.BLOCK,
+        risk_score=90,
+        owasp_tag=guard_core.OwaspTag.LLM06,
+        reason="Budget: model blocked after a charge above its reservation; sensitive admin detail",
+        stage=guard_core.Stage.BUDGET,
+        latency_ms=1,
+        gates_passed=[],
+        cost_gbp=0.0,
+    )
+    tracker.record(
+        audit.decision_entry(tr, guard, session_id="alice:s1", source="web", label="screen")
+    )
+
+    with TestClient(app) as client:
+        resp = client.get("/api/ledger/recent", headers={"Authorization": f"Bearer {alice_key}"})
+    assert resp.status_code == 200
+    body_text = resp.text
+    assert secret_marker not in body_text
+    assert "request_id" not in body_text
+    assert "gemini-3.5-flash-lite" not in body_text
+    assert "sensitive admin detail" not in body_text
+    [item] = resp.json()
+    assert set(item) == {
+        "time", "source", "session_id", "label", "outcome", "cost_gbp", "estimated", "client"
+    }
+
+
+def _seed_export_db(db_path):
+    storage.prepare_database(db_path)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
+    records = [
+        # (created_at, client_id, stored_session, source, label, outcome, req_id, stage, risk, tag, reason, model, sha, inp, trunc)
+        (t0.timestamp(), "alice", "alice:s1", "web", "screen", "ALLOW", "r1" * 16, "OWASP_LLM", 5, "SAFE: Compliant Action", "ok", "gemini/m1", "h1", '{"a":1}', 0),
+        ((t0 + timedelta(seconds=10)).timestamp(), "bob", "bob:s2", "mcp", "check", "BLOCK regex", "r2" * 16, "REGEX", 100, "LLM06: Excessive Agency", "rm\x1b[31m\u202e", None, "h2", "raw-bob", 1),
+        ((t0 + timedelta(seconds=20)).timestamp(), None, "legacy:key", "web", "execute", "FLAG", "r3" * 16, "OWASP_LLM", 60, "LLM01: Prompt Injection", "sus", "openai/m2", "h3", None, 0),
+        ((t0 + timedelta(seconds=30)).timestamp(), None, "demo", "web", "reset", "OK", "r4" * 16, None, None, None, None, None, None, None, 0),
+    ]
+    for ts, cid, sess, src, lbl, out, rid, stg, rsk, tag, rsn, mdl, h, inp, trc in records:
+        entry_json = json.dumps({
+            "time": datetime.fromtimestamp(ts, UTC).isoformat(),
+            "source": src,
+            "session_id": sess,
+            "label": lbl,
+            "outcome": out,
+            "cost_gbp": 0.0,
+            "estimated": False,
+        })
+        conn.execute(
+            "INSERT INTO entries (entry, created_at, client_id, request_id, stage, risk_score,"
+            " owasp_tag, reason, model, input_sha256, screened_input, input_truncated)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (entry_json, ts, cid, rid, stg, rsk, tag, rsn, mdl, h, inp, trc),
+        )
+    conn.close()
+    return t0
+
+
+def test_audit_export_filters_and_auth(monkeypatch, tmp_path, caplog):
+    db_path = tmp_path / "guard.db"
+    t0 = _seed_export_db(db_path)
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setenv("SQLITE_DB_PATH", str(db_path))
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "0")
+    monkeypatch.setattr(budget_store, "_tracker", None)
+
+    admin_key = auth.create_key("root", role="admin")
+    client_key = auth.create_key("alice", role="client")
+
+    with TestClient(app) as client:
+        assert client.get("/api/audit/export").status_code == 401
+        assert client.get(
+            "/api/audit/export", headers={"Authorization": f"Bearer {client_key}"}
+        ).status_code == 403
+
+        # Unknown param, naive time, session_id without client -> 422
+        assert client.get(
+            "/api/audit/export?bogus=1", headers={"Authorization": f"Bearer {admin_key}"}
+        ).status_code == 422
+        assert client.get(
+            "/api/audit/export?since=2026-11-29T12:00:00",
+            headers={"Authorization": f"Bearer {admin_key}"},
+        ).status_code == 422
+        assert client.get(
+            "/api/audit/export?session_id=s1",
+            headers={"Authorization": f"Bearer {admin_key}"},
+        ).status_code == 422
+
+        # SQL metacharacters match nothing and change nothing
+        inj = client.get(
+            "/api/audit/export",
+            params={"client": "alice' OR '1'='1"},
+            headers={"Authorization": f"Bearer {admin_key}"},
+        )
+        assert inj.status_code == 200 and inj.text == ""
+
+        # Full export with include_input=1 works even when AUDIT_STORE_INPUT=0
+        with caplog.at_level("INFO"):
+            full = client.get(
+                "/api/audit/export?include_input=1",
+                headers={"Authorization": f"Bearer {admin_key}"},
+            )
+        assert full.status_code == 200
+        assert full.headers["cache-control"] == "no-store"
+        assert full.headers["x-content-type-options"] == "nosniff"
+        assert "attachment" in full.headers["content-disposition"]
+        assert "X-Next-After" not in full.headers
+        assert "admin=root rows=4 include_input=True" in caplog.text
+        exported = [json.loads(line) for line in full.text.splitlines()]
+        assert [r["client"] for r in exported] == ["alice", "bob", "local", "local"]
+        assert exported[2]["session_id"] == "legacy:key"  # v1-era key not split
+        assert exported[1]["input_text"] == "raw-bob" and exported[1]["input_truncated"] is True
+        # Control & bidi chars escaped on wire
+        assert "\\u001b" in full.text and "\\u202e" in full.text
+
+        # Individual filters & boundary times
+        r_local = client.get(
+            "/api/audit/export?client=local", headers={"Authorization": f"Bearer {admin_key}"}
+        )
+        assert len(r_local.text.splitlines()) == 2
+        r_sess = client.get(
+            "/api/audit/export?client=alice&session_id=s1",
+            headers={"Authorization": f"Bearer {admin_key}"},
+        )
+        assert len(r_sess.text.splitlines()) == 1
+        r_time = client.get(
+            "/api/audit/export",
+            params={
+                "since": (t0 + timedelta(seconds=10)).isoformat(),
+                "until": (t0 + timedelta(seconds=20)).isoformat(),
+            },
+            headers={"Authorization": f"Bearer {admin_key}"},
+        )
+        assert [json.loads(r_time.text)["request_id"]] == ["r2" * 16]
+
+        # Paging at limit=1
+        pages = []
+        after = 0
+        while True:
+            page = client.get(
+                f"/api/audit/export?after={after}&limit=1",
+                headers={"Authorization": f"Bearer {admin_key}"},
+            )
+            assert page.status_code == 200
+            for line in page.text.splitlines():
+                pages.append(json.loads(line))
+            if "X-Next-After" not in page.headers:
+                break
+            after = int(page.headers["X-Next-After"])
+        assert [r["id"] for r in pages] == [1, 2, 3, 4]
+        assert "input_text" not in pages[0]
+
+
+def test_sparse_filter_pages_over_10000_rows(tmp_path):
+    db_path = tmp_path / "sparse.db"
+    storage.prepare_database(db_path)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("BEGIN")
+    blank = json.dumps({
+        "time": "2026-11-29T12:00:00+00:00",
+        "source": "web", "session_id": "s", "label": "screen",
+        "outcome": "ALLOW", "cost_gbp": 0.0,
+    })
+    conn.executemany(
+        "INSERT INTO entries (entry, created_at, request_id) VALUES (?, 1.0, ?)",
+        [(blank, f"id{i}") for i in range(10_500)],
+    )
+    conn.execute(
+        "INSERT INTO entries (entry, created_at, request_id) VALUES (?, 1.0, 'needle')",
+        (blank,),
+    )
+    conn.execute("COMMIT")
+    found = []
+    after = 0
+    pages = 0
+    while True:
+        page = storage.audit_page(conn, storage.AuditQuery(request_id="needle"), after=after)
+        pages += 1
+        found.extend(page.rows)
+        if page.next_after is None:
+            break
+        after = page.next_after
+    conn.close()
+    assert pages == 2 and len(found) == 1 and found[0]["request_id"] == "needle"
+
+
+def test_cli_audit_export_matches_and_protects_output(tmp_path):
+    db_path = tmp_path / "guard.db"
+    _seed_export_db(db_path)
+    out = tmp_path / "export.ndjson"
+    res = subprocess.run(
+        [sys.executable, "-m", "core.storage", "audit-export", "--db", str(db_path),
+         "--client", "bob", "--include-input", "--out", str(out)],
+        capture_output=True, text=True, check=True,
+    )
+    assert "Exported 1" in res.stdout
+    assert (out.stat().st_mode & 0o777) == 0o600
+    assert json.loads(out.read_text())["input_text"] == "raw-bob"
+    # Refuses overwrite
+    again = subprocess.run(
+        [sys.executable, "-m", "core.storage", "audit-export", "--db", str(db_path), "--out", str(out)],
+        capture_output=True, text=True,
+    )
+    assert again.returncode == 1
+    # Refuses v3 ledger
+    v3_path = make_v3(tmp_path / "v3.db")
+    v3_res = subprocess.run(
+        [sys.executable, "-m", "core.storage", "audit-export", "--db", str(v3_path)],
+        capture_output=True, text=True,
+    )
+    assert v3_res.returncode == 1 and "schema version 4" in v3_res.stderr
+
+
+def test_source_has_no_unwanted_entry_mutations():
+    deletes = 0
+    updates = 0
+    for path in [*(ROOT / "core").glob("*.py"), *(ROOT / "app").glob("*.py")]:
+        text = path.read_text()
+        deletes += text.count("DELETE FROM entries")
+        updates += text.count("UPDATE entries")
+    assert deletes == 1 and updates == 1  # _prune and v1->v2 timestamp backfill only
