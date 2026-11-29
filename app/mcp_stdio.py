@@ -7,9 +7,14 @@ access to the code, settings and databases, so it is trusted. Its session ids
 belong to no client and have no client cap; session and global caps apply.
 """
 
+from collections.abc import AsyncIterator
 import logging
 from pathlib import Path
 import sys
+from typing import Any, BinaryIO
+
+import anyio
+from mcp.server.stdio import stdio_server
 
 # Ensure project root is on sys.path so app can be imported when run from any directory (C-15)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,8 +22,49 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.mcp_server import mcp
-from core import audit, auth, budget_store
+from core import audit, auth, budget_store, limits
 from core.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+class BoundedStdin:
+    """Async line reader capping each JSON-RPC line at max_bytes before decoding."""
+
+    def __init__(self, stream: BinaryIO, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+
+    def __aiter__(self) -> AsyncIterator[str]:
+        return self
+
+    async def __anext__(self) -> str:
+        raw = await anyio.to_thread.run_sync(self._stream.readline, self._max_bytes + 1)
+        if not raw:
+            raise StopAsyncIteration
+        if len(raw) > self._max_bytes:
+            logger.warning(
+                "Stdio MCP refused: request line exceeds MAX_REQUEST_BODY_BYTES (%d)",
+                self._max_bytes,
+            )
+            raise StopAsyncIteration
+        return raw.decode("utf-8", errors="replace")
+
+
+async def arun_stdio(
+    stdin_stream: BinaryIO | None = None,
+    stdout: Any = None,
+) -> None:
+    """Run the MCP stdio server with a bounded stdin line reader."""
+    settings = get_settings()
+    bounded_stdin: Any = BoundedStdin(stdin_stream or sys.stdin.buffer, settings.max_request_body_bytes)
+    async with stdio_server(stdin=bounded_stdin, stdout=stdout) as (read_stream, write_stream):
+        await mcp._mcp_server.run(
+            read_stream,
+            write_stream,
+            mcp._mcp_server.create_initialization_options(),
+        )
+
 
 if __name__ == "__main__":
     logging.basicConfig(
@@ -26,7 +72,9 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    audit.warn_if_unbounded_input(get_settings())
+    settings = get_settings()
+    audit.warn_if_unbounded_input(settings)
     budget_store.get_tracker()
+    limits.check_store_at_startup()
     auth.mark_stdio()
-    mcp.run(transport="stdio")
+    anyio.run(arun_stdio)

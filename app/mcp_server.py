@@ -3,9 +3,11 @@
 Exposes FastMCP tools for policy checking, sandboxed execution, and budget status.
 """
 
+import asyncio
 import json
 import logging
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,7 @@ import mcp as mcp_sdk
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from core import audit, auth, budget_store, guard_core
+from core import audit, auth, budget_store, guard_core, limits
 from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
 from core.config import ConfigError
@@ -189,6 +191,22 @@ def _unidentified() -> dict[str, Any]:
     return error_block("Authentication required.").model_dump()
 
 
+async def _check_stdio_rate_limit(principal: auth.Principal, tool: str) -> str | None:
+    """Enforce per-client rate limits on stdio MCP calls (HTTP MCP uses McpLimitMiddleware)."""
+    if not auth.is_stdio():
+        return None
+    key = limits.client_key(principal)
+    try:
+        decision = await limits.rate_limiter.acheck_and_consume(key)
+    except (sqlite3.Error, limits.LimitsStoreError):
+        logger.exception("MCP %s limits store unavailable", tool)
+        return "Guard error. Failing closed."
+    if not decision.allowed:
+        logger.warning("MCP %s refused: rate limit exceeded (client=%s)", tool, key)
+        return "Rate limit exceeded. Try again later."
+    return None
+
+
 def _validate_arg_str(val: str, name: str, max_len: int = 20_000) -> str:
     if not isinstance(val, str):
         raise TypeError(f"{name} must be text")
@@ -211,6 +229,8 @@ async def guard_check_action(
         return _unidentified()
     client = principal.namespace
     request_id = audit.new_request_id()
+    if refusal := await _check_stdio_rate_limit(principal, "guard_check_action"):
+        return _reply(error_block(refusal), request_id)
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -269,6 +289,8 @@ async def guard_execute_sandbox(
         return _unidentified()
     client = principal.namespace
     request_id = audit.new_request_id()
+    if refusal := await _check_stdio_rate_limit(principal, "guard_execute_sandbox"):
+        return _reply(error_block(refusal), request_id)
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -297,6 +319,19 @@ async def guard_execute_sandbox(
         await _record_refusal(tracker, tr, guard, session_key(client, session_id), "execute")
         return _reply(guard, request_id)
 
+    key = limits.client_key(principal)
+    try:
+        lease_id = await limits.run_limiter.aacquire(key)
+    except (sqlite3.Error, limits.LimitsStoreError):
+        logger.exception("MCP guard_execute_sandbox limits store unavailable")
+        return _reply(error_block("Guard error. Failing closed."), request_id)
+    if lease_id is None:
+        logger.warning(
+            "MCP guard_execute_sandbox refused: concurrent run limit exceeded (client=%s)",
+            key,
+        )
+        return _reply(error_block("Too many concurrent runs for this client."), request_id)
+
     try:
         result = await execute_guarded(
             intent="MCP sandbox execution",
@@ -312,6 +347,11 @@ async def guard_execute_sandbox(
     except Exception:
         logger.exception("MCP guard_execute_sandbox failed")
         return _reply(error_block("Guard error. Failing closed."), request_id)
+    finally:
+        try:
+            await asyncio.shield(limits.run_limiter.arelease(lease_id))
+        except Exception:
+            logger.exception("Failed to release MCP run lease %s", lease_id)
 
 
 @mcp.tool()
@@ -321,6 +361,8 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
     if principal is None:
         return {"error": "Authentication required."}
     client = principal.namespace
+    if refusal := await _check_stdio_rate_limit(principal, "guard_get_budget_status"):
+        return {"error": refusal}
     try:
         tracker = budget_store.get_tracker()
     except Exception:
