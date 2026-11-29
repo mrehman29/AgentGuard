@@ -174,20 +174,45 @@
       : `Your allowance ${leftOfCap(value)} left`;
   }
 
-  /* Never says which cap refused, and replaces the server's reason. */
-  const REFUSED = 'Budget cap: the call was not made';
-  const refusalReason = (budget) => `${REFUSED}. Available now ${available(budget)}.`;
+  // How the server starts the reason of a model-block refusal (core/budget_store.py).
+  const BLOCK_PREFIX = 'Budget: model blocked after a charge above its reservation';
+  const CAP_REASON = /^Budget cap: (?:the|this call could exceed the) (session|client|global) cap/;
 
+  /* Why the server refused: 'block', the cap that it names, or 'cap' when it names
+     none, as for a client when another caller's spend is the cause. Never a guess. */
+  function refusalCause(reason) {
+    if (reason.startsWith(BLOCK_PREFIX)) return 'block';
+    return CAP_REASON.exec(reason)?.[1] ?? 'cap';
+  }
+
+  const refusalReason = (reason, budget) => (refusalCause(reason) === 'block'
+    ? reason : `${reason} Available now ${available(budget)}.`);
+
+  /* breaker: the cause of the latest refusal, or null. Only an admin is sent the
+     names of blocked models. */
   function cardNote(breaker, budget) {
-    if (breaker) return { text: REFUSED, alert: true };
+    const blocked = (budget?.blocked_models ?? []).join(', ');
+    const named = blocked ? ` Blocked: ${blocked}.` : '';
+    const block = 'a model is blocked after a charge above its reservation.';
+    if (breaker === 'block') {
+      return {
+        text: `Circuit breaker open: ${block} Reset does not clear it.${named}`, alert: true };
+    }
+    if (breaker === 'cap') return { text: 'Budget cap: the call was not made', alert: true };
+    if (breaker) {
+      return { text: `Circuit breaker open: next call would exceed the ${breaker} cap`, alert: true };
+    }
     let text = 'Within budget';
     const state = allowance(budget).state;
     if (!budget) text = 'Loading budget…';
     else if (state === 'used') text = 'Budget cap: allowance used up';
-    else if (state === 'held') text = 'Waiting for running calls';
     else if (budget.is_exceeded) text = 'Budget cap reached';
+    else if (blocked) text = `A${block.slice(1)}${named}`;
+    else if (state === 'held') text = 'Waiting for running calls';
     return { text, alert: false };
   }
+
+  const breakerWord = (breaker) => (breaker === 'block' ? 'MODEL BLOCKED' : 'BREAKER OPEN');
 
   /* ---------- View selector and ledger ---------- */
 
@@ -328,11 +353,13 @@
 
   const AccessView = Object.freeze({
     ALL_CLIENTS,
+    BLOCK_PREFIX,
     SIGN_IN_MESSAGES,
     SIGN_OUT_FAILED,
     allowance,
     allowanceAnnouncement,
     available,
+    breakerWord,
     canResetClient,
     cardLine,
     cardNote,
@@ -354,6 +381,7 @@
     ledgerTitle,
     meter,
     money,
+    refusalCause,
     refusalReason,
     resetDone,
     resetFailed,

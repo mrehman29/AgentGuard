@@ -125,6 +125,7 @@ function load(routes) {
     intervals,
     page,
     open: () => root().childElementCount > 0,
+    run: (code) => vm.runInContext(code, context),
     // A timer cleared by an earlier one does not fire.
     tick: async () => {
       for (const handler of [...intervals]) if (intervals.has(handler)) await handler();
@@ -287,6 +288,49 @@ for (const [name, change] of [
     assert.equal(app.open(), false);
   });
 }
+
+/* ---------- Refusals (#38) ---------- */
+
+const guard = (reason) => ({
+  decision: 'BLOCK', risk_score: 100, owasp_tag: 'N/A', reason, stage: 'BUDGET', latency_ms: 1,
+  gates_passed: [], cost_gbp: 0 });
+
+async function refusedRun(who, reason, extra) {
+  const app = load(signedIn(who, {}));
+  await settle();
+  const status = { ...budget, client_id: who.name, ...extra };
+  app.run('state.run = { loop: false, totalSteps: 1, provider: "docker", ended: false };');
+  app.run(`handlers.step_finished(${JSON.stringify({ index: 0, result: {
+    intent: 'i', tool_name: 't', tool_args: {}, guard: guard(reason), sandbox: null,
+    budget: status } })});`);
+  return {
+    reason: app.byId('c2-reason').textContent,
+    note: app.byId('c4-note').textContent,
+    meter: app.byId('meter-text').textContent,
+  };
+}
+
+test('a refused run shows an admin the cause, and the blocked model', async () => {
+  const cap = 'Budget cap: the global cap is reached. Global cap reached: £0.10 of £0.50 is'
+    + ' estimated spend.';
+  const shown = await refusedRun(viewer('admin'), cap, {});
+  assert.equal(shown.reason, `${cap} Available now £0.05000.`);
+  assert.match(shown.note, /exceed the global cap$/);
+  const block = 'Budget: model blocked after a charge above its reservation (cost over by £0.01).'
+    + ' An operator must unblock it.';
+  const blocked = await refusedRun(viewer('admin'), block, { blocked_models: ['gemini/m'] });
+  assert.equal(blocked.reason, block);
+  assert.match(blocked.note, /Reset does not clear it\. Blocked: gemini\/m\.$/);
+  assert.match(blocked.meter, /^your demo · .* · MODEL BLOCKED$/);
+});
+
+test('a refused run adds nothing to what a client is sent', async () => {
+  const shown = await refusedRun(
+    viewer('client'), 'Budget cap: the call was not made.', { blocked_models: null });
+  assert.equal(shown.reason, 'Budget cap: the call was not made. Available now £0.05000.');
+  assert.equal(shown.note, 'Budget cap: the call was not made');
+  assert.match(shown.meter, /BREAKER OPEN$/);
+});
 
 test('sign-out: success gives the plain sign-in, failure stays signed in', async () => {
   const routes = signedIn(viewer('client'), { 'POST /api/auth/logout': reply(503, {}) });

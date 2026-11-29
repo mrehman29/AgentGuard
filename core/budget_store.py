@@ -14,6 +14,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -141,6 +142,27 @@ def _cap_refusal(position: "_Position", estimate: int | None) -> Refusal | None:
             " is estimated spend."
         )
     return Refusal(kind, message)
+
+
+# The refusals that hold nothing but the caller's own figures.
+_OWN_REFUSAL = re.compile(
+    r"Budget cap: (?:the call's largest cost is above any cap, so it was not made\."
+    r"|(?:the (?:session|client) cap is reached\."
+    r"|this call could exceed the (?:session|client) cap, so it was not made\.)"
+    r"(?: (?:Session|Client) cap(?: reached)?: £[0-9.]+ of £[0-9.]+ is estimated spend\.)?)"
+)
+
+
+def client_refusal(message: str) -> str:
+    """A budget refusal as a client may read it. Any message not known to hold only
+    the client's own figures is withheld: the global cap and what a block reports
+    come from other callers' spend.
+    """
+    if message.startswith(BLOCK_PREFIX):
+        return f"{BLOCK_PREFIX}. An operator must unblock it."
+    if _OWN_REFUSAL.fullmatch(message):
+        return message
+    return "Budget cap: the call was not made."
 
 
 def _block_if_over(

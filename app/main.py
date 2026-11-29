@@ -27,8 +27,6 @@ from core.config import PROJECT_ROOT, get_settings
 from core.schemas import BudgetStatus, LedgerEntry, LedgerView, Outcome, RunEvent
 from sandbox import PROVIDERS, get_sandbox_provider
 
-logger = logging.getLogger(__name__)
-
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
 DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -78,8 +76,7 @@ def _public_event(event: RunEvent, principal: auth.Principal) -> RunEvent:
     if event.budget is not None:
         changes["budget"] = auth.public_budget(event.budget, principal)
     if event.result is not None:
-        budget = auth.public_budget(event.result.budget, principal)
-        changes["result"] = event.result.model_copy(update={"budget": budget})
+        changes["result"] = auth.public_result(event.result, principal)
     return event.model_copy(update=changes) if changes else event
 
 

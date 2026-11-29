@@ -15,6 +15,7 @@ const budget = (spent = 0.038, reserved = 0, extra = {}) => ({
   client_spent_gbp: spent, client_reserved_gbp: reserved, client_cap_gbp: 0.1, ...extra,
 });
 const asClient = (value) => ({ ...value, global_spent_gbp: null, global_cap_gbp: null });
+const WITHHELD = 'Budget cap: the call was not made.';   // core/budget_store.py
 const state = (spent, reserved) => View.allowance(budget(spent, reserved)).state;
 
 test('unsafe requests send the CSRF token, or the console header without one', () => {
@@ -95,7 +96,7 @@ test('clients are shown no global figure anywhere', () => {
     View.headerDetail(client, value), View.cardLine(client, value),
     View.cardLine(client, null), View.headerDetail(client, null),
     View.identity(client, View.allowance(value)).text,
-    View.refusalReason(value), View.cardNote(true, value).text,
+    View.refusalReason(WITHHELD, value), View.cardNote('cap', value).text,
   ];
   for (const text of texts) assert.doesNotMatch(text, /global|£—\.|null|NaN/i, text);
   assert.equal(texts[0], 'Available now £0.05000');
@@ -114,22 +115,50 @@ test('admins and disabled mode see global figures and their own namespace', () =
   assert.equal(View.globalCap(0.1234), '£0.1234');
 });
 
-test('a budget refusal never names the cap', () => {
+test('a budget refusal names the cause that the server names, and no other', () => {
   const value = budget(0, 0, { remaining_gbp: 0.0008, is_exceeded: true });
-  assert.equal(View.refusalReason(value),
+  assert.equal(View.refusalCause(WITHHELD), 'cap');
+  assert.equal(View.refusalReason(WITHHELD, value),
     'Budget cap: the call was not made. Available now £0.00080.');
-  assert.deepEqual(View.cardNote(true, value),
+  assert.deepEqual(View.cardNote('cap', value),
     { text: 'Budget cap: the call was not made', alert: true });
+  for (const kind of ['session', 'client', 'global']) {
+    const reached = `Budget cap: the ${kind} cap is reached.`;
+    const passed = `Budget cap: this call could exceed the ${kind} cap, so it was not made.`;
+    for (const reason of [reached, passed]) {
+      assert.equal(View.refusalCause(reason), kind);
+      assert.equal(View.refusalReason(reason, value), `${reason} Available now £0.00080.`);
+    }
+    assert.deepEqual(View.cardNote(kind, value), {
+      text: `Circuit breaker open: next call would exceed the ${kind} cap`, alert: true });
+  }
+  const largest = "Budget cap: the call's largest cost is above any cap, so it was not made.";
+  assert.equal(View.refusalCause(largest), 'cap');
+  const block = `${View.BLOCK_PREFIX}. An operator must unblock it.`;
+  assert.equal(View.refusalCause(block), 'block');
+  assert.equal(View.refusalReason(block, value), block);   // an allowance does not help
+  assert.equal(View.breakerWord('block'), 'MODEL BLOCKED');
+  assert.equal(View.breakerWord('client'), 'BREAKER OPEN');
   assert.equal(View.available(budget(0, 0, { remaining_gbp: -0.1 })), '£0.00000');
 });
 
 test('card 4 note without a refusal', () => {
-  const note = (value) => View.cardNote(false, value).text;
+  const note = (value) => View.cardNote(null, value).text;
   assert.equal(note(null), 'Loading budget…');
   assert.equal(note(budget()), 'Within budget');
   assert.equal(note(budget(0.1)), 'Budget cap: allowance used up');
   assert.equal(note(budget(0.05, 0.05)), 'Waiting for running calls');
   assert.equal(note(budget(0, 0, { is_exceeded: true })), 'Budget cap reached');
+  const blocked = { blocked_models: ['gemini/one', 'openai/two'] };
+  const named = 'A model is blocked after a charge above its reservation.'
+    + ' Blocked: gemini/one, openai/two.';
+  assert.equal(note(budget(0, 0, blocked)), named);
+  assert.equal(note(budget(0.05, 0.05, blocked)), named);
+  assert.equal(note(budget(0, 0, { ...blocked, is_exceeded: true })), 'Budget cap reached');
+  assert.equal(note(budget(0.1, 0, blocked)), 'Budget cap: allowance used up');
+  for (const hidden of [null, undefined, []]) {
+    assert.equal(note(budget(0, 0, { blocked_models: hidden })), 'Within budget');
+  }
 });
 
 test('view options, ledger and reset rules', () => {

@@ -29,7 +29,7 @@ from starlette import testclient
 from app import agent_loop, mcp_server
 from app.main import _same_origin, app, lifespan
 from core import auth, budget_store, guard_core, pipeline
-from core.config import PROJECT_ROOT, ConfigError, get_settings
+from core.config import PROJECT_ROOT, ConfigError, get_settings, token_cost_gbp
 from core.providers import ModelReply, openai
 from core.schemas import (
     CommitCancelled,
@@ -78,17 +78,28 @@ def disabled(monkeypatch):
     monkeypatch.setenv("AUTH_MODE", "disabled")
 
 
+class Calls(list):
+    """What the model was asked, and the code the sandbox ran."""
+
+    def __init__(self):
+        super().__init__()
+        self.executed = []
+
+
 @pytest.fixture
 def model(monkeypatch):
     """Every model call answers ALLOW or plain text; every execution succeeds."""
-    calls = []
+    calls = Calls()
 
     class Model:
         def __init__(self, settings):
             pass
 
-        def classify_overhead_tokens(self, schema):
-            return 0
+        def classify_input_bound(self, system, payload, schema):
+            return 1000
+
+        def agent_input_bound(self, system, prompt, tools):
+            return 1000
 
         async def classify(self, system, payload, schema):
             calls.append(payload)
@@ -102,6 +113,7 @@ def model(monkeypatch):
         provider_name = "docker"
 
         async def execute(self, request):
+            calls.executed.append(request.code)
             return SandboxResult(
                 provider="docker", stdout="1\n", stderr="", truncated=False,
                 exit_code=0, duration_ms=1, timed_out=False,
@@ -2113,9 +2125,9 @@ AUTH_BLOCKING = (
     "_delete_session", "_active_keys",
 )
 TRACKER_BLOCKING = (
-    "_create_schema", "check_budget", "reserve", "commit", "release", "set_session_cap",
+    "_create_schema", "check_budget", "try_reserve", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "recent_local_entries",
-    "client_ids",
+    "client_ids", "budget_refusal",
 )
 
 
@@ -2154,6 +2166,10 @@ async def test_no_key_or_ledger_work_runs_on_the_event_loop(keys, model, monkeyp
                 client.post("/api/run", headers=csrf, json={"preset": "loop"}),
                 client.get("/api/budget/demo"),
                 client.get("/api/ledger/recent"),
+                client.post(
+                    "/api/run", headers=csrf,
+                    json={"prompt": "Add.", "session_id": "none", "budget_cap_gbp": 0},
+                ),
                 client.post("/api/auth/logout", headers=csrf),
                 client.get("/api/ledger/recent?client=local", headers=admin),
                 client.get("/api/ledger/recent?client=bob", headers=admin),
@@ -2170,3 +2186,313 @@ async def test_no_key_or_ledger_work_runs_on_the_event_loop(keys, model, monkeyp
             await call(bob, "guard_get_budget_status")
     assert on_loop == []
     assert called >= {*AUTH_BLOCKING, *TRACKER_BLOCKING} - {"release"}
+
+
+# --- spend accounting (#38) as each caller sees it ---
+
+BLOCK_USAGE = TokenUsage(prompt_tokens=80_000, candidates_tokens=100)
+WITHHELD = "Budget cap: the call was not made."
+BLOCKED = f"{budget_store.BLOCK_PREFIX}. An operator must unblock it."
+
+
+def classifier_rates() -> ModelRates:
+    settings = get_settings()
+    return settings.rates_for(settings.classifier)
+
+
+def block_model(session_id: str) -> str:
+    """A call of this session costs more than it reserved. Returns the model."""
+    tracker, rates = budget_store.get_tracker(), classifier_rates()
+    held = tracker.try_reserve(
+        session_id, 0.002, rates=rates, ttl_sec=60, input_tokens=2820, output_tokens=512
+    )
+    assert isinstance(held, str)
+    tracker.commit(held, BLOCK_USAGE)
+    return f"{rates.provider}/{rates.model}"
+
+
+def charge_estimated(session_id: str, amount: float) -> None:
+    tracker = budget_store.get_tracker()
+    held = tracker.reserve(session_id, amount, rates=RATES, ttl_sec=60)
+    assert held is not None
+    tracker.charge_estimated(held)
+
+
+def expire(session_id: str, amount: float) -> None:
+    """A reservation whose process died long ago."""
+    tracker = budget_store.get_tracker()
+    held = tracker.reserve(session_id, amount, rates=RATES, ttl_sec=60)
+    assert held is not None
+    with sqlite3.connect(os.environ["SQLITE_DB_PATH"]) as db:
+        db.execute("UPDATE reservations SET expires_at = ? WHERE id = ?", (time.time() - 1, held))
+    db.close()
+
+
+def guards_in(events) -> list[dict]:
+    return [e["result"]["guard"] for e in events if "result" in e]
+
+
+def test_a_client_learns_that_a_model_is_blocked_and_nothing_else(web, keys, model):
+    name = block_model("bob:secret-session")
+    asked = len(model)
+    events = run(web, keys["alice"])
+    [guard] = guards_in(events)
+    assert (guard["stage"], guard["decision"], guard["reason"]) == ("BUDGET", "BLOCK", BLOCKED)
+    for status in (*budgets_in(events), budget(web, keys["alice"])):
+        assert status["blocked_models"] is None and status["spent_gbp"] == 0
+    text = json.dumps(events) + json.dumps(ledger(web, keys["alice"]))
+    for hidden in (name, "gemini", "tokens by", "cost over", "bob", "secret"):
+        assert hidden not in text.replace(budget_store.BLOCK_PREFIX, ""), hidden
+    # An admin is told which model, and by how much.
+    events = run(web, keys["root"])
+    [guard] = guards_in(events)
+    assert guard["reason"].startswith(f"{budget_store.BLOCK_PREFIX} (input over the reserved 2820")
+    assert "cost over by £" in guard["reason"]
+    for status in (*budgets_in(events), budget(web, keys["root"], client="bob")):
+        assert status["blocked_models"] == [name]
+    assert len(model) == asked
+
+
+def test_a_client_is_not_told_what_it_would_pass_besides_its_own_caps(
+    web, keys, model, monkeypatch
+):
+    """The global cap is reached, or would be passed, by what others spent."""
+    charge_estimated("bob:b", 0.02)
+    for cap in ("0.02", "0.0201"):  # reached at the gate; passed by the reservation
+        monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", cap)
+        events = run(web, keys["alice"])
+        [guard] = guards_in(events)
+        assert (guard["stage"], guard["reason"]) == ("BUDGET", WITHHELD), cap
+        for status in budgets_in(events):
+            assert [status[name] for name in GLOBAL_FIELDS] == [None, None]
+            assert status["estimated_gbp"] == 0
+        text = json.dumps(events)
+        assert "0.02" not in text and "estimated spend" not in text
+        [guard] = guards_in(run(web, keys["root"]))
+        assert guard["reason"].startswith("Budget cap: ")
+        assert "Global cap" in guard["reason"]
+        assert f"£0.02 of £{cap} is estimated spend." in guard["reason"], cap
+
+
+def test_a_refused_agent_turn_is_also_withheld(web, keys, model, monkeypatch):
+    """The screen passes; the turn's larger reservation is what the cap refuses."""
+    monkeypatch.setenv("AGENT_MAX_OUTPUT_TOKENS", "4096")
+    settings = get_settings()
+    screen, turn = (
+        token_cost_gbp(settings.rates_for(m), 1000, m.max_output_tokens)
+        for m in (settings.classifier, settings.agent)
+    )
+    assert turn > screen
+    charge_estimated("bob:b", 0.02)
+    monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", f"{0.02 + (screen + turn) / 2:.9f}")
+    for name in ("alice", "root"):
+        events = run(web, keys[name])
+        guard = guards_in(events)[-1]
+        assert guards_in(events)[0]["decision"] == "ALLOW" and guard["stage"] == "BUDGET"
+        if name == "alice":
+            assert guard["reason"] == WITHHELD
+        else:
+            assert "Global cap: £0.02 of" in guard["reason"]
+
+
+def test_a_client_is_told_about_its_own_caps_and_estimates(web, keys, model, monkeypatch):
+    charge_estimated("alice:demo", 0.05)
+    [guard] = guards_in(run(web, keys["alice"]))
+    assert guard["reason"] == (
+        "Budget cap: the session cap is reached."
+        " Session cap reached: £0.05 of £0.05 is estimated spend."
+    )
+    status = budget(web, keys["alice"])
+    assert (status["estimated_gbp"], status["spent_gbp"]) == (0.05, 0.05)
+    monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.05")
+    [guard] = guards_in(run(web, keys["alice"], "other"))
+    assert guard["reason"] == (
+        "Budget cap: the client cap is reached."
+        " Client cap reached: £0.05 of £0.05 is estimated spend."
+    )
+
+
+def test_only_known_refusals_of_a_callers_own_caps_reach_a_client(keys, monkeypatch):
+    """Every message the ledger can make, and some it cannot."""
+    totals, position = budget_store._Totals, budget_store._Position
+    none = totals(0, 0, 0, (0, 0, 0))
+    checked = 0
+    for kind in ("session", "client", "global"):
+        for estimated in (0, 1, 1_700_800, 10**15):
+            for spent, estimate in ((10, None), (9, 5)):
+                full = {"session": none, "client": none, "ledger": none}
+                caps = {"session_cap": 10**9, "client_cap": 10**9, "global_cap": 10**9}
+                full["ledger" if kind == "global" else kind] = totals(
+                    spent, estimated, 0, (0, 0, 0)
+                )
+                caps[f"{kind}_cap"] = 10
+                refusal = budget_store._cap_refusal(position(**full, **caps), estimate)
+                assert refusal.kind == kind
+                shown = budget_store.client_refusal(refusal.message)
+                assert shown == (WITHHELD if kind == "global" else refusal.message)
+                checked += 1
+    assert checked == 24
+    tracker = budget_store.get_tracker()
+    largest = tracker.try_reserve("alice:a", 2e6, rates=RATES, ttl_sec=60)
+    assert budget_store.client_refusal(largest.message) == largest.message
+    for message in (
+        "Budget cap reached.", "", "Budget cap: the session cap is reached. Global: £1.",
+        "Budget cap: the session cap is reached. Global cap: £1.00 of £2.00 is estimated spend.",
+        "Budget cap: the session cap is reached.\nmore",
+    ):
+        assert budget_store.client_refusal(message) == WITHHELD
+
+
+async def test_mcp_results_withhold_the_same_from_a_client(keys, model, monkeypatch):
+    execute = ("guard_execute_sandbox", {"code": "print(1)"})
+    async with asyncio.timeout(60), lifespan(app):
+        name = block_model("bob:b")
+        async with mcp_over_http(keys["alice"]) as (alice, _, _):
+            check = await call(alice, "guard_check_action", **CODE)
+            result = await call(alice, execute[0], **execute[1])
+            status = await call(alice, "guard_get_budget_status")
+            assert check["reason"] == result["guard"]["reason"] == BLOCKED
+            assert result["budget"]["blocked_models"] is status["blocked_models"] is None
+            assert name not in json.dumps([check, result, status])
+        async with mcp_over_http(keys["root"]) as (root, _, _):
+            check = await call(root, "guard_check_action", **CODE)
+            result = await call(root, execute[0], **execute[1])
+            status = await call(root, "guard_get_budget_status")
+            assert "cost over by £" in check["reason"]
+            assert "cost over by £" in result["guard"]["reason"]
+            assert result["budget"]["blocked_models"] == status["blocked_models"] == [name]
+        rates = classifier_rates()
+        assert budget_store.get_tracker().unblock(rates.provider, rates.model) == 1
+        charge_estimated("bob:b", 0.02)
+        monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", "0.02")
+        async with mcp_over_http(keys["alice"]) as (alice, _, _):
+            check = await call(alice, "guard_check_action", **CODE)
+            result = await call(alice, execute[0], **execute[1])
+            assert check["reason"] == result["guard"]["reason"] == WITHHELD
+        async with mcp_over_http(keys["root"]) as (root, _, _):
+            check = await call(root, "guard_check_action", **CODE)
+            assert "£0.02 of £0.02 is estimated spend" in check["reason"]
+    assert model == [] and model.executed == []
+
+
+@pytest.mark.parametrize("over", ["http", "stdio"])
+async def test_local_callers_see_everything_over_mcp(disabled, model, monkeypatch, over):
+    monkeypatch.setattr(auth, "is_stdio", lambda: True)
+    async with asyncio.timeout(60), lifespan(app):
+        name = block_model("bob:b")
+        if over == "http":
+            async with mcp_over_http("unused") as (session, _, _):
+                check = await call(session, "guard_check_action", **CODE)
+                status = await call(session, "guard_get_budget_status")
+        else:
+            check = await mcp_server.guard_check_action(**CODE)
+            status = await mcp_server.guard_get_budget_status()
+    assert "cost over by £" in check["reason"]
+    assert status["blocked_models"] == [name]
+    assert status["global_cap_gbp"] == 0.50 and status["global_spent_gbp"] > 0
+    assert status["client_id"] is None
+
+
+def test_disabled_mode_shows_causes_and_blocks_over_the_api(disabled, web, model):
+    name = block_model("demo")
+    response = web.post("/api/run", headers=XRW, json={"prompt": "Add."})
+    [guard] = guards_in([json.loads(line) for line in response.text.splitlines()])
+    assert "cost over by £" in guard["reason"]
+    assert web.get("/api/budget/demo").json()["blocked_models"] == [name]
+
+
+def test_neither_reset_clears_a_block(web, keys, model):
+    name = block_model("alice:demo")
+    admin = writes(keys["root"])
+    assert web.post("/api/budget/demo/reset", headers=admin).json()["blocked_models"] == [name]
+    assert web.post("/api/clients/alice/reset", headers=admin).status_code == 200
+    after = budget(web, keys["alice"])
+    assert (after["spent_gbp"], after["client_spent_gbp"], after["is_exceeded"]) == (0, 0, False)
+    assert guards_in(run(web, keys["alice"]))[0]["reason"] == BLOCKED
+    assert budget(web, keys["root"])["blocked_models"] == [name]
+    rates = classifier_rates()
+    assert budget_store.get_tracker().unblock(rates.provider, rates.model) == 1
+    assert guards_in(run(web, keys["alice"]))[0]["decision"] == "ALLOW"
+
+
+def test_a_clients_allowance_counts_expired_and_estimated_spend_until_written_off(
+    web, keys, model
+):
+    charge_estimated("alice:one", 0.0100000001)  # rounded up to a whole nano-pound
+    expire("alice:two", 0.02)
+    cost = spend("alice:two")
+    charge_estimated("bob:b", 0.005)
+    one, two = (budget(web, keys["alice"], s) for s in ("one", "two"))
+    assert (one["spent_gbp"], one["estimated_gbp"]) == (0.010000001, 0.010000001)
+    assert two["estimated_gbp"] == 0.02
+    assert two["spent_gbp"] == pytest.approx(0.02 + cost, abs=1e-12)
+    total = one["client_spent_gbp"]
+    assert total == two["client_spent_gbp"] == pytest.approx(0.030000001 + cost, abs=1e-12)
+    assert one["client_reserved_gbp"] == 0  # expired: spent, no longer reserved
+    assert one["remaining_gbp"] == pytest.approx(0.05 - 0.010000001, abs=1e-12)
+    whole = budget(web, keys["root"], client="alice")["global_spent_gbp"]
+    # The operator's act: no route does this.
+    written = budget_store.get_tracker().write_off_estimated(apply=True)
+    assert written
+    after = budget(web, keys["alice"], "two")
+    assert after["estimated_gbp"] == 0 and after["client_spent_gbp"] == cost
+    assert budget(web, keys["bob"], "b")["client_spent_gbp"] == 0
+    assert budget(web, keys["root"])["global_spent_gbp"] == pytest.approx(
+        whole - 0.035000001, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize("how", ["client", "session"])
+def test_a_reset_clears_expired_and_estimated_spend_but_not_live_or_global(
+    web, keys, model, how
+):
+    owner = "alice" if how == "client" else "root"
+    charge_estimated(f"{owner}:demo", 0.01)
+    expire(f"{owner}:demo", 0.02)
+    tracker = budget_store.get_tracker()
+    live = tracker.reserve(f"{owner}:demo", 0.004, rates=RATES, ttl_sec=60)
+    expire("bob:demo", 0.003)
+    whole = budget(web, keys["root"], client=owner)["global_spent_gbp"]
+    path = "/api/clients/alice/reset" if how == "client" else "/api/budget/demo/reset"
+    assert web.post(path, headers=writes(keys["root"])).status_code == 200
+    after = budget(web, keys["root"], client=owner)
+    assert (after["spent_gbp"], after["estimated_gbp"], after["client_spent_gbp"]) == (0, 0, 0)
+    assert after["reserved_gbp"] == after["client_reserved_gbp"] == 0.004
+    assert after["global_spent_gbp"] == whole == 0.033
+    assert budget(web, keys["bob"])["client_spent_gbp"] == 0.003
+    tracker.charge_estimated(live)  # a call in flight is charged when it ends
+    assert budget(web, keys["root"], client=owner)["client_spent_gbp"] == 0.004
+
+
+def test_the_client_cap_is_exact_in_nano_pounds(keys, monkeypatch):
+    monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.03")
+    tracker = budget_store.get_tracker()
+    # 0.01 three times is not 0.03 in floats.
+    held = [tracker.reserve(f"alice:s{n}", 0.01, rates=RATES, ttl_sec=60) for n in range(3)]
+    assert None not in held
+    refused = tracker.try_reserve("alice:s4", 1e-9, rates=RATES, ttl_sec=60)
+    assert refused.kind == "client"
+    assert isinstance(tracker.try_reserve("bob:s4", 1e-9, rates=RATES, ttl_sec=60), str)
+    for reservation in held:
+        tracker.charge_estimated(reservation)
+    status = tracker.check_budget("alice:s5")
+    assert (status.client_spent_gbp, status.remaining_gbp, status.is_exceeded) == (0.03, 0, True)
+
+
+async def test_client_lists_include_clients_with_only_expired_or_written_off_spend(keys):
+    tracker = budget_store.get_tracker()
+    expire("carol:a", 0.001)
+    charge_estimated("dave:a", 0.001)
+    assert tracker.write_off_estimated(apply=True)
+    await tracker.arecord(entry("erin:a"))
+    await tracker.arecord(entry("local-session"))
+    assert await tracker.aclient_ids() == ["carol", "dave", "erin"]
+    assert [e.session_id for e in await tracker.arecent_local_entries()] == ["local-session"]
+
+
+def test_a_client_sees_which_of_its_own_charges_were_estimates(web, keys, model):
+    tracker = budget_store.get_tracker()
+    for owner in ("alice", "bob"):
+        tracker.record(entry(f"{owner}:demo").model_copy(update={"estimated": True}))
+    [mine] = ledger(web, keys["alice"])
+    assert (mine["client"], mine["estimated"]) == ("alice", True)

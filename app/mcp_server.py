@@ -217,7 +217,7 @@ async def guard_check_action(
             label="check",
             record=True,
         )
-        return eval_result.model_dump()
+        return auth.public_guard(eval_result, principal).model_dump()
     except Exception as exc:
         logger.exception("MCP guard_check_action failed")
         try:
@@ -282,8 +282,7 @@ async def guard_execute_sandbox(
             source="mcp",
             label="execute",
         )
-        budget = auth.public_budget(result.budget, principal)
-        return result.model_copy(update={"budget": budget}).model_dump()
+        return auth.public_result(result, principal).model_dump()
     except Exception:
         logger.exception("MCP guard_execute_sandbox failed")
         return error_block("Guard error. Failing closed.").model_dump()

@@ -13,8 +13,6 @@ const HOME_SESSION = 'demo';
 const PROVIDER_NAMES = { docker: 'Docker', cloudrun: 'Cloud Run' };
 const GATES = { budget: 'BUDGET', regex: 'REGEX', owasp: 'OWASP_LLM' };
 const CHIP_NAMES = { budget: 'Budget', regex: 'Regex', owasp: 'OWASP', sandbox: 'Sandbox' };
-// How the server starts the reason of a model-block refusal (core/budget_store.py).
-const BLOCK_PREFIX = 'Budget: model blocked after a charge above its reservation';
 
 const TEXT = {
   idleIntent: 'No request yet.',
@@ -49,7 +47,7 @@ function newState(viewer) {
     running: false,
     resetting: false,
     hasRun: false,           // a web request is on screen
-    breaker: false,          // the latest step was refused on budget
+    breaker: null,           // why the latest step was refused on budget: View.refusalCause
     budget: null,            // of the session on screen
     ownBudget: null,         // the latest own budget: carries the allowance
     allowanceState: 'unknown',
@@ -219,10 +217,10 @@ function renderBudget() {
   const { breaker, viewer } = state;
   const name = View.headerSession(viewer, state.session);
 
-  $('meter').classList.toggle('breaker', breaker);
+  $('meter').classList.toggle('breaker', breaker !== null);
   $('meter-text').textContent = budget
     ? `${name} · ${money(budget.spent_gbp)} / ${money(budget.cap_gbp)}`
-      + (breaker ? ' · BREAKER OPEN' : '')
+      + (breaker ? ` · ${View.breakerWord(breaker)}` : '')
     : `${name} · loading budget…`;
 
   const bar = $('meter-bar');
@@ -231,8 +229,9 @@ function renderBudget() {
     : spent > 0 ? 100 : 0;
   bar.style.width = `${Math.min(percent, 100)}%`;
   bar.style.minWidth = spent > 0 ? '6px' : '0';
-  bar.classList.toggle('red', breaker);
-  bar.classList.toggle('amber', !breaker && percent >= 15);
+  // The bar is the session's: any other cause turns only the text red.
+  bar.classList.toggle('red', breaker === 'session');
+  bar.classList.toggle('amber', breaker !== 'session' && percent >= 15);
 
   $('meter-detail').textContent = View.headerDetail(viewer, budget);
   $('c4-line').textContent = View.cardLine(viewer, budget);
@@ -412,7 +411,7 @@ function showGuard(guard, sandbox, sandboxPending, budget) {
     : `Risk ${guard.risk_score} / 100 · ${latency}`;
   const kind = decision === 'ALLOW' ? 'allow' : decision === 'FLAG' ? 'flag' : 'block';
   const refused = decision !== 'ALLOW' && guard.stage === 'BUDGET';
-  const reason = refused ? View.refusalReason(budget) : guard.reason;
+  const reason = refused ? View.refusalReason(guard.reason, budget) : guard.reason;
   setVerdict(kind, decision, guard.owasp_tag, risk, reason);
 
   const passed = guard.gates_passed ?? [];
@@ -562,7 +561,7 @@ function clearCards(intent = TEXT.idleIntent, reason = TEXT.idleReason) {
 
 function showFailure(detail) {
   state.pendingRow = { session: state.session, failed: true };
-  state.breaker = false;
+  state.breaker = null;
   clearCards('The request did not complete.');
   setVerdict('failed', 'FAILED', 'Request failed', detail, TEXT.failedReason);
   renderBudget();
@@ -621,7 +620,7 @@ const handlers = {
     // The prompt screen passed: the agent turn and its tool are still to come.
     const pending = event.index === 0 && guard.decision === 'ALLOW'
       && result.tool_name === 'agent_prompt';
-    state.breaker = guard.stage === 'BUDGET';
+    state.breaker = guard.stage === 'BUDGET' ? View.refusalCause(guard.reason) : null;
     state.pendingRow = null;
 
     showAction(result.tool_name, result.intent, result.tool_args);
@@ -712,7 +711,7 @@ async function startRun() {
   mine.running = true;
   mine.hasRun = true;
   mine.session = HOME_SESSION;   // only run_started moves away from it
-  mine.breaker = false;
+  mine.breaker = null;
   mine.budgetVersion += 1;
   mine.pendingRow = null;
   mine.run = { loop: false, totalSteps: 1, provider: selectedProvider(), ended: false };
@@ -763,7 +762,7 @@ async function resetSession() {
   try {
     await getJson(`/api/budget/${encodeURIComponent(session)}/reset`, { method: 'POST' });
     mine.session = HOME_SESSION;
-    mine.breaker = false;
+    mine.breaker = null;
     mine.budget = null;
     mine.budgetVersion += 1;
     mine.presetId = null;
@@ -992,7 +991,7 @@ async function resetClient(name) {
     mine.viewOld = !ok;
   }
   if (ok && name === mine.viewer.name) {
-    mine.breaker = false;
+    mine.breaker = null;
     mine.budget = null;
     mine.ownBudget = null;
     mine.budgetVersion += 1;

@@ -122,7 +122,8 @@ class BudgetStatus(Frozen):
     client_reserved_gbp: float | None = None
     client_cap_gbp: float | None = None
     estimated_gbp: float = 0.0  # the part of spent_gbp that is estimated
-    blocked_models: list[str] = Field(default_factory=list)  # as provider/model
+    # As provider/model. None where the caller may not see them, as above.
+    blocked_models: list[str] | None = Field(default_factory=list)
 
 
 class CommitResult(Frozen):

@@ -76,6 +76,8 @@ A name is `a-z`, `0-9`, `_`, `.` or `-`, up to 32 characters; `local` and `inval
 | Run actions, MCP tools | Yes | Yes |
 | See budgets and ledger entries | Its own | All |
 | See global spend and the global cap | No (`null`) | Yes |
+| See which models are blocked, and why | Only that one is | Yes |
+| Read why a call was refused on budget | Its own session and client caps | Every cause and figure |
 | Reset a session | No | Its own sessions |
 | Reset a client's allowance, list clients | No | Yes |
 
@@ -111,7 +113,7 @@ Paste a key and choose **Sign in**. The page sends it once and keeps a temporary
 - **An administrator** also has **Reset session** (one of their own sessions), a **View** selector and **Reset client…**. The selector changes only the ledger shown, the allowance beside it and which client **Reset client…** acts on. The header meter, card 4, **Run through AgentGuard** and **Reset session** always act on the administrator's own sessions. `local` can be viewed, not reset.
 - **With `AUTH_MODE=disabled`** there is no sign-in. A permanent banner says that anyone on the computer is administrator.
 
-A call refused for budget reads "Budget cap: the call was not made", without naming the cap. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
+A call refused for budget names the session, client or global cap, and how much of it is estimated spend. A client is told this only of its own session and client caps: when the global cap refuses, it reads "Budget cap: the call was not made". A blocked model is shown as **MODEL BLOCKED**, with the excess and the model's name for administrators only. REST, run events and MCP results follow the same rules. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
 
 The wide layout needs a viewport of at least 1900x1060: present in full screen (F11). A smaller one gets the compact layout stretched to fit.
 

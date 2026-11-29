@@ -36,9 +36,16 @@ from mcp.server.auth.provider import AccessToken
 from starlette._utils import get_route_path  # the path the router matches
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from core.budget_store import only_dots, split_session_key
+from core.budget_store import client_refusal, only_dots, split_session_key
 from core.config import get_settings
-from core.schemas import BudgetStatus, LedgerEntry, LedgerView
+from core.schemas import (
+    BudgetStatus,
+    GuardEvaluation,
+    LedgerEntry,
+    LedgerView,
+    PipelineStepResult,
+    Stage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -563,11 +570,29 @@ async def check_store_at_startup() -> None:
 
 
 def public_budget(status: BudgetStatus, principal: Principal) -> BudgetStatus:
-    """A budget as the caller may see it: bare session id, global figures for admins."""
+    """A budget as the caller may see it: bare session id; global figures and model
+    blocks, which any caller's calls can cause, for admins.
+    """
     changes: dict[str, Any] = {"session_id": split_session_key(status.session_id)[1]}
     if not principal.is_admin:
-        changes.update(global_spent_gbp=None, global_cap_gbp=None)
+        changes.update(global_spent_gbp=None, global_cap_gbp=None, blocked_models=None)
     return status.model_copy(update=changes)
+
+
+def public_guard(guard: GuardEvaluation, principal: Principal) -> GuardEvaluation:
+    """A verdict as the caller may see it: a client's budget refusals are its own."""
+    if principal.is_admin or guard.stage is not Stage.BUDGET:
+        return guard
+    return guard.model_copy(update={"reason": client_refusal(guard.reason)})
+
+
+def public_result(result: PipelineStepResult, principal: Principal) -> PipelineStepResult:
+    return result.model_copy(
+        update={
+            "guard": public_guard(result.guard, principal),
+            "budget": public_budget(result.budget, principal),
+        }
+    )
 
 
 def public_ledger(entries: list[LedgerEntry]) -> list[LedgerView]:
