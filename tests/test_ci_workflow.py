@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tomllib
+from contextlib import closing
 from datetime import date
 from pathlib import Path, PurePosixPath
 
@@ -507,10 +509,16 @@ def test_secret_scan_settings():
     # Fails when anything in the file changes, an added allowlist included: review it.
     digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     assert digest == GITLEAKS_CONFIG_SHA256
+    # The copied rules carry the licence of gitleaks.
+    header = (ROOT / "ci" / "gitleaks.toml").read_text(encoding="utf-8").split("\ntitle =")[0]
+    for text in ("Copyright (c) 2019 Zachary Rice", "Permission is hereby granted, free of charge",
+                 "The above copyright notice and this permission notice shall be included in all",
+                 'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND'):  # fmt: skip
+        assert text in header
     script = (ROOT / "ci" / "scan_secrets.sh").read_text(encoding="utf-8")
-    assert '\nlog_opts="--full-history --diff-merges=remerge HEAD"\n' in script
+    assert '\nlog_opts="--full-history --text --diff-merges=remerge HEAD"\n' in script
     for flag in (
-        "--config ci/gitleaks.toml", "--gitleaks-ignore-path .gitleaksignore", "--ignore-gitleaks-allow", "--redact",
+        '--config "$config"', "--gitleaks-ignore-path .gitleaksignore", "--ignore-gitleaks-allow", "--redact",
     ):  # fmt: skip
         assert flag in script
     explained = False
@@ -538,7 +546,8 @@ GOOD_LOG = "INF 5 commits scanned.\nINF scanned ~100 bytes (100 B) in 1ms\nINF n
 )
 def test_the_secret_scan_fails_closed(tmp_path, output, status, passes):
     (tmp_path / "ci").mkdir()
-    shutil.copy(ROOT / "ci" / "scan_secrets.sh", tmp_path / "ci")
+    for name in ("scan_secrets.sh", "gitleaks.toml"):
+        shutil.copy(ROOT / "ci" / name, tmp_path / "ci")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
            "-c", "core.hooksPath=/dev/null"]  # fmt: skip
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"]):
@@ -548,6 +557,65 @@ def test_the_secret_scan_fails_closed(tmp_path, output, status, passes):
     fake.chmod(0o755)
     done = bash('bash ci/scan_secrets.sh "$FAKE"', cwd=tmp_path, FAKE=str(fake))
     assert (done.returncode == 0) is passes, done.stderr
+
+
+# Stands in for gitleaks where these tests need it: it reads the history as git prints it
+# for the given options, skips binary files on disk and the file it is configured with.
+FAKE_GITLEAKS = r"""#!/usr/bin/env bash
+mode=$1
+for arg; do case $arg in --log-opts=*) options=${arg#--log-opts=};; esac; done
+while [ "$1" != --config ]; do shift; done
+[ -s "$2" ] || exit 2
+echo "$2" >>"$SEEN"
+IGNORED=
+if [ "$(realpath "$2")" = "$PWD/ci/gitleaks.toml" ]; then IGNORED=ci/gitleaks.toml; fi
+if [ "$mode" = git ]; then
+  git log -p -U0 $options -- . ${IGNORED:+":(exclude)$IGNORED"} >"$SEEN.text"
+else
+  grep -rIh --exclude-dir=.git --exclude="${IGNORED##*/}" PLANTED . >"$SEEN.text"
+fi
+if grep -qa PLANTED-TOKEN "$SEEN.text"; then exit 1; fi
+printf 'INF 1 commits scanned.\nINF scanned ~100 bytes\n'
+"""
+
+
+@pytest.mark.parametrize("case", ["clean", "text", "nul", "sqlite", "sqlite-removed", "config"])
+def test_the_secret_scan_reads_binary_files_and_its_own_config(tmp_path, case):
+    work, temp = tmp_path / "work", tmp_path / "temp"
+    (work / "ci").mkdir(parents=True)
+    temp.mkdir()
+    for name in ("scan_secrets.sh", "gitleaks.toml"):
+        shutil.copy(ROOT / "ci" / name, work / "ci")
+    if case == "text":
+        (work / "a.py").write_text("PLANTED-TOKEN\n")
+    elif case == "nul":
+        (work / "a.zip").write_bytes(b"x\0\nPLANTED-TOKEN\n")
+    elif case.startswith("sqlite"):
+        with closing(sqlite3.connect(work / "state.db")) as db:
+            db.execute("CREATE TABLE t (x)")
+            db.execute("INSERT INTO t VALUES ('PLANTED-TOKEN')")
+            db.commit()
+        assert b"\0" in (work / "state.db").read_bytes()
+    elif case == "config":
+        with (work / "ci" / "gitleaks.toml").open("a") as config:
+            config.write("# PLANTED-TOKEN\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+           "-c", "core.hooksPath=/dev/null"]  # fmt: skip
+    commands = [["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"]]
+    if case == "sqlite-removed":
+        commands += [["rm", "-q", "state.db"], ["commit", "-qm", "two"]]
+    for command in commands:
+        subprocess.run([*git, *command], cwd=work, check=True, capture_output=True, timeout=30)
+    fake = tmp_path / "gitleaks"
+    fake.write_text(FAKE_GITLEAKS)
+    fake.chmod(0o755)
+    seen = tmp_path / "seen"
+    done = bash('bash ci/scan_secrets.sh "$FAKE"', cwd=work, FAKE=str(fake), SEEN=str(seen), TMPDIR=str(temp))
+    assert (done.returncode == 0) is (case == "clean"), done.stdout + done.stderr
+    # A copy outside the checkout, and nothing is left of it.
+    used = seen.read_text().splitlines()
+    assert used and all(Path(config).is_relative_to(temp) for config in used)
+    assert list(temp.iterdir()) == []
 
 
 # --- the lock check ---

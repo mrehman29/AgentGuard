@@ -9,9 +9,15 @@ set -euo pipefail
 
 gitleaks=$(realpath "$1")
 cd "$(dirname "$0")/.."
-log=$(mktemp)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+log="$work/log"
+# gitleaks does not scan the file it is configured with, so use a copy outside the checkout.
+config="$work/gitleaks.toml"
+cp ci/gitleaks.toml "$config"
+# text also shows files that git takes for binary, such as databases.
 # remerge shows what a merge commit changed beyond git's automatic merge (git 2.36+).
-log_opts="--full-history --diff-merges=remerge HEAD"
+log_opts="--full-history --text --diff-merges=remerge HEAD"
 
 git --version
 if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
@@ -25,7 +31,7 @@ git log -p -U0 $log_opts >/dev/null
 scan() { # description, pattern that proves something was scanned, gitleaks arguments
     local what=$1 proof=$2 status=0
     shift 2
-    "$gitleaks" "$@" --config ci/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+    "$gitleaks" "$@" --config "$config" --gitleaks-ignore-path .gitleaksignore \
         --ignore-gitleaks-allow --redact --no-banner --no-color >"$log" 2>&1 || status=$?
     cat "$log"
     if [ "$status" -ne 0 ]; then

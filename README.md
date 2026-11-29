@@ -323,7 +323,7 @@ With a Docker daemon and the image, one test is skipped: the gVisor test, unless
 |---|---|
 | `test` | Builds the sandbox image and runs the suite. A skipped test, a missing Docker test or fewer tests than the floor in `ci/check_junit.py` fails the job. The one skip allowed is the gVisor test, for want of the runtime. Rejected tests are also listed as error annotations, readable without signing in |
 | `lint` | `ruff` and `mypy`, the console JavaScript syntax, `actionlint` and `zizmor` on the workflow |
-| `secrets` | `gitleaks` on the history of the checked-out commit and on the files, with its default rules and no path exempt (`ci/gitleaks.toml`) |
+| `secrets` | `gitleaks` on the history of the checked-out commit and on the files, with its default rules and no path exempt (`ci/gitleaks.toml`). Files that git takes for binary are read as text; compressed archives and UTF-16 text are not scanned |
 | `audit` | The lock files match their sources; `pip-audit` on them and on the packages in the sandbox image |
 | `ci-ok` | Succeeds only if the four jobs above did |
 
