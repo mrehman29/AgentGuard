@@ -96,7 +96,11 @@ def describe(element: ElementTree.Element) -> str:
     """The message pytest recorded, and the last file and line of its details."""
     message = element.get("message") or ""
     places = re.findall(r"^([\w./-]+\.py:\d+)", element.text or "", re.MULTILINE)
-    return f"{message}\nat {places[-1]}" if places else message
+    if not places:
+        return message
+    # A skip gives the whole path; keep it from the directory of the project.
+    place = re.sub(r"^.*/(?=(?:app|ci|core|sandbox|tests)/)", "", places[-1])
+    return f"{message}\nat {place}"
 
 
 def problems(report: str, floor: int = FLOOR, required: tuple[str, ...] = REQUIRED) -> list[str]:

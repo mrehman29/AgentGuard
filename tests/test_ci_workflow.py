@@ -721,6 +721,12 @@ def test_each_rejected_test_is_annotated(tmp_path, capsys, monkeypatch, tag, kin
     assert lines == [f"::error::{kind} tests.a one[x]: assert 5 == 3%0Aat tests/test_a.py:12"]
 
 
+def test_a_whole_path_is_shortened_to_the_project(tmp_path, capsys, monkeypatch):
+    skip = '<skipped type="pytest.skip" message="no daemon">/home/x/work/r/r/tests/test_a.py:7: no daemon</skipped>'
+    path = report(tmp_path, complete(("tests.a", "one", skip)), (1, 0, 0))
+    assert annotated(capsys, monkeypatch, path)[1] == ["::error::skipped tests.a one: no daemon%0Aat tests/test_a.py:7"]
+
+
 def test_the_allowed_skip_is_not_annotated(tmp_path, capsys, monkeypatch):
     path = report(tmp_path, complete(skipped(GVISOR, GVISOR_REASON)), (1, 0, 0))
     assert annotated(capsys, monkeypatch, path, "success") == (0, [])
