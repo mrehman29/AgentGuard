@@ -1,0 +1,167 @@
+"""The audit trail of guard decisions (#42).
+
+A decision is any ALLOW, FLAG or BLOCK outcome. `decision_entry` is the only way a
+guard decision becomes a ledger entry, so none can be written without its request id,
+the hash of what was screened, and the verdict's stage, risk, tag and reason.
+
+What is hashed, always SHA-256 of UTF-8 with "surrogatepass" (lone surrogates cannot
+be encoded otherwise), in lower-case hex:
+
+* A screened request: exactly the text the classifier is sent,
+  `classifier_payload(tool_name, args)`. Regex and budget blocks hash the same form
+  although no model saw it.
+* A request refused before screening (bad JSON, bad session id, too long): the raw
+  received text in this envelope, `json.dumps({"tool_name": <name or null>, "raw":
+  <the received text>}, ensure_ascii=False)`. `raw` is `args_json` for a check, `code`
+  for an execution and `session_id` for a budget status.
+* Anything with no text form (wrong type, nesting too deep): no hash.
+
+The hash is not keyed: a short or guessable input can be confirmed by anyone who can
+read the hash. The request id is made by the server; a caller's value is never read.
+"""
+
+import hashlib
+import json
+import logging
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from core.config import ConfigError, Settings, get_settings
+from core.schemas import (
+    AuditDetail,
+    GuardEvaluation,
+    LedgerEntry,
+    Outcome,
+    Source,
+    ledger_outcome,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_REASON_CHARS = 500
+MAX_INPUT_CHARS = 131_072
+
+
+@dataclass
+class DecisionTrace:
+    request_id: str
+    input_sha256: str | None
+    input_text: str | None = field(repr=False)
+    input_truncated: bool
+    model: str | None = None  # set when the classifier is entered
+
+
+def new_request_id() -> str:
+    return uuid.uuid4().hex
+
+
+def classifier_payload(tool_name: str, args: dict) -> str:
+    """The user message the classifier is sent."""
+    return json.dumps({"tool_name": tool_name, "args": args}, ensure_ascii=False)
+
+
+def store_input_enabled() -> bool:
+    """AUDIT_STORE_INPUT. An invalid setting reads as off: the guard's own settings
+    check blocks the request.
+    """
+    try:
+        return get_settings().audit_store_input
+    except ConfigError:
+        return False
+
+
+def trace(
+    request_id: str,
+    tool_name: Any,
+    args: Any,
+    *,
+    raw: str | None = None,
+    store_input: bool | None = None,
+) -> DecisionTrace:
+    """Hash (and maybe keep) the input. Never raises."""
+    try:
+        if raw is not None:
+            text = json.dumps(
+                {"tool_name": tool_name if isinstance(tool_name, str) else None, "raw": raw},
+                ensure_ascii=False,
+            )
+        else:
+            text = classifier_payload(tool_name, args)
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    except (TypeError, ValueError, RecursionError) as exc:
+        logger.warning("the screened input has no text form: %s", type(exc).__name__)
+        return DecisionTrace(request_id, None, None, False)
+    kept = None
+    truncated = False
+    if store_input_enabled() if store_input is None else store_input:
+        truncated = len(text) > MAX_INPUT_CHARS
+        kept = text[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
+    return DecisionTrace(request_id, digest, kept, truncated)
+
+
+def _detail(request_id: str, tr: DecisionTrace | None) -> dict[str, Any]:
+    if tr is None:
+        return {"request_id": request_id}
+    return {
+        "request_id": request_id,
+        "model": tr.model,
+        "input_sha256": tr.input_sha256,
+        "input_text": tr.input_text,
+        "input_truncated": tr.input_truncated,
+    }
+
+
+def decision_entry(
+    tr: DecisionTrace, guard: GuardEvaluation, *, session_id: str, source: Source, label: str
+) -> LedgerEntry:
+    return LedgerEntry(
+        time=datetime.now(UTC),
+        source=source,
+        session_id=session_id,
+        label=label,
+        outcome=ledger_outcome(guard),
+        cost_gbp=guard.cost_gbp,
+        estimated=guard.cost_estimated,
+        audit=AuditDetail(
+            **_detail(tr.request_id, tr),
+            stage=guard.stage,
+            risk_score=guard.risk_score,
+            owasp_tag=guard.owasp_tag,
+            reason=guard.reason[:MAX_REASON_CHARS],
+        ),
+    )
+
+
+def plain_entry(
+    request_id: str,
+    *,
+    session_id: str,
+    source: Source,
+    label: str,
+    outcome: Outcome,
+    cost_gbp: float = 0.0,
+    estimated: bool = False,
+    model: str | None = None,
+) -> LedgerEntry:
+    """An entry that is not a guard decision (a reset, an agent turn): the request id
+    and the model, if one was called; the rest of the audit fields stay null.
+    """
+    return LedgerEntry(
+        time=datetime.now(UTC),
+        source=source,
+        session_id=session_id,
+        label=label,
+        outcome=outcome,
+        cost_gbp=cost_gbp,
+        estimated=estimated,
+        audit=AuditDetail(request_id=request_id, model=model),
+    )
+
+
+def warn_if_unbounded_input(settings: Settings) -> None:
+    if settings.audit_store_input and settings.ledger_retention_days <= 0:
+        logger.warning(
+            "AUDIT_STORE_INPUT=1 with LEDGER_RETENTION_DAYS=0: screened input will be kept for ever"
+        )

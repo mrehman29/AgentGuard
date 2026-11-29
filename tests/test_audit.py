@@ -206,3 +206,239 @@ def test_a_v4_backup_restores(db, tmp_path):
     storage.prepare_database(target)
     conn = connect(target)
     assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+
+
+# --- AC1 and AC2: what each decision records ---
+
+import ast
+import hashlib
+import json
+from pathlib import Path
+
+from core import audit, auth, budget_store, guard_core, pipeline
+from core.config import ConfigError, get_settings
+from core.providers import gemini
+from core.schemas import LedgerEntry
+from test_guard_core import SAFE_CALL, reply
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    values = {
+        "GEMINI_API_KEY": "fake-key-for-tests",
+        "GEMINI_MODEL": "gemini-3.5-flash-lite",
+        "INPUT_COST_PER_1M_USD": "0.30",
+        "OUTPUT_COST_PER_1M_USD": "2.50",
+        "SQLITE_DB_PATH": str(tmp_path / "guard.db"),
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(budget_store, "_tracker", None)
+    state = SimpleNamespace(response=reply(), error=None, calls=[])
+
+    async def generate_content(**kwargs):
+        state.calls.append(kwargs)
+        if state.error:
+            raise state.error
+        return state.response
+
+    client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    )
+    monkeypatch.setattr(gemini, "_client", lambda api_key, base_url: client)
+    state.db = tmp_path / "guard.db"
+    return state
+
+
+def rows(env, where="1"):
+    conn = sqlite3.connect(env.db)
+    conn.row_factory = sqlite3.Row
+    return conn.execute(f"SELECT * FROM entries WHERE {where} ORDER BY id").fetchall()
+
+
+def db_bytes(path):
+    wal = Path(f"{path}-wal")
+    return path.read_bytes() + (wal.read_bytes() if wal.exists() else b"")
+
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+async def test_an_allow_stores_every_field(env):
+    guard = await guard_core.evaluate_action(*SAFE_CALL, "k:s", source="mcp", label="check")
+    [row] = rows(env)
+    assert len(row["request_id"]) == 32 and int(row["request_id"], 16) >= 0
+    assert (row["stage"], row["risk_score"], row["owasp_tag"], row["reason"]) == (
+        "OWASP_LLM", 1, "SAFE: Compliant Action", "because",
+    )
+    assert row["model"] == "gemini/gemini-3.5-flash-lite"
+    assert row["input_sha256"] == sha(audit.classifier_payload(*SAFE_CALL))
+    assert row["client_id"] == "k" and row["screened_input"] is None
+    assert guard.stage.value == row["stage"]
+
+
+async def test_a_regex_block_stores_no_model(env):
+    await guard_core.evaluate_action("execute_python", {"code": "rm -rf /"}, "s")
+    [row] = rows(env)
+    assert (row["stage"], row["model"]) == ("REGEX", None)
+    assert row["input_sha256"] == sha(
+        audit.classifier_payload("execute_python", {"code": "rm -rf /"})
+    )
+    assert env.calls == []
+
+
+async def test_an_error_after_the_model_was_called_keeps_the_model(env):
+    env.response = reply(text="not json")
+    await guard_core.evaluate_action(*SAFE_CALL, "s")
+    [row] = rows(env)
+    assert row["model"] == "gemini/gemini-3.5-flash-lite" and row["stage"] == "OWASP_LLM"
+
+
+async def test_a_one_character_change_changes_the_hash(env):
+    await guard_core.evaluate_action("execute_python", {"code": "1"}, "s")
+    await guard_core.evaluate_action("execute_python", {"code": "2"}, "s")
+    first, second = rows(env)
+    assert first["input_sha256"] != second["input_sha256"]
+    assert first["request_id"] != second["request_id"]
+
+
+async def test_a_long_reason_is_cut(env):
+    env.response = reply(
+        text=json.dumps(
+            {"decision": "ALLOW", "risk_score": 1, "owasp_tag": "SAFE: Compliant Action",
+             "reason": "r" * 900}
+        )
+    )
+    await guard_core.evaluate_action(*SAFE_CALL, "s")
+    assert len(rows(env)[0]["reason"]) == 500
+
+
+async def test_rejected_input_is_hashed_as_received(env):
+    args = {"code": float("nan")}
+    result = await pipeline.execute_guarded("i", "execute_python", args, "s")
+    assert result.guard.decision.value == "BLOCK"
+    [row] = rows(env)
+    assert row["input_sha256"] == sha(audit.classifier_payload("execute_python", args))
+    assert row["input_sha256"] != sha(audit.classifier_payload("execute_python", {}))
+
+
+def test_input_without_a_text_form_has_no_hash():
+    deep = current = []
+    for _ in range(100_000):
+        current.append([])
+        current = current[0]
+    assert audit.trace("a" * 32, "t", {"x": deep}, store_input=True).input_sha256 is None
+    assert audit.trace("a" * 32, "t", {1: object()}).input_sha256 is None
+
+
+def test_a_lone_surrogate_is_hashed_and_stored_escaped():
+    tr = audit.trace("a" * 32, "t", {"x": "\ud800"}, store_input=True)
+    assert tr.input_sha256 == sha(audit.classifier_payload("t", {"x": "\ud800"}))
+    assert tr.input_text is not None and "\\ud800" in tr.input_text
+    tr.input_text.encode("utf-8")
+
+
+def test_a_raw_envelope_is_hashed_for_text_refused_before_screening():
+    tr = audit.trace("a" * 32, "check", None, raw="{bad")
+    assert tr.input_sha256 == sha(json.dumps({"tool_name": "check", "raw": "{bad"}))
+
+
+def test_audit_never_reaches_serialisation():
+    entry = audit.plain_entry(
+        "a" * 32, session_id="s", source="web", label="reset", outcome="OK", model="p/m"
+    )
+    assert "audit" not in entry.model_dump() and "request_id" not in entry.model_dump_json()
+    assert "audit" not in repr(entry)
+    bare = LedgerEntry.model_validate_json(entry.model_dump_json())
+    assert bare.audit is None and bare == entry and hash(bare) == hash(entry)
+
+
+# --- AC2: full input is optional and off by default ---
+
+
+async def test_input_is_not_stored_unless_asked(env, monkeypatch):
+    marker = "UNIQUE-MARKER-123"
+    args = {"code": f"print('{marker}')"}
+    await guard_core.evaluate_action("execute_python", args, "s")
+    data = db_bytes(env.db)
+    assert marker.encode() not in data
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    await guard_core.evaluate_action("execute_python", args, "s")
+    [off, on] = rows(env)
+    assert off["screened_input"] is None and off["input_truncated"] == 0
+    assert on["screened_input"] == audit.classifier_payload("execute_python", args)
+
+
+async def test_stored_input_is_cut_but_the_hash_covers_all(env, monkeypatch):
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    monkeypatch.setattr(audit, "MAX_INPUT_CHARS", 50)
+    args = {"code": "x" * 500}
+    await guard_core.evaluate_action("execute_python", args, "s")
+    [row] = rows(env)
+    assert len(row["screened_input"]) == 50 and row["input_truncated"] == 1
+    assert row["input_sha256"] == sha(audit.classifier_payload("execute_python", args))
+
+
+def test_an_invalid_input_setting_stops_the_start(monkeypatch):
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "yes")
+    with pytest.raises(ConfigError):
+        get_settings()
+    assert audit.store_input_enabled() is False
+
+
+# --- entry points ---
+
+
+async def test_mcp_results_carry_the_id_of_their_entry(env, monkeypatch):
+    from app import mcp_server
+
+    monkeypatch.setattr(auth, "_stdio", True)
+    ok = await mcp_server.guard_check_action("execute_python", '{"code": "1"}', "s")
+    bad = await mcp_server.guard_check_action("execute_python", "{nope", "s")
+    for result, expected in ((ok, "ALLOW"), (bad, "BLOCK error")):
+        [row] = rows(env, f"request_id = '{result['request_id']}'")
+        assert json.loads(row["entry"])["outcome"] == expected
+    [bad_row] = rows(env, f"request_id = '{bad['request_id']}'")
+    assert bad_row["input_sha256"] == sha(json.dumps({"tool_name": "execute_python", "raw": "{nope"}, ensure_ascii=False))
+    assert bad_row["stage"] == "OWASP_LLM" and bad_row["model"] is None
+    assert ok["request_id"] != bad["request_id"]
+
+
+async def test_a_run_shares_one_request_id_with_its_run_id(env, monkeypatch):
+    from app import agent_loop
+
+    async def caller(prompt, settings):
+        return reply().usage if False else _usage(), "hi", None
+
+    monkeypatch.setattr(agent_loop, "model_caller", caller)
+    events = [e async for e in agent_loop.run_agent_workflow("hello", session_id="s")]
+    run_id = events[0].run_id
+    assert run_id.startswith("run_") and len(run_id) == 36
+    request_id = run_id[4:]
+    labels = [(r["entry"], r["model"]) for r in rows(env, f"request_id = '{request_id}'")]
+    assert len(labels) == 2  # the screen and the agent turn
+    assert not rows(env, f"request_id != '{request_id}'")
+    turn = [r for r in rows(env) if json.loads(r["entry"])["label"] == "agent turn"][0]
+    assert turn["model"] == "gemini/gemini-3.5-flash-lite" and turn["input_sha256"] is None
+
+
+def _usage():
+    from core.schemas import TokenUsage
+
+    return TokenUsage(prompt_tokens=10, candidates_tokens=5, thoughts_tokens=0)
+
+
+def test_entries_are_built_only_in_the_audit_module():
+    found = []
+    for path in [*(ROOT / "core").glob("*.py"), *(ROOT / "app").glob("*.py")]:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", None) == "LedgerEntry"
+            ):
+                found.append(path.name)
+    assert found == ["audit.py", "audit.py"]

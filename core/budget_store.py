@@ -768,10 +768,26 @@ class SessionBudgetTracker:
     def record(self, entry: LedgerEntry) -> None:
         client_id, _ = split_session_key(entry.session_id)
         created_at = entry.time.timestamp()
+        detail = entry.audit
+        values: tuple = (None,) * 8 + (0,)
+        if detail is not None:
+            values = (
+                detail.request_id,
+                detail.stage.value if detail.stage else None,
+                detail.risk_score,
+                detail.owasp_tag.value if detail.owasp_tag else None,
+                detail.reason,
+                detail.model,
+                detail.input_sha256,
+                detail.input_text,
+                int(detail.input_truncated),
+            )
         with self._transaction() as db:
             db.execute(
-                "INSERT INTO entries (entry, created_at, client_id) VALUES (?, ?, ?)",
-                (entry.model_dump_json(), created_at, client_id),
+                "INSERT INTO entries (entry, created_at, client_id, request_id, stage,"
+                " risk_score, owasp_tag, reason, model, input_sha256, screened_input,"
+                " input_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (entry.model_dump_json(), created_at, client_id, *values),
             )
 
     def recent_entries(self, limit: int = 50, client_id: str | None = None) -> list[LedgerEntry]:

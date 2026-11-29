@@ -6,7 +6,6 @@ import re
 import sys
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -21,10 +20,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import allows_host, allows_origin, mcp
-from core import auth, budget_store
+from core import audit, auth, budget_store
 from core.budget_store import only_dots, session_key, split_session_key
 from core.config import PROJECT_ROOT, get_settings
-from core.schemas import BudgetStatus, LedgerEntry, LedgerView, Outcome, RunEvent
+from core.schemas import BudgetStatus, LedgerEntry, LedgerView, Outcome, RunEvent, error_block
 from sandbox import PROVIDERS, get_sandbox_provider
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -136,6 +135,7 @@ _mcp_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()  # a bad setting stops the server here, with its name
+    audit.warn_if_unbounded_input(settings)
     if warning := preset3_warning(settings):
         logger.warning("%s", warning)
     # Opens and migrates the ledger off the loop. A failure stops the server.
@@ -532,13 +532,16 @@ async def get_budget(
 
 
 def _reset_entry(stored_id: str, outcome: Outcome = "OK") -> LedgerEntry:
-    return LedgerEntry(
-        time=datetime.now(UTC),
-        source="web",
-        session_id=stored_id,
-        label="reset",
-        outcome=outcome,
-        cost_gbp=0.0,
+    request_id = audit.new_request_id()
+    if outcome == "OK":
+        return audit.plain_entry(
+            request_id, session_id=stored_id, source="web", label="reset", outcome=outcome
+        )
+    # A refused reset is a decision.
+    return audit.decision_entry(
+        audit.trace(request_id, "reset", None, raw=None, store_input=False),
+        error_block("Invalid session_id."),
+        session_id=stored_id, source="web", label="reset",
     )
 
 

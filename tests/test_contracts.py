@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from core import budget_store, guard_core, pipeline
+from core.audit import DecisionTrace
 from core.config import ConfigError, get_settings, token_cost_gbp
 from core.schemas import (
     BudgetStatus,
@@ -267,7 +268,9 @@ async def test_ndjson_keeps_nested_defaults(env):
 async def test_source_and_events_pass_through(env):
     callback = lambda *_: None  # noqa: E731
     await run(source="mcp", label="execute", on_event=callback)
-    assert env.calls[0][2] == {"source": "mcp", "label": "execute", "on_event": callback, "record": False}
+    kwargs = dict(env.calls[0][2])
+    assert isinstance(kwargs.pop("trace"), DecisionTrace)
+    assert kwargs == {"source": "mcp", "label": "execute", "on_event": callback, "record": False}
     assert env.tracker.entries[0].source == "mcp"
 
 
@@ -276,8 +279,8 @@ async def test_source_and_events_pass_through(env):
     [
         (guard_core.fast_rule_check, "tool_name args"),
         (guard_core.evaluate_owasp_policy, "tool_name args session_id"),
-        (guard_core.evaluate_action, "tool_name args session_id source label on_event record"),
-        (pipeline.execute_guarded, "intent tool_name args session_id provider source label on_event"),
+        (guard_core.evaluate_action, "tool_name args session_id source label on_event record trace"),
+        (pipeline.execute_guarded, "intent tool_name args session_id provider source label on_event trace"),
         (budget_store.SessionBudgetTracker.reserve, "self session_id estimate_gbp rates ttl_sec"),
         (budget_store.SessionBudgetTracker.commit, "self reservation_id usage"),
         (budget_store.SessionBudgetTracker.set_session_cap, "self session_id cap_gbp"),
