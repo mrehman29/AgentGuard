@@ -163,7 +163,8 @@ def main(argv: list[str]) -> int:
         print(line, flush=True)
     # The whole list, one line each, for the log.
     for line in [f"{kind}: {name}: {message}" for kind, name, message in tests] + other:
-        print("rejected " + clean(line, MAX_LIST).replace("\r", " ").replace("\n", " "), file=sys.stderr)
+        line = clean(line.replace("::", " "), MAX_LIST)
+        print("rejected " + line.replace("\r", " ").replace("\n", " "), file=sys.stderr)
     if not tests and not other:
         print(f"test report accepted: at least {FLOOR} tests ran, none failed, no skip but those allowed")
     return 1 if tests or other else 0
