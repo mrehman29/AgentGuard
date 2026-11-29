@@ -163,10 +163,11 @@ async def test_run_lease_heartbeat_keeps_active_run_alive_past_ttl(monkeypatch, 
     key_a = auth.create_key("alice", "client")
 
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def slow_workflow(**kwargs):
         started.set()
-        await asyncio.sleep(0.6)
+        await asyncio.wait_for(release.wait(), timeout=5.0)
         if False:
             yield  # pragma: no cover
 
@@ -200,6 +201,7 @@ async def test_run_lease_heartbeat_keeps_active_run_alive_past_ttl(monkeypatch, 
             assert resp_2.status_code == 429
             assert resp_2.json() == {"detail": "Too many concurrent runs for this client."}
 
+            release.set()
             await task
             resp_3 = await client.post(
                 "/api/run",

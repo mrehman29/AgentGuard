@@ -277,13 +277,13 @@ class RunConcurrencyLimiter:
 
     def acquire_sync(self, key: str, *, settings: Settings | None = None) -> str | None:
         cfg = settings or get_settings()
-        now = self._clock()
-        expires_at = now + cfg.run_lease_ttl_sec
         lease_id = uuid4().hex
         pid = os.getpid()
         with _database(self._db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                now = self._clock()
+                expires_at = now + cfg.run_lease_ttl_sec
                 db.execute("DELETE FROM active_runs WHERE expires_at <= ?", (now,))
                 count = db.execute(
                     "SELECT COUNT(*) FROM active_runs WHERE client_key = ?",
@@ -323,10 +323,10 @@ class RunConcurrencyLimiter:
         settings: Settings | None = None,
     ) -> bool:
         ttl = ttl_sec if ttl_sec is not None else (settings or get_settings()).run_lease_ttl_sec
-        expires_at = self._clock() + ttl
         with _database(self._db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                expires_at = self._clock() + ttl
                 cur = db.execute(
                     "UPDATE active_runs SET expires_at = ? WHERE lease_id = ?",
                     (expires_at, lease_id),
@@ -379,7 +379,7 @@ async def acquire_lease_cancellable(
 
 def lease_heartbeat_interval(ttl_sec: float) -> float:
     """Renewal cadence for an active run lease."""
-    return max(0.05, min(30.0, ttl_sec / 3.0))
+    return min(30.0, max(0.005, ttl_sec / 3.0))
 
 
 async def run_lease_heartbeat(
