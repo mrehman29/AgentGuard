@@ -537,7 +537,9 @@ async def get_budget(
     return auth.public_budget(status, _principal(request))
 
 
-def _reset_entry(stored_id: str, outcome: Outcome = "OK") -> LedgerEntry:
+def _reset_entry(
+    stored_id: str, outcome: Outcome = "OK", *, raw: str | None = None
+) -> LedgerEntry:
     request_id = audit.new_request_id()
     if outcome == "OK":
         return audit.plain_entry(
@@ -545,7 +547,7 @@ def _reset_entry(stored_id: str, outcome: Outcome = "OK") -> LedgerEntry:
         )
     # A refused reset is a decision.
     return audit.decision_entry(
-        audit.trace(request_id, "reset", None, raw=None, store_input=False),
+        audit.trace(request_id, "reset", None, raw=raw, store_input=False),
         error_block("Invalid session_id."),
         session_id=stored_id, source="web", label="reset",
     )
@@ -577,7 +579,7 @@ async def reset_budget(session_id: str, request: Request, client: str | None = N
     if not _is_session_id(session_id):
         try:
             tracker = budget_store.get_tracker()
-            await tracker.arecord(_reset_entry(session_key(target, "invalid"), "BLOCK error"))
+            await tracker.arecord(_reset_entry(session_key(target, "invalid"), "BLOCK error", raw=session_id if isinstance(session_id, str) else None))
         except Exception:
             pass
         raise HTTPException(status_code=422, detail="Invalid session_id.")

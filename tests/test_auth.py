@@ -971,7 +971,7 @@ def test_the_route_list_is_known_and_none_changes_settings():
         ("/api/auth/logout", "POST"), ("/api/config", "GET"),
         ("/api/budget/{session_id}", "GET"), ("/api/budget/{session_id}/reset", "POST"),
         ("/api/clients", "GET"), ("/api/clients/{name}/reset", "POST"),
-        ("/api/ledger/recent", "GET"), ("/api/run", "POST"),
+        ("/api/ledger/recent", "GET"), ("/api/audit/export", "GET"), ("/api/run", "POST"),
     }
     assert auth.PUBLIC_PATHS == {"/", "/health"} and auth.PUBLIC_PREFIX == "/static/"
 
@@ -2195,6 +2195,8 @@ async def test_mcp_budgets_and_ledger_are_bound_to_the_key(keys, model):
                     assert smuggled == {"error": "Invalid session_id", "session_id": "invalid"}
                 else:  # a bare verdict: no guard, sandbox or budget of any session
                     assert smuggled["reason"].startswith("Invalid request: session_id must match")
+                    req_id = smuggled.pop("request_id")
+                    assert len(req_id) == 32 and int(req_id, 16) >= 0
                     assert smuggled == error_block(smuggled["reason"]).model_dump(mode="json")
                 assert (len(model), model.executed) == (asked, ran)  # nothing ran
         async with mcp_over_http(keys["bob"]) as (bob, _, _):

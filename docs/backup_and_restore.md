@@ -130,7 +130,7 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3, `model_blocks`) with the columns its version needs, and have `user_version` 0, 1, 2, 3 or 4. An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4, `retention_window`) with the columns its version needs, and have `user_version` 0, 1, 2, 3 or 4. An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
@@ -206,7 +206,7 @@ To schedule daily backups and weekly retention pruning, standard cron entries ca
 
 ## 6. Estimated spend and model blocks
 
-Operator commands. They need a version 3 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
+Operator commands. They need a version 4 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
 
 ```bash
 .venv/bin/python -m core.storage estimated

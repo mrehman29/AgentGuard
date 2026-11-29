@@ -478,7 +478,7 @@ AgentGuard stores budget reservations, token usage, and audit logs in SQLite (`S
 The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, and restores:
 
 ```bash
-# Migrate database to schema v3 (runs automatically on startup)
+# Migrate database to schema v4 (runs automatically on startup)
 .venv/bin/python -m core.storage migrate
 
 # Export filtered audit entries as NDJSON (admin/operator only)

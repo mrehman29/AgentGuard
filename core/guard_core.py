@@ -464,10 +464,10 @@ async def evaluate_action(
     here, so no decision is recorded without them.
     """
     start = time.perf_counter()
-    if trace is None:
-        trace = audit.trace(audit.new_request_id(), tool_name, args)
     passed: list[Stage] = []
     try:
+        if trace is None:
+            trace = audit.trace(audit.new_request_id(), tool_name, args)
         tracker = budget_store.get_tracker()
         status: BudgetStatus = await tracker.acheck_budget(session_id)
         if status.is_exceeded:
@@ -507,6 +507,8 @@ async def evaluate_action(
         guard = error_block(
             f"Guard error: evaluation failed ({type(exc).__name__}).", passed, _elapsed_ms(start)
         )
+    if trace is None:
+        trace = audit.trace(audit.new_request_id(), tool_name, args, store_input=False)
     if record:
         try:
             await _arecord(session_id, source, label, guard, trace)

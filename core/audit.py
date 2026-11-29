@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from core.config import ConfigError, Settings, get_settings
+from core.config import Settings, get_settings
 from core.schemas import (
     AuditDetail,
     GuardEvaluation,
@@ -63,13 +63,8 @@ def classifier_payload(tool_name: str, args: dict) -> str:
 
 
 def store_input_enabled() -> bool:
-    """AUDIT_STORE_INPUT. An invalid setting reads as off: the guard's own settings
-    check blocks the request.
-    """
-    try:
-        return get_settings().audit_store_input
-    except ConfigError:
-        return False
+    """AUDIT_STORE_INPUT. Lets ConfigError propagate."""
+    return get_settings().audit_store_input
 
 
 def trace(
@@ -87,6 +82,8 @@ def trace(
                 {"tool_name": tool_name if isinstance(tool_name, str) else None, "raw": raw},
                 ensure_ascii=False,
             )
+        elif not isinstance(tool_name, str) or not isinstance(args, dict):
+            return DecisionTrace(request_id, None, None, False)
         else:
             text = classifier_payload(tool_name, args)
         digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()

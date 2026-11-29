@@ -101,15 +101,15 @@ async def execute_guarded(
 ) -> PipelineStepResult:
     """Evaluate one action, record it once, and execute it only if allowed."""
     start = time.perf_counter()
-    # From what was received, before any check: a rejected value is hashed too.
-    if trace is None:
-        trace = audit.trace(audit.new_request_id(), tool_name, args)
     request = None
     sandbox_provider = None
     guard: GuardEvaluation
     tool_args: dict = {}
 
     try:
+        # From what was received, before any check: a rejected value is hashed too.
+        if trace is None:
+            trace = audit.trace(audit.new_request_id(), tool_name, args)
         # Snapshot first: what is evaluated is exactly what runs.
         _check_caller_values(intent, tool_name, session_id, args)
         tool_args = copy.deepcopy(args)
@@ -160,6 +160,8 @@ async def execute_guarded(
             logger.exception("guard evaluation failed")
             guard = error_block("Guard error: evaluation failed.", latency_ms=_elapsed_ms(start))
 
+    if trace is None:
+        trace = audit.trace(audit.new_request_id(), tool_name, args, store_input=False)
     intent, tool_name = _safe_text(intent), _safe_text(tool_name)
     session_id = _safe_text(session_id)
     try:

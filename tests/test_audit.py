@@ -110,6 +110,7 @@ def test_retention_opens_and_closes_the_window_in_one_transaction(db):
     closed = kinds.index("DELETE FROM retention_window")
     begin = max(i for i, k in enumerate(kinds[:opened]) if k.startswith("BEGIN"))
     commit = min(i for i, k in enumerate(kinds[closed:], closed) if k.startswith("COMMIT"))
+    assert kinds[begin] == "BEGIN IMMEDIATE"
     assert begin < opened < closed < commit
     assert not [k for k in kinds[begin:commit] if k.startswith(("COMMIT", "BEGIN")) and k != kinds[begin]]
 
@@ -383,11 +384,19 @@ async def test_stored_input_is_cut_but_the_hash_covers_all(env, monkeypatch):
     assert row["input_sha256"] == sha(audit.classifier_payload("execute_python", args))
 
 
-def test_an_invalid_input_setting_stops_the_start(monkeypatch):
+async def test_an_invalid_input_setting_stops_the_start_and_fails_closed(env, monkeypatch):
+    budget_store.get_tracker()  # already open before setting becomes invalid
     monkeypatch.setenv("AUDIT_STORE_INPUT", "yes")
     with pytest.raises(ConfigError):
         get_settings()
-    assert audit.store_input_enabled() is False
+    with pytest.raises(ConfigError):
+        audit.store_input_enabled()
+    with pytest.raises(ConfigError):
+        audit.trace("a" * 32, "execute_python", {"code": "1"})
+    guard = await guard_core.evaluate_action("execute_python", {"code": "1"}, "s")
+    assert guard.decision.value == "BLOCK"
+    [row] = rows(env)
+    assert row["screened_input"] is None
 
 
 # --- entry points ---
@@ -412,7 +421,7 @@ async def test_a_run_shares_one_request_id_with_its_run_id(env, monkeypatch):
     from app import agent_loop
 
     async def caller(prompt, settings):
-        return reply().usage if False else _usage(), "hi", None
+        return _usage(), "hi", None
 
     monkeypatch.setattr(agent_loop, "model_caller", caller)
     events = [e async for e in agent_loop.run_agent_workflow("hello", session_id="s")]
@@ -764,3 +773,15 @@ def test_source_has_no_unwanted_entry_mutations():
         deletes += text.count("DELETE FROM entries")
         updates += text.count("UPDATE entries")
     assert deletes == 1 and updates == 1  # _prune and v1->v2 timestamp backfill only
+
+
+async def test_non_string_mcp_inputs_produce_null_hash(env, monkeypatch):
+    from app import mcp_server
+
+    monkeypatch.setattr(auth, "_stdio", True)
+    await mcp_server.guard_check_action("execute_python", 123, "s")
+    await mcp_server.guard_execute_sandbox(123, "s")
+    await mcp_server.guard_get_budget_status(123)
+    recorded = rows(env)
+    assert len(recorded) == 3
+    assert all(r["input_sha256"] is None for r in recorded)
