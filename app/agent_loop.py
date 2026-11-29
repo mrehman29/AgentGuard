@@ -164,9 +164,11 @@ async def _run_loop_workflow(
     provider: str | None,
     settings: Settings,
     tracker: budget_store.SessionBudgetTracker,
+    session_id: str,
 ) -> None:
-    """Preset 3 runaway loop in a unique loop session."""
-    active_session = f"loop-{uuid.uuid4().hex[:6]}"
+    """Preset 3 runaway loop in a unique loop session of the caller's client."""
+    client_id, _ = budget_store.split_session_key(session_id)
+    active_session = budget_store.session_key(client_id, f"loop-{uuid.uuid4().hex[:6]}")
     await tracker.aset_session_cap(active_session, settings.preset3_session_cap_gbp)
     total_steps = settings.preset3_max_steps
 
@@ -595,7 +597,9 @@ async def run_agent_workflow(
     async def workflow_runner() -> None:
         try:
             if preset_id == "loop":
-                await _run_loop_workflow(queue, run_id, provider, settings, tracker)
+                await _run_loop_workflow(
+                    queue, run_id, provider, settings, tracker, session_id
+                )
             else:
                 await _run_standard_workflow(
                     queue,

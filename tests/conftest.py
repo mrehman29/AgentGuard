@@ -1,6 +1,7 @@
 import os
 import pytest
 import core.config
+from core import auth
 
 # The default PRESET3_SESSION_CAP_GBP, without reading any .env or ambient environment
 core.config.dotenv_values = lambda *args, **kwargs: {}
@@ -57,3 +58,15 @@ def pin_default_preset3_cap(monkeypatch):
     for name in ROLE_SETTINGS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(core.config, "dotenv_values", lambda *args, **kwargs: {})
+
+
+@pytest.fixture(autouse=True)
+def test_authentication(monkeypatch, tmp_path):
+    """Tests that are not about authentication run with it disabled.
+
+    No test uses data/auth.db, and none inherits stdio trust from another.
+    """
+    monkeypatch.delenv("CONSOLE_SESSION_HOURS", raising=False)
+    monkeypatch.setenv("AUTH_MODE", "disabled")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(auth, "_stdio", False)

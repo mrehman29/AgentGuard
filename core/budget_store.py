@@ -763,6 +763,28 @@ class SessionBudgetTracker:
                 ).fetchall()
         return [LedgerEntry.model_validate_json(row[0]) for row in reversed(rows)]
 
+    def recent_local_entries(self, limit: int = 50) -> list[LedgerEntry]:
+        """Oldest first: only entries that belong to no client."""
+        if limit <= 0:
+            return []
+        with self._transaction("DEFERRED") as db:
+            rows = db.execute(
+                "SELECT entry FROM entries WHERE client_id IS NULL ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [LedgerEntry.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def client_ids(self) -> list[str]:
+        """Every client with usage, a reservation or an audit entry, sorted."""
+        with self._transaction("DEFERRED") as db:
+            rows = db.execute(
+                "SELECT client_id FROM usage WHERE client_id IS NOT NULL"
+                " UNION SELECT client_id FROM reservations WHERE client_id IS NOT NULL"
+                " UNION SELECT client_id FROM entries WHERE client_id IS NOT NULL"
+                " ORDER BY client_id"
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def apply_retention(
         self, retention_days: int, *, stop: threading.Event | None = None
     ) -> RetentionStats:
@@ -907,6 +929,12 @@ class SessionBudgetTracker:
         self, limit: int = 50, client_id: str | None = None
     ) -> list[LedgerEntry]:
         return await self._read(self.recent_entries, limit, client_id)
+
+    async def arecent_local_entries(self, limit: int = 50) -> list[LedgerEntry]:
+        return await self._read(self.recent_local_entries, limit)
+
+    async def aclient_ids(self) -> list[str]:
+        return await self._read(self.client_ids)
 
     async def aapply_retention(self, retention_days: int) -> RetentionStats:
         """Prune. A cancelled call stops it after the transaction in progress."""

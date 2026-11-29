@@ -370,7 +370,7 @@ async def check(session: ClientSession, code: str, session_id: str) -> dict:
 
 
 def run(client: httpx.Client, **body) -> list[dict]:
-    response = client.post("/api/run", json=body)
+    response = client.post("/api/run", json=body, headers={"X-Requested-With": "AgentGuard"})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("application/x-ndjson")
     events = [json.loads(line) for line in response.text.splitlines()]

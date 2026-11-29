@@ -12,7 +12,8 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from core import budget_store, guard_core
+from core import auth, budget_store, guard_core
+from core.budget_store import session_key
 from core.pipeline import execute_guarded
 from core.schemas import LedgerEntry, error_block
 
@@ -67,6 +68,31 @@ def _safe_session_id(val: Any) -> str:
     return "invalid"
 
 
+def _caller() -> auth.Principal | None:
+    """Who made this tool call, from the call's own HTTP request. None: refuse.
+
+    Without a request the caller is local only in a process marked as stdio.
+    An HTTP request is local or a client only if AuthMiddleware said so.
+    """
+    try:
+        request = mcp.get_context().request_context.request
+    except (LookupError, ValueError):
+        request = None
+    if request is None:
+        principal = auth.LOCAL if auth.is_stdio() else None
+    else:
+        principal = getattr(request, "scope", {}).get(auth.PRINCIPAL_SCOPE_KEY)
+    if principal is None:
+        auth.log_refusal(
+            getattr(request, "scope", {}), 401, "tool call without an identified caller"
+        )
+    return principal
+
+
+def _unidentified() -> dict[str, Any]:
+    return error_block("Authentication required.").model_dump()
+
+
 def _validate_arg_str(val: str, name: str, max_len: int = 20_000) -> str:
     if not isinstance(val, str):
         raise TypeError(f"{name} must be text")
@@ -84,6 +110,10 @@ async def guard_check_action(
     tool_name: str, args_json: str, session_id: str = "default"
 ) -> dict[str, Any]:
     """Screen an action before execution without running code."""
+    principal = _caller()
+    if principal is None:
+        return _unidentified()
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -103,7 +133,7 @@ async def guard_check_action(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=_safe_session_id(session_id),
+                    session_id=session_key(client, _safe_session_id(session_id)),
                     label="check",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -117,7 +147,7 @@ async def guard_check_action(
         eval_result = await guard_core.evaluate_action(
             tool_name=tool_name,
             args=args,
-            session_id=session_id,
+            session_id=session_key(client, session_id),
             source="mcp",
             label="check",
             record=True,
@@ -130,7 +160,7 @@ async def guard_check_action(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=session_id,
+                    session_id=session_key(client, session_id),
                     label="check",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -146,6 +176,10 @@ async def guard_execute_sandbox(
     code: str, session_id: str = "default", provider: str | None = None
 ) -> dict[str, Any]:
     """Execute Python code in the sandbox through the guarded pipeline."""
+    principal = _caller()
+    if principal is None:
+        return _unidentified()
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -163,7 +197,7 @@ async def guard_execute_sandbox(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=_safe_session_id(session_id),
+                    session_id=session_key(client, _safe_session_id(session_id)),
                     label="execute",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -178,12 +212,13 @@ async def guard_execute_sandbox(
             intent="MCP sandbox execution",
             tool_name="execute_python",
             args={"code": code},
-            session_id=session_id,
+            session_id=session_key(client, session_id),
             provider=provider,
             source="mcp",
             label="execute",
         )
-        return result.model_dump()
+        budget = auth.public_budget(result.budget, principal)
+        return result.model_copy(update={"budget": budget}).model_dump()
     except Exception:
         logger.exception("MCP guard_execute_sandbox failed")
         return error_block("Guard error. Failing closed.").model_dump()
@@ -192,6 +227,10 @@ async def guard_execute_sandbox(
 @mcp.tool()
 async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]:
     """Get the current budget status for a session."""
+    principal = _caller()
+    if principal is None:
+        return {"error": "Authentication required."}
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -204,7 +243,7 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id="invalid",
+                    session_id=session_key(client, "invalid"),
                     label="budget",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -215,8 +254,8 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
         return {"error": "Invalid session_id", "session_id": "invalid"}
 
     try:
-        status = await tracker.acheck_budget(session_id)
-        return status.model_dump()
+        status = await tracker.acheck_budget(session_key(client, session_id))
+        return auth.public_budget(status, principal).model_dump()
     except Exception:
         logger.exception("MCP check_budget failed")
         return {"error": "Guard error. Failing closed."}

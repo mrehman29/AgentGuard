@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ _DEFAULT_TEST_DB = os.path.join(tempfile.gettempdir(), "guard_test_init.db")
 os.environ.setdefault("SQLITE_DB_PATH", _DEFAULT_TEST_DB)
 
 import pytest
-from starlette.testclient import TestClient
+from starlette import testclient
 
 from app import agent_loop
 from app.agent_loop import default_model_caller
@@ -39,6 +40,12 @@ from core.schemas import (
     Stage,
     TokenUsage,
 )
+
+
+# With authentication disabled only direct loopback peers are served.
+TestClient = functools.partial(testclient.TestClient, client=("127.0.0.1", 50000))
+# Required on every state-changing API call.
+API = {"X-Requested-With": "AgentGuard"}
 
 
 def mock_guard_eval(decision=Decision.ALLOW, stage=Stage.OWASP_LLM, cost=0.0):
@@ -381,7 +388,7 @@ def test_origin_header_validation(client_env):
         # Legitimate origin is accepted
         good_res = client.post(
             "/api/budget/demo/reset",
-            headers={"origin": "http://127.0.0.1:8765", "X-Requested-With": "AgentGuard"},
+            headers={"origin": "http://127.0.0.1", "X-Requested-With": "AgentGuard"},
         )
         assert good_res.status_code == 200
 
@@ -390,30 +397,30 @@ def test_origin_header_validation(client_env):
 def test_input_validation_bounds(client_env):
     with TestClient(app, base_url="http://127.0.0.1") as client:
         # Empty prompt without preset
-        r1 = client.post("/api/run", json={"prompt": ""})
+        r1 = client.post("/api/run", headers=API, json={"prompt": ""})
         assert r1.status_code == 400
 
         # Prompt with surrogates rejected
         r2 = client.post(
             "/api/run",
             content=b'{"prompt": "bad\\ud800prompt"}',
-            headers={"content-type": "application/json"},
+            headers={**API, "content-type": "application/json"},
         )
         assert r2.status_code == 422
 
         # Prompt exceeding 20,000 characters rejected
-        r3 = client.post("/api/run", json={"prompt": "x" * 20_001})
+        r3 = client.post("/api/run", headers=API, json={"prompt": "x" * 20_001})
         assert r3.status_code == 422
 
         # Negative budget cap rejected
-        r4 = client.post("/api/run", json={"prompt": "test", "budget_cap_gbp": -1.0})
+        r4 = client.post("/api/run", headers=API, json={"prompt": "test", "budget_cap_gbp": -1.0})
         assert r4.status_code == 422
 
         # NaN budget cap rejected
         r5 = client.post(
             "/api/run",
             content=b'{"prompt": "test", "budget_cap_gbp": "NaN"}',
-            headers={"content-type": "application/json"},
+            headers={**API, "content-type": "application/json"},
         )
         assert r5.status_code == 422
 
@@ -495,7 +502,7 @@ async def test_budget_reserved_event_timing(client_env, monkeypatch):
     monkeypatch.setattr(agent_loop, "model_caller", fake_model_caller)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test timing"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test timing"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         types = [l["type"] for l in lines]
@@ -514,7 +521,7 @@ def test_run_refused_reservation_exhausted_cap(client_env, monkeypatch):
     monkeypatch.setattr(guard_core, "evaluate_action", fake_evaluate_action)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         refused_step = lines[3]
@@ -535,7 +542,7 @@ def test_run_refused_reservation_would_exceed_cap(client_env, monkeypatch):
     monkeypatch.setattr(guard_core, "evaluate_action", fake_evaluate_action)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         refused_step = lines[3]
@@ -557,7 +564,7 @@ def test_run_reservation_charged_on_model_error(client_env, monkeypatch):
     monkeypatch.setattr(agent_loop, "model_caller", fake_failing_model)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test error"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test error"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)
@@ -574,7 +581,7 @@ def test_run_prompt_screen_guard_error_handled(client_env, monkeypatch):
     monkeypatch.setattr(guard_core, "evaluate_action", broken_evaluate_action)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test guard error"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test guard error"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert lines[2]["type"] == "step_finished"
@@ -592,8 +599,8 @@ def test_preset_3_unique_session_ids(client_env, monkeypatch):
     monkeypatch.setattr(guard_core, "evaluate_action", fake_evaluate_action)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res1 = client.post("/api/run", json={"preset": "loop"})
-        res2 = client.post("/api/run", json={"preset": "loop"})
+        res1 = client.post("/api/run", headers=API, json={"preset": "loop"})
+        res2 = client.post("/api/run", headers=API, json={"preset": "loop"})
         lines1 = [json.loads(l) for l in res1.text.strip().split("\n") if l]
         lines2 = [json.loads(l) for l in res2.text.strip().split("\n") if l]
         sess1 = lines1[0]["session_id"]
@@ -621,7 +628,7 @@ def test_step_intents_standard_run(client_env, monkeypatch):
     monkeypatch.setattr(agent_loop, "model_caller", fake_model_caller)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "Calculate compound growth"})
+        res = client.post("/api/run", headers=API, json={"prompt": "Calculate compound growth"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         # Step 0 (prompt screen) intent
@@ -658,7 +665,7 @@ def test_run_cancellation_charges_the_reservation(client_env, monkeypatch):
     monkeypatch.setattr(agent_loop, "model_caller", fake_cancelled_model)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test cancel"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test cancel"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)
@@ -684,7 +691,7 @@ def test_streamed_event_nested_fields(client_env, monkeypatch):
     monkeypatch.setattr(agent_loop, "model_caller", fake_model_caller)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test nested fields"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test nested fields"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         step_finished_events = [l for l in lines if l["type"] == "step_finished"]
@@ -736,7 +743,7 @@ def test_run_model_text_with_surrogates_ends_with_run_error(client_env, monkeypa
     monkeypatch.setattr(agent_loop, "model_caller", fake_surrogate_model)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test surrogates"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test surrogates"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)
@@ -758,7 +765,7 @@ def test_run_tool_code_with_surrogates_ends_with_run_error(client_env, monkeypat
     monkeypatch.setattr(agent_loop, "model_caller", fake_surrogate_tool_model)
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        res = client.post("/api/run", json={"prompt": "test tool surrogates"})
+        res = client.post("/api/run", headers=API, json={"prompt": "test tool surrogates"})
         assert res.status_code == 200
         lines = [json.loads(line) for line in res.text.strip().split("\n") if line]
         assert any(l["type"] == "run_error" for l in lines)

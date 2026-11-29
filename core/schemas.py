@@ -113,8 +113,9 @@ class BudgetStatus(Frozen):
     reserved_gbp: float
     cap_gbp: float
     remaining_gbp: float
-    global_spent_gbp: float
-    global_cap_gbp: float
+    # None where the caller may not see them: clients, in anything sent to them.
+    global_spent_gbp: float | None
+    global_cap_gbp: float | None
     is_exceeded: bool
     client_id: str | None = None
     client_spent_gbp: float | None = None
@@ -171,6 +172,12 @@ class LedgerEntry(Frozen):
     outcome: Outcome
     cost_gbp: float = Field(ge=0)
     estimated: bool = False
+
+
+class LedgerView(LedgerEntry):
+    """An entry as the API sends it: the bare session id, and whose it is."""
+
+    client: str  # a client name, or "local"
 
 
 RunEventType = Literal[
