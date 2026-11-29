@@ -21,7 +21,7 @@ from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 # An upgrade needs the ledger to itself. A starting process refuses after this long
 # if others keep the ledger open, and waits this long for another one's upgrade
@@ -167,6 +167,51 @@ _V3_INDEXES = (
     "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
     " WHERE cleared_at IS NULL",
 )
+
+# Schema v4: the audit trail. Nullable columns of the same row as the entry, so the
+# verdict and its audit data are one insert. Old entries keep nulls: nothing recorded
+# these, and inventing them would be false.
+_V4_ENTRY_COLUMNS = (
+    ("request_id", "TEXT"),
+    ("stage", "TEXT"),
+    ("risk_score", "INTEGER"),
+    ("owasp_tag", "TEXT"),
+    ("reason", "TEXT"),
+    ("model", "TEXT"),
+    ("input_sha256", "TEXT"),
+    ("screened_input", "TEXT"),
+    ("input_truncated", "INTEGER NOT NULL DEFAULT 0"),
+)
+_V4_INDEX = (
+    "CREATE INDEX IF NOT EXISTS entries_request_id ON entries (request_id)"
+    " WHERE request_id IS NOT NULL"
+)
+# Only apply_retention opens the window, inside one write transaction that never
+# commits it: no other connection sees it open, and a kill rolls it back.
+_RETENTION_WINDOW = (
+    "CREATE TABLE IF NOT EXISTS retention_window"
+    " (id INTEGER PRIMARY KEY CHECK (id = 1), cutoff REAL NOT NULL)"
+)
+# Written without IF NOT EXISTS: SQLite keeps this text in sqlite_master, and open
+# compares it. entries_no_replace is needed: INSERT OR REPLACE gets past a delete
+# trigger alone.
+_TRIGGERS = {
+    "entries_no_update": (
+        "CREATE TRIGGER entries_no_update BEFORE UPDATE ON entries"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries cannot be changed'); END"
+    ),
+    "entries_no_replace": (
+        "CREATE TRIGGER entries_no_replace BEFORE INSERT ON entries"
+        " WHEN EXISTS (SELECT 1 FROM entries WHERE id = NEW.id)"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries cannot be replaced'); END"
+    ),
+    "entries_no_delete": (
+        "CREATE TRIGGER entries_no_delete BEFORE DELETE ON entries"
+        " WHEN NOT EXISTS (SELECT 1 FROM retention_window"
+        " WHERE OLD.created_at > 0 AND OLD.created_at < cutoff)"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries are removed only by retention'); END"
+    ),
+}
 
 # What a restorable backup must hold. Version 0 and 1 are the v1.0 layout.
 _BASE_COLUMNS = {
@@ -369,10 +414,10 @@ def _snapshot(source: sqlite3.Connection, dest: Path, *, overwrite: bool) -> Non
 
 
 def _backup_before_upgrade(db_file: Path, version: int) -> Path:
-    """Copy the database to <db>.v2.bak (.v1.bak for an older ledger), or to a
-    new name if that one is taken.
+    """Copy the database to <db>.v3.bak or .v2.bak (.v1.bak for an older ledger), or
+    to a new name if that one is taken.
     """
-    bak_path = db_file.with_name(f"{db_file.name}.v{2 if version == 2 else 1}.bak")
+    bak_path = db_file.with_name(f"{db_file.name}.v{version if version in (2, 3) else 1}.bak")
     # A second connection: backing up from the one holding BEGIN IMMEDIATE deadlocks.
     source = sqlite3.connect(db_file, timeout=10.0)
     try:
@@ -421,19 +466,59 @@ def _is_current(conn: sqlite3.Connection) -> bool:
     if get_schema_version(conn) != CURRENT_SCHEMA_VERSION:
         return False
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    wanted = {statement.split()[5] for statement in _V3_INDEXES} | {"model_blocks"}
+    wanted = (
+        {statement.split()[5] for statement in _V3_INDEXES}
+        | {"model_blocks", "retention_window", "entries_request_id"}
+    )
     if not wanted <= names or any(
         not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
     ):
         return False
+    if not {name for name, _ in _V4_ENTRY_COLUMNS} <= _columns(conn, "entries"):
+        return False
     _check_rate_columns(conn)
-    return True
+    return not _triggers_to_create(conn)
 
 
 def _add_v3_indexes(conn: sqlite3.Connection) -> None:
     conn.execute(_MODEL_BLOCKS)
     for statement in _V3_INDEXES:
         conn.execute(statement)
+
+
+def _normal_sql(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def _triggers_to_create(conn: sqlite3.Connection) -> list[str]:
+    """Names of our triggers that are missing. Raises if one was altered."""
+    found = dict(
+        conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    )
+    missing = []
+    for name, ddl in _TRIGGERS.items():
+        if name not in found:
+            missing.append(name)
+        elif _normal_sql(found[name] or "") != _normal_sql(ddl):
+            raise ValueError(
+                f"The ledger's trigger {name} was altered, so audit entries are not protected."
+                " Restore the ledger from a backup, or drop the trigger and start again."
+            )
+    return missing
+
+
+def _add_v4(conn: sqlite3.Connection, *, upgrading: bool) -> None:
+    """Idempotent. The triggers come last: earlier steps may update entries."""
+    present = _columns(conn, "entries")
+    for column, definition in _V4_ENTRY_COLUMNS:
+        if column not in present:
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {column} {definition}")
+    conn.execute(_RETENTION_WINDOW)
+    conn.execute(_V4_INDEX)
+    for name in _triggers_to_create(conn):
+        if not upgrading:
+            logger.error("the audit trigger %s was missing; it is created again", name)
+        conn.execute(_TRIGGERS[name])
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -505,12 +590,12 @@ def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> No
 
 
 def migrate_database(conn: sqlite3.Connection) -> int:
-    """Migrate the database to schema v3 in a single atomic transaction.
+    """Migrate the database to schema v4 in a single atomic transaction.
 
-    Before altering an existing ledger, copies it to <db>.v2.bak or <db>.v1.bak
+    Before altering an existing ledger, copies it to <db>.v3.bak, .v2.bak or .v1.bak
     (mode 0600), or to a new name if that exists. Refuses
     user_version > CURRENT_SCHEMA_VERSION. Existing rows get no client: client
-    names are never read out of old keys.
+    names are never read out of old keys. They get no audit data either.
 
     The caller must hold the ledger's lock exclusively if the ledger is older
     (open_current_ledger does).
@@ -527,22 +612,27 @@ def migrate_database(conn: sqlite3.Connection) -> int:
         if version == CURRENT_SCHEMA_VERSION:
             _add_v3_indexes(conn)  # no change unless something is missing
             _check_rate_columns(conn)
+            _add_v4(conn, upgrading=False)
             return version
 
         db_file = _get_db_file_path(conn)
         if db_file and any(_table_exists(conn, t) for t in ("usage", "reservations", "entries")):
             _backup_before_upgrade(db_file, version)
 
-        for statement in _V1_SCHEMA:
-            conn.execute(statement)
-        _add_v2_columns(conn)
+        expired = (0, 0)
+        if version < 3:
+            for statement in _V1_SCHEMA:
+                conn.execute(statement)
+            _add_v2_columns(conn)
 
-        if version < 2:
-            rows = conn.execute("SELECT id, entry FROM entries WHERE created_at = 0.0").fetchall()
-            conn.executemany(
-                "UPDATE entries SET created_at = ? WHERE id = ?",
-                [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
-            )
+            if version < 2:
+                rows = conn.execute(
+                    "SELECT id, entry FROM entries WHERE created_at = 0.0"
+                ).fetchall()
+                conn.executemany(
+                    "UPDATE entries SET created_at = ? WHERE id = ?",
+                    [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
+                )
 
         conn.execute(
             """CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -552,11 +642,14 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             )"""
         )
         now = time.time()
-        expired = _upgrade_to_v3(conn, now)
+        if version < 3:
+            expired = _upgrade_to_v3(conn, now)
+        _add_v4(conn, upgrading=True)
         applied = (
             (1, "Baseline v1.0 schema"),
             (2, "Schema v2: client accounting, timestamps, rate storage"),
             (3, "Schema v3: integer money, estimated spend, model blocks"),
+            (4, "Schema v4: audit trail columns, append-only entries"),
         )
         conn.executemany(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
@@ -801,11 +894,14 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
     while _begin_retention(conn, stop):
         limit = RETENTION_BATCH_ROWS
         with _commit_or_roll_back(conn):
+            # Opened and closed inside this transaction: never committed open.
+            conn.execute("INSERT INTO retention_window (id, cutoff) VALUES (1, ?)", (cutoff,))
             entries = conn.execute(
                 "DELETE FROM entries WHERE id IN (SELECT id FROM entries"
                 " WHERE created_at > 0 AND created_at < ? ORDER BY created_at LIMIT ?)",
                 (cutoff, limit),
             ).rowcount
+            conn.execute("DELETE FROM retention_window")
             costs = _prune_usage_batch(conn, cutoff, limit)
         # Counted only once committed.
         entries_pruned += entries
@@ -1035,9 +1131,12 @@ def _verify_backup(backup: Path) -> None:
             raise ValueError(f"Unsupported backup schema version: {version}")
 
         tables = dict(_BASE_COLUMNS)
-        if version == 3:
+        if version >= 3:
             tables |= {table: _defined_columns(table) for table in _V3_TABLES}
             tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
+        if version >= 4:
+            tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
+            tables["retention_window"] = {"id", "cutoff"}
         for table, base in tables.items():
             if not _table_exists(conn, table):
                 raise ValueError(f"Backup file missing required table: {table}")
@@ -1098,7 +1197,7 @@ def restore_database(
 
     Checks:
     - Backup exists, passes PRAGMA integrity_check and has the required tables and
-      columns for its version, with user_version in (0, 1, 2, 3).
+      columns for its version, with user_version in (0, 1, 2, 3, 4).
     - If target exists, requires force=True.
     - No process holds the ledger's lock file and no SQLite connection holds the
       database; both stay locked until the restore ends.

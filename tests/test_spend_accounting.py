@@ -202,7 +202,7 @@ def test_migration_converts_money_by_at_most_one_nano_and_never_down(database, s
         execute(database, "PRAGMA user_version = 1")
     before = {t: rows(database, t) for t in ("usage", "reservations", "session_caps")}
     entries = query(database, "SELECT id, entry FROM entries")
-    assert migrate(database) == 3
+    assert migrate(database) == 4
     for table, old, new in (("usage", "cost_gbp", "cost_nano"),
                             ("reservations", "amount_gbp", "amount_nano"),
                             ("session_caps", "cap_gbp", "cap_nano")):
@@ -222,7 +222,7 @@ def test_migration_converts_money_by_at_most_one_nano_and_never_down(database, s
     ]
     assert query(database, "SELECT id, entry FROM entries") == entries
     assert query(database, "SELECT COUNT(*) FROM usage WHERE estimated OR written_off_at") == [(0,)]
-    assert query(database, "SELECT MAX(version) FROM schema_migrations") == [(3,)]
+    assert query(database, "SELECT MAX(version) FROM schema_migrations") == [(4,)]
 
 
 def test_migration_keeps_ids_the_sequence_summaries_and_names_the_backup(database):
@@ -285,14 +285,14 @@ def test_a_failed_upgrade_from_v2_changes_nothing(database, monkeypatch):
         with pytest.raises(sqlite3.OperationalError):
             migrate(database)
     assert dump(database) == before and query(database, "PRAGMA user_version") == [(2,)]
-    assert migrate(database) == 3
+    assert migrate(database) == 4
 
 
 def test_a_v2_backup_restores_and_upgrades(database, tmp_path):
     backup = create_v1_database(tmp_path / "old.bak", V2_DUMP)
     storage.restore_database(backup, database)
     assert budget_store.get_tracker().check_budget("v2-sess").global_spent_gbp > 0.6
-    assert query(database, "PRAGMA user_version") == [(3,)]
+    assert query(database, "PRAGMA user_version") == [(4,)]
 
 
 @pytest.mark.parametrize("how", ["tracker", "migrate", "prune"])
@@ -314,7 +314,7 @@ def test_an_upgrade_is_refused_while_a_process_has_the_ledger_open(database, mon
     finally:
         os.close(held)
     assert cli("migrate", "--db", database).returncode == 0
-    assert query(database, "PRAGMA user_version") == [(3,)]
+    assert query(database, "PRAGMA user_version") == [(4,)]
 
 
 def test_a_start_waits_for_another_ones_upgrade_longer_than_the_refusal_time(
@@ -394,7 +394,7 @@ def test_processes_started_together_upgrade_once(database):
         errors = [p.communicate(timeout=60)[1] for p in processes]
     assert [p.returncode for p in processes] == [0] * 6, errors
     assert len(list(database.parent.glob("ledger.db.v2.bak*"))) == 1
-    assert query(database, "PRAGMA user_version") == [(3,)]
+    assert query(database, "PRAGMA user_version") == [(4,)]
 
 
 # --- AC1: settlement ---
@@ -1131,7 +1131,7 @@ def test_operator_commands_need_schema_3_and_never_migrate(database, tmp_path, c
     create_v1_database(database, V2_DUMP)
     before = dump(database)
     result = cli(*command, "--db", database)
-    assert result.returncode == 1 and "needs schema version 3" in result.stderr
+    assert result.returncode == 1 and "needs schema version 4" in result.stderr
     assert dump(database) == before
     missing = cli(*command, "--db", tmp_path / "mistyped.db")
     assert missing.returncode == 1 and not list(tmp_path.glob("mistyped*"))
@@ -1743,7 +1743,7 @@ def test_a_reset_does_not_unblock_and_the_command_does(tracker, database):
 def test_block_commands_need_schema_3(database, command):
     create_v1_database(database, V2_DUMP)
     result = cli(*command, "--db", database)
-    assert result.returncode == 1 and "needs schema version 3" in result.stderr
+    assert result.returncode == 1 and "needs schema version 4" in result.stderr
 
 
 def test_a_block_survives_retention_backup_and_restore(tracker, database, tmp_path):
