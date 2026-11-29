@@ -20,6 +20,7 @@ ignore = ["S110"]
 ]
 "app/main.py" = [
     "E402", # imports placed beside the exception handler that uses them
+    "F841", # get_settings() runs so that a bad setting stops startup; its value is not used
 ]
 "app/mcp_server.py" = [
     "F841", # exception bound but unused; logger.exception records it
@@ -33,6 +34,13 @@ ignore = ["S110"]
 "core/guard_core.py" = [
     "F401", # unused import of TokenUsage
 ]
+"core/providers/gemini.py" = [
+    "F401", # imports MAX_CLIENTS so that its tests can read the cache bound here
+]
+"core/storage.py" = [
+    "S608", # builds only "?" placeholders, one per id; the ids are bound parameters
+    "B905", # zip(*parts) transposes rows that come from queries of the same five columns
+]
 "sandbox/cloudrun_provider.py" = [
     "S113", # timeout=None on purpose: asyncio.timeout bounds the whole exchange
 ]
@@ -41,6 +49,9 @@ ignore = ["S110"]
 ]
 "sandbox/worker.py" = [
     "S104", # the worker listens on all interfaces inside its container
+    "S108", # the shared directories of the container that the worker purges
+    "S603", # starts this interpreter on the fixed launcher; the code to run goes to its stdin
+    "B023", # owned() reads directory only within the loop pass that opened it
 ]
 "tests/test_app.py" = [
     "F401", # unused imports
@@ -50,8 +61,17 @@ ignore = ["S110"]
     "E731", # lambda marked noqa in the source, which CI ignores
     "F401", # unused import
 ]
+"tests/test_openai_provider.py" = [
+    "F401", # fixtures imported from test_providers, and an unused import of guard_core
+    "F811", # a parameter named after an imported fixture
+    "B905", # zips lists of four that the test writes out
+]
 "tests/test_providers.py" = [
     "F811", # a real defect: test_agent_text is defined twice, so the first never runs
+]
+"tests/test_storage_retention_batches.py" = [
+    "E731", # a local lambda
+    "B008", # the default takes the real function before the test replaces it
 ]
 "ci/check_junit.py" = [
     "S314", # parses the report that pytest wrote earlier in the same job
