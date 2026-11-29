@@ -4,5 +4,6 @@
 reports/
 .venv/
 data/*.db*
+data/sandbox_slots/
 __pycache__/
 .pytest_cache/
