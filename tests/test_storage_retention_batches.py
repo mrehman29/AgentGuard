@@ -174,7 +174,7 @@ def test_a_transaction_does_not_grow_with_the_ledger(tmp_path, monkeypatch, shap
         assert_finished(path)
         assert len(transactions) >= n // batch
         # A batch changes at most its entries, its rows and one summary for each.
-        assert max(changed for _, changed in transactions) <= 3 * batch
+        assert max(changed for _, changed in transactions) <= 3 * batch + 2  # and the retention window's insert and delete
         largest.append(max(work for work, _ in transactions))
     assert largest[1] <= 1.5 * largest[0], largest
 
@@ -212,6 +212,8 @@ def test_every_retention_statement_has_a_bounded_plan(tmp_path):
     by_rowid = ("SEARCH usage USING INTEGER PRIMARY KEY (rowid=?)",)
     # Every statement apply_retention runs. A new one must be added with its plan.
     assert plans == {
+        "INSERT INTO retention_window": {()},
+        "DELETE FROM retention_window": {()},
         "DELETE FROM entries": {(
             "SEARCH entries USING INTEGER PRIMARY KEY (rowid=?)", "LIST SUBQUERY 1",
             "SEARCH entries USING COVERING INDEX entries_created_at (created_at>? AND created_at<?)",

@@ -9,12 +9,12 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
 
-from core import budget_store, guard_core
+from core import audit, budget_store, guard_core
+from core.audit import DecisionTrace
 from core.schemas import (
     EXECUTABLE_TOOL,
     MAX_OUTPUT_CHARS,
@@ -22,13 +22,11 @@ from core.schemas import (
     CommitCancelled,
     Decision,
     GuardEvaluation,
-    LedgerEntry,
     PipelineStepResult,
     SandboxRequest,
     SandboxResult,
     Source,
     error_block,
-    ledger_outcome,
 )
 from sandbox import get_sandbox_provider
 
@@ -82,17 +80,11 @@ def _safe_text(value: object) -> str:
     return str(value).encode("utf-8", "replace").decode()
 
 
-async def _arecord(session_id: str, source: Source, label: str, guard: GuardEvaluation) -> None:
+async def _arecord(
+    session_id: str, source: Source, label: str, guard: GuardEvaluation, trace: DecisionTrace
+) -> None:
     await budget_store.get_tracker().arecord(
-        LedgerEntry(
-            time=datetime.now(UTC),
-            source=source,
-            session_id=session_id,
-            label=label,
-            outcome=ledger_outcome(guard),
-            cost_gbp=guard.cost_gbp,
-            estimated=guard.cost_estimated,
-        )
+        audit.decision_entry(trace, guard, session_id=session_id, source=source, label=label)
     )
 
 
@@ -105,6 +97,7 @@ async def execute_guarded(
     source: Source = "web",
     label: str = "step 1/1",
     on_event: Callable[[str, Any], None] | None = None,
+    trace: DecisionTrace | None = None,
 ) -> PipelineStepResult:
     """Evaluate one action, record it once, and execute it only if allowed."""
     start = time.perf_counter()
@@ -114,6 +107,9 @@ async def execute_guarded(
     tool_args: dict = {}
 
     try:
+        # From what was received, before any check: a rejected value is hashed too.
+        if trace is None:
+            trace = audit.trace(audit.new_request_id(), tool_name, args)
         # Snapshot first: what is evaluated is exactly what runs.
         _check_caller_values(intent, tool_name, session_id, args)
         tool_args = copy.deepcopy(args)
@@ -139,6 +135,7 @@ async def execute_guarded(
                 label=label,
                 on_event=on_event,
                 record=False,
+                trace=trace,
             )
         except CommitCancelled as exc:
             cancelled = error_block(
@@ -148,14 +145,14 @@ async def execute_guarded(
                 cost_estimated=exc.result.estimated,
             )
             try:
-                await _arecord(session_id, source, label, cancelled)
+                await _arecord(session_id, source, label, cancelled, trace)
             except Exception:
                 logger.exception("ledger update failed")
             raise
         except asyncio.CancelledError:
             cancelled = error_block("Guard error: cancelled.", latency_ms=_elapsed_ms(start))
             try:
-                await _arecord(session_id, source, label, cancelled)
+                await _arecord(session_id, source, label, cancelled, trace)
             except Exception:
                 logger.exception("ledger update failed")
             raise
@@ -163,6 +160,8 @@ async def execute_guarded(
             logger.exception("guard evaluation failed")
             guard = error_block("Guard error: evaluation failed.", latency_ms=_elapsed_ms(start))
 
+    if trace is None:
+        trace = audit.trace(audit.new_request_id(), tool_name, args, store_input=False)
     intent, tool_name = _safe_text(intent), _safe_text(tool_name)
     session_id = _safe_text(session_id)
     try:
@@ -186,14 +185,14 @@ async def execute_guarded(
     except asyncio.CancelledError:
         # The call may already be charged: record the verdict before stopping.
         try:
-            await _arecord(session_id, source, label, guard)
+            await _arecord(session_id, source, label, guard, trace)
         except Exception:
             logger.exception("ledger update failed")
         raise
     except Exception:
         guard = ledger_error(guard)
     try:
-        await _arecord(session_id, source, label, guard)
+        await _arecord(session_id, source, label, guard, trace)
     except Exception:
         guard = ledger_error(guard)
 

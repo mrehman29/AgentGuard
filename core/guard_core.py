@@ -10,10 +10,10 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import Any
 
-from core import budget_store, metering
+from core import audit, budget_store, metering
+from core.audit import DecisionTrace, classifier_payload
 from core.config import get_settings, token_cost_gbp
 from core.providers import ModelError, ModelReply, get_provider
 from core.schemas import (
@@ -22,14 +22,12 @@ from core.schemas import (
     CommitCancelled,
     Decision,
     GuardEvaluation,
-    LedgerEntry,
     OwaspTag,
     OwaspVerdict,
     Source,
     Stage,
     TokenUsage,
     error_block,
-    ledger_outcome,
 )
 
 logger = logging.getLogger(__name__)
@@ -327,11 +325,6 @@ def _parse_verdict(reply: ModelReply) -> OwaspVerdict:
     return verdict
 
 
-def classifier_payload(tool_name: str, args: dict) -> str:
-    """The user message the classifier is sent."""
-    return json.dumps({"tool_name": tool_name, "args": args}, ensure_ascii=False)
-
-
 def _budget_block(reason: str, gates_passed: list[Stage], start: float) -> GuardEvaluation:
     return GuardEvaluation(
         decision=Decision.BLOCK,
@@ -344,17 +337,11 @@ def _budget_block(reason: str, gates_passed: list[Stage], start: float) -> Guard
     )
 
 
-async def _arecord(session_id: str, source: Source, label: str, guard: GuardEvaluation) -> None:
+async def _arecord(
+    session_id: str, source: Source, label: str, guard: GuardEvaluation, trace: DecisionTrace
+) -> None:
     await budget_store.get_tracker().arecord(
-        LedgerEntry(
-            time=datetime.now(UTC),
-            source=source,
-            session_id=session_id,
-            label=label,
-            outcome=ledger_outcome(guard),
-            cost_gbp=guard.cost_gbp,
-            estimated=guard.cost_estimated,
-        )
+        audit.decision_entry(trace, guard, session_id=session_id, source=source, label=label)
     )
 
 
@@ -363,6 +350,7 @@ async def _classify(
     args: dict,
     session_id: str,
     on_event: Callable[[str, Any], None] | None,
+    trace: DecisionTrace | None = None,
 ) -> GuardEvaluation:
     """Reserve cost, call the model, record actual usage."""
     start = time.perf_counter()
@@ -404,6 +392,8 @@ async def _classify(
 
         # From here settle() owns the reservation: the provider is entered.
         held, reservation = reservation, None
+        if trace is not None:
+            trace.model = f"{model.provider}/{model.model}"
         try:
             settled = await metering.settle(
                 tracker, session_id, held, call, lambda reply: reply.usage,
@@ -466,11 +456,18 @@ async def evaluate_action(
     label: str = "screen",
     on_event: Callable[[str, Any], None] | None = None,
     record: bool = True,
+    trace: DecisionTrace | None = None,
 ) -> GuardEvaluation:
-    """Gates 1-3. on_event("budget_reserved", BudgetStatus) is synchronous."""
+    """Gates 1-3. on_event("budget_reserved", BudgetStatus) is synchronous.
+
+    The entry carries the trace's request id and hash. Without a trace one is made
+    here, so no decision is recorded without them.
+    """
     start = time.perf_counter()
     passed: list[Stage] = []
     try:
+        if trace is None:
+            trace = audit.trace(audit.new_request_id(), tool_name, args)
         tracker = budget_store.get_tracker()
         status: BudgetStatus = await tracker.acheck_budget(session_id)
         if status.is_exceeded:
@@ -484,7 +481,7 @@ async def evaluate_action(
             guard = fast_rule_check(tool_name, args)
             if guard is None:
                 passed.append(Stage.REGEX)
-                guard = await _classify(tool_name, args, session_id, on_event)
+                guard = await _classify(tool_name, args, session_id, on_event, trace)
     except CommitCancelled as exc:
         if record:
             cancelled = error_block(
@@ -492,7 +489,7 @@ async def evaluate_action(
                 exc.result.estimated,
             )
             try:
-                await _arecord(session_id, source, label, cancelled)
+                await _arecord(session_id, source, label, cancelled, trace)
             except Exception:
                 logger.exception("ledger update failed")
         raise
@@ -501,7 +498,7 @@ async def evaluate_action(
         if record:
             cancelled = error_block("Guard error: cancelled.", passed, _elapsed_ms(start))
             try:
-                await _arecord(session_id, source, label, cancelled)
+                await _arecord(session_id, source, label, cancelled, trace)
             except Exception:
                 logger.exception("ledger update failed")
         raise
@@ -510,9 +507,11 @@ async def evaluate_action(
         guard = error_block(
             f"Guard error: evaluation failed ({type(exc).__name__}).", passed, _elapsed_ms(start)
         )
+    if trace is None:
+        trace = audit.trace(audit.new_request_id(), tool_name, args, store_input=False)
     if record:
         try:
-            await _arecord(session_id, source, label, guard)
+            await _arecord(session_id, source, label, guard, trace)
         except Exception:
             logger.exception("ledger update failed")
             guard = error_block(

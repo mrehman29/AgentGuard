@@ -91,6 +91,7 @@ class Settings:
     preset3_session_cap_gbp: float
     preset3_max_steps: int
     ledger_retention_days: int = 0
+    audit_store_input: bool = False
     client_budget_cap_gbp: float = 0.10
     auth_mode: str = "required"
     auth_db_path: Path = PROJECT_ROOT / "data" / "auth.db"
@@ -422,6 +423,7 @@ def get_settings() -> Settings:
         preset3_session_cap_gbp=_cap("PRESET3_SESSION_CAP_GBP", 0.0022),
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
+        audit_store_input=_switch("AUDIT_STORE_INPUT"),
         client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),
         auth_mode=auth_mode,
         auth_db_path=auth_db_path,

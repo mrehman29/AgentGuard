@@ -165,6 +165,20 @@ class PipelineStepResult(Frozen):
     budget: BudgetStatus
 
 
+class AuditDetail(Frozen):
+    """What the audit trail keeps beside an entry (stored in columns, see core.audit)."""
+
+    request_id: str  # 32 hex characters, made by the server
+    stage: Stage | None = None
+    risk_score: int | None = None
+    owasp_tag: OwaspTag | None = None
+    reason: str | None = None  # at most 500 characters
+    model: str | None = None  # "provider/model" that was called; None: none was
+    input_sha256: str | None = None
+    input_text: str | None = Field(default=None, repr=False)  # only if AUDIT_STORE_INPUT=1
+    input_truncated: bool = False
+
+
 class LedgerEntry(Frozen):
     time: datetime
     source: Source
@@ -173,6 +187,28 @@ class LedgerEntry(Frozen):
     outcome: Outcome
     cost_gbp: float = Field(ge=0)
     estimated: bool = False
+    # Never serialised: not in the entry JSON, LedgerView, API replies or repr.
+    audit: AuditDetail | None = Field(default=None, exclude=True, repr=False)
+
+    # The audit data is not part of what an entry is: a read back from the database
+    # has none, and must equal what was written.
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LedgerEntry) or type(self) is not type(other):
+            return False
+        return self.model_dump() == other.model_dump()
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.time,
+                self.source,
+                self.session_id,
+                self.label,
+                self.outcome,
+                self.cost_gbp,
+                self.estimated,
+            )
+        )
 
 
 class LedgerView(LedgerEntry):

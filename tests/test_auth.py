@@ -971,7 +971,7 @@ def test_the_route_list_is_known_and_none_changes_settings():
         ("/api/auth/logout", "POST"), ("/api/config", "GET"),
         ("/api/budget/{session_id}", "GET"), ("/api/budget/{session_id}/reset", "POST"),
         ("/api/clients", "GET"), ("/api/clients/{name}/reset", "POST"),
-        ("/api/ledger/recent", "GET"), ("/api/run", "POST"),
+        ("/api/ledger/recent", "GET"), ("/api/audit/export", "GET"), ("/api/run", "POST"),
     }
     assert auth.PUBLIC_PATHS == {"/", "/health"} and auth.PUBLIC_PREFIX == "/static/"
 
@@ -2195,6 +2195,8 @@ async def test_mcp_budgets_and_ledger_are_bound_to_the_key(keys, model):
                     assert smuggled == {"error": "Invalid session_id", "session_id": "invalid"}
                 else:  # a bare verdict: no guard, sandbox or budget of any session
                     assert smuggled["reason"].startswith("Invalid request: session_id must match")
+                    req_id = smuggled.pop("request_id")
+                    assert len(req_id) == 32 and int(req_id, 16) >= 0
                     assert smuggled == error_block(smuggled["reason"]).model_dump(mode="json")
                 assert (len(model), model.executed) == (asked, ran)  # nothing ran
         async with mcp_over_http(keys["bob"]) as (bob, _, _):
@@ -2338,7 +2340,7 @@ AUTH_BLOCKING = (
 TRACKER_BLOCKING = (
     "_create_schema", "check_budget", "try_reserve", "commit", "release", "set_session_cap",
     "reset", "reset_client", "record", "recent_entries", "recent_local_entries",
-    "client_ids", "budget_refusal",
+    "client_ids", "budget_refusal", "audit_page",
 )
 
 
@@ -2386,6 +2388,7 @@ async def test_no_key_or_ledger_work_runs_on_the_event_loop(keys, model, monkeyp
                 client.get("/api/ledger/recent?client=bob", headers=admin),
                 client.get("/api/ledger/recent", headers=admin),
                 client.get("/api/clients", headers=admin),
+                client.get("/api/audit/export", headers=admin),
                 client.post("/api/budget/demo/reset", headers=admin),
                 client.post("/api/clients/alice/reset", headers=admin),
             ]
@@ -2408,14 +2411,14 @@ NO_STORE_PATHS = (
 
 @pytest.mark.parametrize("name", ["root", "alice"])
 def test_responses_for_one_identity_are_never_stored(web, keys, name):
-    for path in (*NO_STORE_PATHS, *(["/api/clients"] if name == "root" else [])):
+    for path in (*NO_STORE_PATHS, *(["/api/clients", "/api/audit/export"] if name == "root" else [])):
         response = web.get(path, headers=bearer(keys[name]))
         assert response.status_code == 200, path
         assert response.headers["cache-control"] == "no-store", path
 
 
 def test_responses_are_never_stored_in_disabled_mode(disabled, web):
-    for path in (*NO_STORE_PATHS, "/api/clients"):
+    for path in (*NO_STORE_PATHS, "/api/clients", "/api/audit/export"):
         assert web.get(path).headers["cache-control"] == "no-store", path
 
 

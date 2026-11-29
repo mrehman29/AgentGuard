@@ -9,13 +9,12 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
 from typing import Any
 
 import anyio
 
-from core import budget_store, guard_core, metering
-from core.config import Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
+from core import audit, budget_store, guard_core, metering
+from core.config import ConfigError, Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
@@ -24,6 +23,7 @@ from core.schemas import (
     GuardEvaluation,
     LedgerEntry,
     OwaspTag,
+    Outcome,
     OwaspVerdict,
     PipelineStepResult,
     RunEvent,
@@ -95,25 +95,33 @@ model_caller: Callable[
 ] = default_model_caller
 
 
-async def _record_turn(
-    tracker: budget_store.SessionBudgetTracker,
+def _turn_entry(
+    request_id: str,
     session_id: str,
-    outcome: str,
+    outcome: Outcome,
     cost_gbp: float,
     estimated: bool = False,
+    model: str | None = None,
+) -> LedgerEntry:
+    return audit.plain_entry(
+        request_id, session_id=session_id, source="web", label="agent turn",
+        outcome=outcome, cost_gbp=cost_gbp, estimated=estimated, model=model,
+    )
+
+
+async def _record_turn(
+    tracker: budget_store.SessionBudgetTracker,
+    request_id: str,
+    session_id: str,
+    outcome: Outcome,
+    cost_gbp: float,
+    estimated: bool = False,
+    model: str | None = None,
 ) -> None:
     """Record an agent turn that is ending in failure. A ledger error is logged."""
     try:
         await tracker.arecord(
-            LedgerEntry(
-                time=datetime.now(UTC),
-                source="web",
-                session_id=session_id,
-                label="agent turn",
-                outcome=outcome,
-                cost_gbp=cost_gbp,
-                estimated=estimated,
-            )
+            _turn_entry(request_id, session_id, outcome, cost_gbp, estimated, model)
         )
     except Exception:
         logger.exception("ledger update failed")
@@ -165,8 +173,10 @@ async def _run_loop_workflow(
     settings: Settings,
     tracker: budget_store.SessionBudgetTracker,
     session_id: str,
+    request_id: str | None = None,
 ) -> None:
     """Preset 3 runaway loop in a unique loop session of the caller's client."""
+    request_id = request_id or audit.new_request_id()
     client_id, _ = budget_store.split_session_key(session_id)
     active_session = budget_store.session_key(client_id, f"loop-{uuid.uuid4().hex[:6]}")
     await tracker.aset_session_cap(active_session, settings.preset3_session_cap_gbp)
@@ -217,6 +227,7 @@ async def _run_loop_workflow(
             source="web",
             label=f"step {step_idx}/{total_steps}",
             on_event=on_loop_event,
+            trace=audit.trace(request_id, tool_name, tool_args),
         )
 
         await queue.put(
@@ -250,8 +261,10 @@ async def _run_standard_workflow(
     preset_id: str | None,
     settings: Settings,
     tracker: budget_store.SessionBudgetTracker,
+    request_id: str | None = None,
 ) -> None:
     """Standard run workflow (presets safe, injection, or custom)."""
+    request_id = request_id or audit.new_request_id()
     active_session = session_id or "demo"
     if budget_cap_gbp is not None:
         await tracker.aset_session_cap(active_session, budget_cap_gbp)
@@ -292,31 +305,44 @@ async def _run_standard_workflow(
             )
 
     try:
-        guard = await guard_core.evaluate_action(
-            tool_name="agent_prompt",
-            args=prompt_args,
-            session_id=active_session,
-            source="web",
-            label="screen",
-            on_event=on_screen_event,
-            record=True,
+        screen_trace = audit.trace(request_id, "agent_prompt", prompt_args)
+    except ConfigError:
+        logger.warning("Prompt screen invalid config during trace")
+        screen_trace = audit.trace(
+            request_id, "agent_prompt", prompt_args, store_input=False
         )
-    except Exception as exc:
-        logger.exception("Prompt screen guard evaluation failed")
         guard = error_block("Guard error. Failing closed.", latency_ms=0)
         try:
             await tracker.arecord(
-                LedgerEntry(
-                    time=datetime.now(UTC),
-                    source="web",
-                    session_id=active_session,
-                    label="screen",
-                    outcome="BLOCK error",
-                    cost_gbp=0.0,
+                audit.decision_entry(
+                    screen_trace, guard, session_id=active_session, source="web", label="screen"
                 )
             )
         except Exception:
             pass
+    else:
+        try:
+            guard = await guard_core.evaluate_action(
+                tool_name="agent_prompt",
+                args=prompt_args,
+                session_id=active_session,
+                source="web",
+                label="screen",
+                on_event=on_screen_event,
+                record=True,
+                trace=screen_trace,
+            )
+        except Exception:
+            logger.exception("Prompt screen guard evaluation failed")
+            guard = error_block("Guard error. Failing closed.", latency_ms=0)
+            try:
+                await tracker.arecord(
+                    audit.decision_entry(
+                        screen_trace, guard, session_id=active_session, source="web", label="screen"
+                    )
+                )
+            except Exception:
+                pass
 
     step_0_result = PipelineStepResult(
         intent="Screen the agent prompt for security policy compliance.",
@@ -360,15 +386,13 @@ async def _run_standard_workflow(
             input_tokens=input_bound, output_tokens=settings.agent.max_output_tokens,
         )
     except BaseException:  # a ledger error or a cancellation: nothing was reserved
-        await _record_turn(tracker, active_session, "ERROR", 0.0)
+        await _record_turn(tracker, request_id, active_session, "ERROR", 0.0)
         raise
 
     if isinstance(found, budget_store.Refusal):
         # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
         gates_passed = [] if budget_before.is_exceeded else [Stage.REGEX]
         reason = found.message
-
-        await _record_turn(tracker, active_session, "BLOCK budget", 0.0)
 
         refused_guard = GuardEvaluation(
             decision=Decision.BLOCK,
@@ -380,6 +404,17 @@ async def _run_standard_workflow(
             gates_passed=gates_passed,
             cost_gbp=0.0,
         )
+        # A decision: the model was not called, so none is recorded.
+        refused_trace = audit.trace(request_id, "agent_prompt", prompt_args)
+        try:
+            await tracker.arecord(
+                audit.decision_entry(
+                    refused_trace, refused_guard,
+                    session_id=active_session, source="web", label="agent turn",
+                )
+            )
+        except Exception:
+            logger.exception("ledger update failed")
         refused_result = PipelineStepResult(
             intent="Evaluate agent model turn.",
             tool_name="agent_turn",
@@ -406,6 +441,7 @@ async def _run_standard_workflow(
         return
 
     reservation_id = found
+    turn_model = f"{settings.agent.provider}/{settings.agent.model}"
     failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
     # No await since the reservation: settle() takes it over at once.
     try:
@@ -420,7 +456,8 @@ async def _run_standard_workflow(
         )
     except CommitCancelled as exc:
         await _record_turn(
-            tracker, active_session, "ERROR", exc.result.cost_gbp, exc.result.estimated
+            tracker, request_id, active_session, "ERROR", exc.result.cost_gbp,
+            exc.result.estimated, turn_model,
         )
         # The queue is unbounded, so this never waits.
         queue.put_nowait(
@@ -428,10 +465,12 @@ async def _run_standard_workflow(
         )
         raise
     except asyncio.CancelledError:  # while releasing a call with nothing to bill
-        await _record_turn(tracker, active_session, "ERROR", 0.0)
+        await _record_turn(tracker, request_id, active_session, "ERROR", 0.0, False, turn_model)
         raise
     except metering.SettlementFailed as exc:
-        await _record_turn(tracker, active_session, "ERROR", exc.result.cost_gbp, True)
+        await _record_turn(
+            tracker, request_id, active_session, "ERROR", exc.result.cost_gbp, True, turn_model
+        )
         await queue.put(failed)
         return
 
@@ -446,10 +485,12 @@ async def _run_standard_workflow(
             logger.warning("agent turn failed: %s", type(settled.error).__name__)
         await _record_turn(
             tracker,
+            request_id,
             active_session,
             "ERROR",
             charge.cost_gbp if charge else 0.0,
             charge.estimated if charge else False,
+            turn_model,
         )
         await queue.put(failed)
         return
@@ -459,14 +500,9 @@ async def _run_standard_workflow(
         # Charged either way: unusable output still costs.
         unusable = not tool_call and not (text_reply or "").strip()
         await tracker.arecord(
-            LedgerEntry(
-                time=datetime.now(UTC),
-                source="web",
-                session_id=active_session,
-                label="agent turn",
-                outcome="ERROR" if unusable else "OK",
-                cost_gbp=charge.cost_gbp,
-                estimated=charge.estimated,
+            _turn_entry(
+                request_id, active_session, "ERROR" if unusable else "OK",
+                charge.cost_gbp, charge.estimated, turn_model,
             )
         )
     except Exception as exc:
@@ -541,6 +577,7 @@ async def _run_standard_workflow(
         source="web",
         label="step 1/1",
         on_event=on_tool_event,
+        trace=audit.trace(request_id, tool_name, tool_args),
     )
 
     await queue.put(
@@ -579,7 +616,8 @@ async def run_agent_workflow(
 
     settings = get_settings()
     tracker = budget_store.get_tracker()
-    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    request_id = audit.new_request_id()
+    run_id = f"run_{request_id}"  # a run's events name its audit id
 
     # Map preset
     preset_id: str | None = None
@@ -598,7 +636,7 @@ async def run_agent_workflow(
         try:
             if preset_id == "loop":
                 await _run_loop_workflow(
-                    queue, run_id, provider, settings, tracker, session_id
+                    queue, run_id, provider, settings, tracker, session_id, request_id
                 )
             else:
                 await _run_standard_workflow(
@@ -611,6 +649,7 @@ async def run_agent_workflow(
                     preset_id,
                     settings,
                     tracker,
+                    request_id,
                 )
         except Exception as exc:
             logger.exception("Workflow execution error")

@@ -40,11 +40,15 @@ from core.schemas import (
     TokenUsage,
 )
 from core.storage import (
+    AUDIT_PAGE_LIMIT,
+    AuditPage,
+    AuditQuery,
     EstimatedTotals,
     ModelBlock,
     RetentionStats,
     WriteOff,
     apply_retention,
+    audit_page as storage_audit_page,
     backup_database,
     estimated_report,
     model_blocks,
@@ -768,10 +772,26 @@ class SessionBudgetTracker:
     def record(self, entry: LedgerEntry) -> None:
         client_id, _ = split_session_key(entry.session_id)
         created_at = entry.time.timestamp()
+        detail = entry.audit
+        values: tuple = (None,) * 8 + (0,)
+        if detail is not None:
+            values = (
+                detail.request_id,
+                detail.stage.value if detail.stage else None,
+                detail.risk_score,
+                detail.owasp_tag.value if detail.owasp_tag else None,
+                detail.reason,
+                detail.model,
+                detail.input_sha256,
+                detail.input_text,
+                int(detail.input_truncated),
+            )
         with self._transaction() as db:
             db.execute(
-                "INSERT INTO entries (entry, created_at, client_id) VALUES (?, ?, ?)",
-                (entry.model_dump_json(), created_at, client_id),
+                "INSERT INTO entries (entry, created_at, client_id, request_id, stage,"
+                " risk_score, owasp_tag, reason, model, input_sha256, screened_input,"
+                " input_truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (entry.model_dump_json(), created_at, client_id, *values),
             )
 
     def recent_entries(self, limit: int = 50, client_id: str | None = None) -> list[LedgerEntry]:
@@ -800,6 +820,19 @@ class SessionBudgetTracker:
                 (limit,),
             ).fetchall()
         return [LedgerEntry.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def audit_page(
+        self,
+        query: AuditQuery,
+        after: int = 0,
+        limit: int = AUDIT_PAGE_LIMIT,
+        *,
+        include_input: bool = False,
+    ) -> AuditPage:
+        with self._transaction("DEFERRED") as db:
+            return storage_audit_page(
+                db, query, after=after, limit=limit, include_input=include_input
+            )
 
     def client_ids(self) -> list[str]:
         """Every client with usage, a reservation or an audit entry, sorted."""
@@ -862,9 +895,9 @@ class SessionBudgetTracker:
             raise cancelled
         return result
 
-    async def _read(self, func: Callable[..., T], *args: Any) -> T:
+    async def _read(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._read_executor, partial(func, *args))
+        return await loop.run_in_executor(self._read_executor, partial(func, *args, **kwargs))
 
     async def areserve(
         self,
@@ -959,6 +992,18 @@ class SessionBudgetTracker:
 
     async def arecent_local_entries(self, limit: int = 50) -> list[LedgerEntry]:
         return await self._read(self.recent_local_entries, limit)
+
+    async def aaudit_page(
+        self,
+        query: AuditQuery,
+        after: int = 0,
+        limit: int = AUDIT_PAGE_LIMIT,
+        *,
+        include_input: bool = False,
+    ) -> AuditPage:
+        return await self._read(
+            self.audit_page, query, after, limit, include_input=include_input
+        )
 
     async def aclient_ids(self) -> list[str]:
         return await self._read(self.client_ids)

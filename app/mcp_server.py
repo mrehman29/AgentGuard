@@ -6,7 +6,6 @@ Exposes FastMCP tools for policy checking, sandboxed execution, and budget statu
 import json
 import logging
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +13,11 @@ import mcp as mcp_sdk
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from core import auth, budget_store, guard_core
+from core import audit, auth, budget_store, guard_core
 from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
-from core.schemas import LedgerEntry, error_block
+from core.config import ConfigError
+from core.schemas import GuardEvaluation, error_block
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +154,37 @@ def _caller() -> auth.Principal | None:
     return principal
 
 
+async def _record_refusal(
+    tracker: budget_store.SessionBudgetTracker,
+    tr: audit.DecisionTrace,
+    guard: GuardEvaluation,
+    session_id: str,
+    label: str,
+) -> None:
+    """Record a decision that is not going to be screened. A ledger error is ignored:
+    the caller is refused either way.
+    """
+    try:
+        await tracker.arecord(
+            audit.decision_entry(tr, guard, session_id=session_id, source="mcp", label=label)
+        )
+    except Exception:
+        logger.warning("ledger update failed")
+
+
+def _safe_trace(
+    request_id: str, tool_name: Any, args: Any, *, raw: str | None = None
+) -> audit.DecisionTrace:
+    try:
+        return audit.trace(request_id, tool_name, args, raw=raw)
+    except ConfigError:
+        return audit.trace(request_id, tool_name, args, raw=raw, store_input=False)
+
+
+def _reply(guard: GuardEvaluation, request_id: str) -> dict[str, Any]:
+    return {**guard.model_dump(), "request_id": request_id}
+
+
 def _unidentified() -> dict[str, Any]:
     return error_block("Authentication required.").model_dump()
 
@@ -179,11 +210,12 @@ async def guard_check_action(
     if principal is None:
         return _unidentified()
     client = principal.namespace
+    request_id = audit.new_request_id()
     try:
         tracker = budget_store.get_tracker()
     except Exception:
         logger.exception("MCP guard_check_action budget tracker unavailable")
-        return error_block("Guard error. Failing closed.").model_dump()
+        return _reply(error_block("Guard error. Failing closed."), request_id)
 
     try:
         tool_name = _validate_arg_str(tool_name, "tool_name", max_len=64)
@@ -193,21 +225,22 @@ async def guard_check_action(
         if not isinstance(args, dict):
             raise ValueError("args_json must be a JSON object")
     except Exception as exc:
-        try:
-            await tracker.arecord(
-                LedgerEntry(
-                    time=datetime.now(UTC),
-                    source="mcp",
-                    session_id=session_key(client, _safe_session_id(session_id)),
-                    label="check",
-                    outcome="BLOCK error",
-                    cost_gbp=0.0,
-                ),
-            )
-        except Exception:
-            pass
-        return error_block(f"Invalid request: {exc}.").model_dump()
+        guard = error_block(f"Invalid request: {exc}.")
+        # The received text, hashed as it came.
+        tr = _safe_trace(request_id, tool_name, None, raw=args_json if isinstance(args_json, str) else None)
+        await _record_refusal(
+            tracker, tr, guard, session_key(client, _safe_session_id(session_id)), "check"
+        )
+        return _reply(guard, request_id)
 
+    try:
+        tr = audit.trace(request_id, tool_name, args)
+    except ConfigError:
+        logger.warning("MCP guard_check_action invalid config during trace")
+        tr = audit.trace(request_id, tool_name, args, store_input=False)
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "check")
+        return _reply(guard, request_id)
     try:
         eval_result = await guard_core.evaluate_action(
             tool_name=tool_name,
@@ -216,24 +249,14 @@ async def guard_check_action(
             source="mcp",
             label="check",
             record=True,
+            trace=tr,
         )
-        return auth.public_guard(eval_result, principal).model_dump()
-    except Exception as exc:
+        return {**auth.public_guard(eval_result, principal).model_dump(), "request_id": request_id}
+    except Exception:
         logger.exception("MCP guard_check_action failed")
-        try:
-            await tracker.arecord(
-                LedgerEntry(
-                    time=datetime.now(UTC),
-                    source="mcp",
-                    session_id=session_key(client, session_id),
-                    label="check",
-                    outcome="BLOCK error",
-                    cost_gbp=0.0,
-                ),
-            )
-        except Exception:
-            pass
-        return error_block("Guard error. Failing closed.").model_dump()
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "check")
+        return _reply(guard, request_id)
 
 
 @mcp.tool()
@@ -245,11 +268,12 @@ async def guard_execute_sandbox(
     if principal is None:
         return _unidentified()
     client = principal.namespace
+    request_id = audit.new_request_id()
     try:
         tracker = budget_store.get_tracker()
     except Exception:
         logger.exception("MCP guard_execute_sandbox budget tracker unavailable")
-        return error_block("Guard error. Failing closed.").model_dump()
+        return _reply(error_block("Guard error. Failing closed."), request_id)
 
     try:
         code = _validate_arg_str(code, "code", max_len=20_000)
@@ -257,20 +281,21 @@ async def guard_execute_sandbox(
         if provider is not None:
             provider = _validate_arg_str(provider, "provider", max_len=32)
     except Exception as exc:
-        try:
-            await tracker.arecord(
-                LedgerEntry(
-                    time=datetime.now(UTC),
-                    source="mcp",
-                    session_id=session_key(client, _safe_session_id(session_id)),
-                    label="execute",
-                    outcome="BLOCK error",
-                    cost_gbp=0.0,
-                ),
-            )
-        except Exception:
-            pass
-        return error_block(f"Invalid request: {exc}.").model_dump()
+        guard = error_block(f"Invalid request: {exc}.")
+        tr = _safe_trace(request_id, "execute_python", None, raw=code if isinstance(code, str) else None)
+        await _record_refusal(
+            tracker, tr, guard, session_key(client, _safe_session_id(session_id)), "execute"
+        )
+        return _reply(guard, request_id)
+
+    try:
+        tr = audit.trace(request_id, "execute_python", {"code": code})
+    except ConfigError:
+        logger.warning("MCP guard_execute_sandbox invalid config during trace")
+        tr = audit.trace(request_id, "execute_python", {"code": code}, store_input=False)
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "execute")
+        return _reply(guard, request_id)
 
     try:
         result = await execute_guarded(
@@ -281,11 +306,12 @@ async def guard_execute_sandbox(
             provider=provider,
             source="mcp",
             label="execute",
+            trace=tr,
         )
-        return auth.public_result(result, principal).model_dump()
+        return {**auth.public_result(result, principal).model_dump(), "request_id": request_id}
     except Exception:
         logger.exception("MCP guard_execute_sandbox failed")
-        return error_block("Guard error. Failing closed.").model_dump()
+        return _reply(error_block("Guard error. Failing closed."), request_id)
 
 
 @mcp.tool()
@@ -302,19 +328,13 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
         return {"error": "Guard error. Failing closed."}
 
     if not _is_session_id(session_id):
-        try:
-            await tracker.arecord(
-                LedgerEntry(
-                    time=datetime.now(UTC),
-                    source="mcp",
-                    session_id=session_key(client, "invalid"),
-                    label="budget",
-                    outcome="BLOCK error",
-                    cost_gbp=0.0,
-                ),
-            )
-        except Exception:
-            pass
+        request_id = audit.new_request_id()
+        guard = error_block("Invalid session_id")
+        tr = _safe_trace(
+            request_id, "guard_get_budget_status", None,
+            raw=session_id if isinstance(session_id, str) else None,
+        )
+        await _record_refusal(tracker, tr, guard, session_key(client, "invalid"), "budget")
         return {"error": "Invalid session_id", "session_id": "invalid"}
 
     try:

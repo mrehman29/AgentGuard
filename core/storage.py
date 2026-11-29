@@ -15,13 +15,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings
+from core.schemas import OwaspTag, Stage
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 # An upgrade needs the ledger to itself. A starting process refuses after this long
 # if others keep the ledger open, and waits this long for another one's upgrade
@@ -167,6 +168,51 @@ _V3_INDEXES = (
     "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
     " WHERE cleared_at IS NULL",
 )
+
+# Schema v4: the audit trail. Nullable columns of the same row as the entry, so the
+# verdict and its audit data are one insert. Old entries keep nulls: nothing recorded
+# these, and inventing them would be false.
+_V4_ENTRY_COLUMNS = (
+    ("request_id", "TEXT"),
+    ("stage", "TEXT"),
+    ("risk_score", "INTEGER"),
+    ("owasp_tag", "TEXT"),
+    ("reason", "TEXT"),
+    ("model", "TEXT"),
+    ("input_sha256", "TEXT"),
+    ("screened_input", "TEXT"),
+    ("input_truncated", "INTEGER NOT NULL DEFAULT 0"),
+)
+_V4_INDEX = (
+    "CREATE INDEX IF NOT EXISTS entries_request_id ON entries (request_id)"
+    " WHERE request_id IS NOT NULL"
+)
+# Only apply_retention opens the window, inside one write transaction that never
+# commits it: no other connection sees it open, and a kill rolls it back.
+_RETENTION_WINDOW = (
+    "CREATE TABLE IF NOT EXISTS retention_window"
+    " (id INTEGER PRIMARY KEY CHECK (id = 1), cutoff REAL NOT NULL)"
+)
+# Written without IF NOT EXISTS: SQLite keeps this text in sqlite_master, and open
+# compares it. entries_no_replace is needed: INSERT OR REPLACE gets past a delete
+# trigger alone.
+_TRIGGERS = {
+    "entries_no_update": (
+        "CREATE TRIGGER entries_no_update BEFORE UPDATE ON entries"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries cannot be changed'); END"
+    ),
+    "entries_no_replace": (
+        "CREATE TRIGGER entries_no_replace BEFORE INSERT ON entries"
+        " WHEN EXISTS (SELECT 1 FROM entries WHERE id = NEW.id)"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries cannot be replaced'); END"
+    ),
+    "entries_no_delete": (
+        "CREATE TRIGGER entries_no_delete BEFORE DELETE ON entries"
+        " WHEN NOT EXISTS (SELECT 1 FROM retention_window"
+        " WHERE OLD.created_at > 0 AND OLD.created_at < cutoff)"
+        " BEGIN SELECT RAISE(ABORT, 'audit entries are removed only by retention'); END"
+    ),
+}
 
 # What a restorable backup must hold. Version 0 and 1 are the v1.0 layout.
 _BASE_COLUMNS = {
@@ -369,10 +415,10 @@ def _snapshot(source: sqlite3.Connection, dest: Path, *, overwrite: bool) -> Non
 
 
 def _backup_before_upgrade(db_file: Path, version: int) -> Path:
-    """Copy the database to <db>.v2.bak (.v1.bak for an older ledger), or to a
-    new name if that one is taken.
+    """Copy the database to <db>.v3.bak or .v2.bak (.v1.bak for an older ledger), or
+    to a new name if that one is taken.
     """
-    bak_path = db_file.with_name(f"{db_file.name}.v{2 if version == 2 else 1}.bak")
+    bak_path = db_file.with_name(f"{db_file.name}.v{version if version in (2, 3) else 1}.bak")
     # A second connection: backing up from the one holding BEGIN IMMEDIATE deadlocks.
     source = sqlite3.connect(db_file, timeout=10.0)
     try:
@@ -421,19 +467,59 @@ def _is_current(conn: sqlite3.Connection) -> bool:
     if get_schema_version(conn) != CURRENT_SCHEMA_VERSION:
         return False
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    wanted = {statement.split()[5] for statement in _V3_INDEXES} | {"model_blocks"}
+    wanted = (
+        {statement.split()[5] for statement in _V3_INDEXES}
+        | {"model_blocks", "retention_window", "entries_request_id"}
+    )
     if not wanted <= names or any(
         not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
     ):
         return False
+    if not {name for name, _ in _V4_ENTRY_COLUMNS} <= _columns(conn, "entries"):
+        return False
     _check_rate_columns(conn)
-    return True
+    return not _triggers_to_create(conn)
 
 
 def _add_v3_indexes(conn: sqlite3.Connection) -> None:
     conn.execute(_MODEL_BLOCKS)
     for statement in _V3_INDEXES:
         conn.execute(statement)
+
+
+def _normal_sql(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def _triggers_to_create(conn: sqlite3.Connection) -> list[str]:
+    """Names of our triggers that are missing. Raises if one was altered."""
+    found = dict(
+        conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    )
+    missing = []
+    for name, ddl in _TRIGGERS.items():
+        if name not in found:
+            missing.append(name)
+        elif _normal_sql(found[name] or "") != _normal_sql(ddl):
+            raise ValueError(
+                f"The ledger's trigger {name} was altered, so audit entries are not protected."
+                " Restore the ledger from a backup, or drop the trigger and start again."
+            )
+    return missing
+
+
+def _add_v4(conn: sqlite3.Connection, *, upgrading: bool) -> None:
+    """Idempotent. The triggers come last: earlier steps may update entries."""
+    present = _columns(conn, "entries")
+    for column, definition in _V4_ENTRY_COLUMNS:
+        if column not in present:
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {column} {definition}")
+    conn.execute(_RETENTION_WINDOW)
+    conn.execute(_V4_INDEX)
+    for name in _triggers_to_create(conn):
+        if not upgrading:
+            logger.error("the audit trigger %s was missing; it is created again", name)
+        conn.execute(_TRIGGERS[name])
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -505,12 +591,12 @@ def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> No
 
 
 def migrate_database(conn: sqlite3.Connection) -> int:
-    """Migrate the database to schema v3 in a single atomic transaction.
+    """Migrate the database to schema v4 in a single atomic transaction.
 
-    Before altering an existing ledger, copies it to <db>.v2.bak or <db>.v1.bak
+    Before altering an existing ledger, copies it to <db>.v3.bak, .v2.bak or .v1.bak
     (mode 0600), or to a new name if that exists. Refuses
     user_version > CURRENT_SCHEMA_VERSION. Existing rows get no client: client
-    names are never read out of old keys.
+    names are never read out of old keys. They get no audit data either.
 
     The caller must hold the ledger's lock exclusively if the ledger is older
     (open_current_ledger does).
@@ -527,22 +613,27 @@ def migrate_database(conn: sqlite3.Connection) -> int:
         if version == CURRENT_SCHEMA_VERSION:
             _add_v3_indexes(conn)  # no change unless something is missing
             _check_rate_columns(conn)
+            _add_v4(conn, upgrading=False)
             return version
 
         db_file = _get_db_file_path(conn)
         if db_file and any(_table_exists(conn, t) for t in ("usage", "reservations", "entries")):
             _backup_before_upgrade(db_file, version)
 
-        for statement in _V1_SCHEMA:
-            conn.execute(statement)
-        _add_v2_columns(conn)
+        expired = (0, 0)
+        if version < 3:
+            for statement in _V1_SCHEMA:
+                conn.execute(statement)
+            _add_v2_columns(conn)
 
-        if version < 2:
-            rows = conn.execute("SELECT id, entry FROM entries WHERE created_at = 0.0").fetchall()
-            conn.executemany(
-                "UPDATE entries SET created_at = ? WHERE id = ?",
-                [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
-            )
+            if version < 2:
+                rows = conn.execute(
+                    "SELECT id, entry FROM entries WHERE created_at = 0.0"
+                ).fetchall()
+                conn.executemany(
+                    "UPDATE entries SET created_at = ? WHERE id = ?",
+                    [(_entry_timestamp(entry), row_id) for row_id, entry in rows],
+                )
 
         conn.execute(
             """CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -552,11 +643,14 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             )"""
         )
         now = time.time()
-        expired = _upgrade_to_v3(conn, now)
+        if version < 3:
+            expired = _upgrade_to_v3(conn, now)
+        _add_v4(conn, upgrading=True)
         applied = (
             (1, "Baseline v1.0 schema"),
             (2, "Schema v2: client accounting, timestamps, rate storage"),
             (3, "Schema v3: integer money, estimated spend, model blocks"),
+            (4, "Schema v4: audit trail columns, append-only entries"),
         )
         conn.executemany(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
@@ -801,11 +895,14 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
     while _begin_retention(conn, stop):
         limit = RETENTION_BATCH_ROWS
         with _commit_or_roll_back(conn):
+            # Opened and closed inside this transaction: never committed open.
+            conn.execute("INSERT INTO retention_window (id, cutoff) VALUES (1, ?)", (cutoff,))
             entries = conn.execute(
                 "DELETE FROM entries WHERE id IN (SELECT id FROM entries"
                 " WHERE created_at > 0 AND created_at < ? ORDER BY created_at LIMIT ?)",
                 (cutoff, limit),
             ).rowcount
+            conn.execute("DELETE FROM retention_window")
             costs = _prune_usage_batch(conn, cutoff, limit)
         # Counted only once committed.
         entries_pruned += entries
@@ -975,6 +1072,240 @@ def _print_blocks(conn: sqlite3.Connection) -> None:
         )
 
 
+
+AUDIT_PAGE_LIMIT = 1000
+SQLITE_MAX_INT = 2**63 - 1
+AUDIT_SCAN_WINDOW = 10_000
+_VALID_SOURCES = ("web", "mcp")
+_VALID_OUTCOMES = (
+    "ALLOW", "FLAG", "BLOCK regex", "BLOCK owasp", "BLOCK budget", "BLOCK error", "OK", "ERROR"
+)
+_VALID_STAGES = tuple(s.value for s in Stage)
+_VALID_TAGS = tuple(t.value for t in OwaspTag)
+
+
+@dataclass(frozen=True)
+class AuditQuery:
+    client: str | None = None
+    session_id: str | None = None
+    request_id: str | None = None
+    source: str | None = None
+    outcome: str | None = None
+    stage: str | None = None
+    tag: str | None = None
+    model: str | None = None
+    since: float | None = None
+    until: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.session_id is not None and self.client is None:
+            raise ValueError("session_id filter requires client")
+        if self.source is not None and self.source not in _VALID_SOURCES:
+            raise ValueError(f"invalid source: {self.source!r}")
+        if self.outcome is not None and self.outcome not in _VALID_OUTCOMES:
+            raise ValueError(f"invalid outcome: {self.outcome!r}")
+        if self.stage is not None and self.stage not in _VALID_STAGES:
+            raise ValueError(f"invalid stage: {self.stage!r}")
+        if self.tag is not None and self.tag not in _VALID_TAGS:
+            raise ValueError(f"invalid tag: {self.tag!r}")
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    rows: list[dict[str, object]]
+    next_after: int | None
+
+
+def _row_to_dict(row: tuple, *, include_input: bool) -> dict[str, object]:
+    (
+        row_id, entry_json, client_id, request_id, stage, risk_score,
+        owasp_tag, reason, model, input_sha256, *rest,
+    ) = row
+    entry = json.loads(entry_json)
+    raw_session = entry["session_id"]
+    if client_id is not None and raw_session.startswith(f"{client_id}:"):
+        bare_session = raw_session[len(client_id) + 1 :]
+    else:
+        bare_session = raw_session
+    out: dict[str, object] = {
+        "id": row_id,
+        "time": entry["time"],
+        "request_id": request_id,
+        "source": entry["source"],
+        "client": client_id if client_id is not None else "local",
+        "session_id": bare_session,
+        "label": entry["label"],
+        "outcome": entry["outcome"],
+        "stage": stage,
+        "risk_score": risk_score,
+        "owasp_tag": owasp_tag,
+        "reason": reason,
+        "model": model,
+        "input_sha256": input_sha256,
+        "cost_gbp": entry["cost_gbp"],
+        "estimated": entry.get("estimated", False),
+    }
+    if include_input:
+        out["input_text"] = rest[0]
+        out["input_truncated"] = bool(rest[1])
+    return out
+
+
+def audit_page(
+    conn: sqlite3.Connection,
+    query: AuditQuery,
+    after: int = 0,
+    limit: int = AUDIT_PAGE_LIMIT,
+    *,
+    include_input: bool = False,
+    max_id: int | None = None,
+) -> AuditPage:
+    """One page of matching entries in ascending id order.
+
+    Examines at most AUDIT_SCAN_WINDOW rows per call so a sparse filter cannot hold a
+    read snapshot or thread for long.
+    """
+    if not 0 <= after <= SQLITE_MAX_INT:
+        raise ValueError(f"after must be between 0 and {SQLITE_MAX_INT}")
+    if not 1 <= limit <= AUDIT_PAGE_LIMIT:
+        raise ValueError(f"limit must be between 1 and {AUDIT_PAGE_LIMIT}")
+
+    clauses: list[str] = ["id > ?", "id <= ?"]
+    params: list[object] = []
+
+    if query.client == "local":
+        clauses.append("client_id IS NULL")
+    elif query.client is not None:
+        clauses.append("client_id = ?")
+        params.append(query.client)
+
+    if query.session_id is not None:
+        stored = query.session_id if query.client == "local" else f"{query.client}:{query.session_id}"
+        clauses.append("json_extract(entry, '$.session_id') = ?")
+        params.append(stored)
+
+    if query.request_id is not None:
+        clauses.append("request_id = ?")
+        params.append(query.request_id)
+    if query.source is not None:
+        clauses.append("json_extract(entry, '$.source') = ?")
+        params.append(query.source)
+    if query.outcome is not None:
+        clauses.append("json_extract(entry, '$.outcome') = ?")
+        params.append(query.outcome)
+    if query.stage is not None:
+        clauses.append("stage = ?")
+        params.append(query.stage)
+    if query.tag is not None:
+        clauses.append("owasp_tag = ?")
+        params.append(query.tag)
+    if query.model is not None:
+        clauses.append("model = ?")
+        params.append(query.model)
+    if query.since is not None:
+        clauses.append("created_at >= ?")
+        params.append(query.since)
+    if query.until is not None:
+        clauses.append("created_at < ?")
+        params.append(query.until)
+
+    input_cols = ", screened_input, input_truncated" if include_input else ""
+    where_sql = " AND ".join(clauses)
+
+    def _run() -> tuple[int, int | None, list[tuple]]:
+        if max_id is not None:
+            w_count, w_max = conn.execute(
+                "SELECT COUNT(*), MAX(id) FROM ("
+                "SELECT id FROM entries WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?"
+                ")",
+                (after, max_id, AUDIT_SCAN_WINDOW),
+            ).fetchone()
+        else:
+            w_count, w_max = conn.execute(
+                "SELECT COUNT(*), MAX(id) FROM ("
+                "SELECT id FROM entries WHERE id > ? ORDER BY id ASC LIMIT ?"
+                ")",
+                (after, AUDIT_SCAN_WINDOW),
+            ).fetchone()
+        if not w_count or w_max is None:
+            return 0, None, []
+
+        rows_found = conn.execute(
+            f"SELECT id, entry, client_id, request_id, stage, risk_score, owasp_tag,"
+            f" reason, model, input_sha256{input_cols} FROM entries"
+            f" WHERE {where_sql} ORDER BY id ASC LIMIT ?",
+            (after, w_max, *params, limit + 1),
+        ).fetchall()
+        return int(w_count), int(w_max), rows_found
+
+    if conn.in_transaction:
+        window_count, window_max_id, raw_rows = _run()
+    else:
+        conn.execute("BEGIN")
+        with _commit_or_roll_back(conn):
+            window_count, window_max_id, raw_rows = _run()
+    if not window_count or window_max_id is None:
+        return AuditPage(rows=[], next_after=None)
+
+    has_more_in_window = len(raw_rows) > limit
+    if has_more_in_window:
+        raw_rows = raw_rows[:limit]
+    rows = [_row_to_dict(r, include_input=include_input) for r in raw_rows]
+    if has_more_in_window:
+        next_after: int | None = int(raw_rows[-1][0])
+    elif window_count == AUDIT_SCAN_WINDOW and (max_id is None or window_max_id < max_id):
+        next_after = int(window_max_id)
+    else:
+        next_after = None
+    return AuditPage(rows=rows, next_after=next_after)
+
+
+def export_audit_ndjson(
+    conn: sqlite3.Connection,
+    query: AuditQuery,
+    *,
+    include_input: bool = False,
+    out_path: Path | None = None,
+) -> int:
+    """Export all matching entries up to the current max id as ASCII NDJSON."""
+
+    def write_lines(stream: Any) -> int:
+        conn.execute("BEGIN")
+        with _commit_or_roll_back(conn):
+            high_water = int(
+                conn.execute("SELECT COALESCE(MAX(id), 0) FROM entries").fetchone()[0]
+            )
+            count = 0
+            after = 0
+            while after < high_water:
+                page = audit_page(
+                    conn, query, after=after, limit=AUDIT_PAGE_LIMIT,
+                    include_input=include_input, max_id=high_water,
+                )
+                for row in page.rows:
+                    stream.write(json.dumps(row, ensure_ascii=True) + "\n")
+                    count += 1
+                if page.next_after is None:
+                    break
+                after = page.next_after
+            return count
+
+    if out_path is None:
+        return write_lines(sys.stdout)
+
+    dest = Path(out_path)
+    if dest.exists():
+        raise FileExistsError(f"Output file already exists and will not be overwritten: {dest}")
+    tmp = _private_temp(dest)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            count = write_lines(f)
+        os.link(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return count
+
+
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).isoformat()
 
@@ -1035,9 +1366,12 @@ def _verify_backup(backup: Path) -> None:
             raise ValueError(f"Unsupported backup schema version: {version}")
 
         tables = dict(_BASE_COLUMNS)
-        if version == 3:
+        if version >= 3:
             tables |= {table: _defined_columns(table) for table in _V3_TABLES}
             tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
+        if version >= 4:
+            tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
+            tables["retention_window"] = {"id", "cutoff"}
         for table, base in tables.items():
             if not _table_exists(conn, table):
                 raise ValueError(f"Backup file missing required table: {table}")
@@ -1050,6 +1384,8 @@ def _verify_backup(backup: Path) -> None:
                 raise ValueError(
                     f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
                 )
+        if version >= 4:
+            _triggers_to_create(conn)
     finally:
         conn.close()
 
@@ -1098,7 +1434,7 @@ def restore_database(
 
     Checks:
     - Backup exists, passes PRAGMA integrity_check and has the required tables and
-      columns for its version, with user_version in (0, 1, 2, 3).
+      columns for its version, with user_version in (0, 1, 2, 3, 4).
     - If target exists, requires force=True.
     - No process holds the ledger's lock file and no SQLite connection holds the
       database; both stay locked until the restore ends.
@@ -1268,7 +1604,21 @@ def main() -> None:
     )
     unblock_parser.add_argument("--provider", required=True)
     unblock_parser.add_argument("--model", required=True)
-    for operator_parser in (estimated_parser, write_off_parser, blocks_parser, unblock_parser):
+    # operator commands: audit export
+    export_parser = subparsers.add_parser("audit-export", help="Export filtered audit entries as NDJSON")
+    export_parser.add_argument("--client", default=None)
+    export_parser.add_argument("--session-id", default=None)
+    export_parser.add_argument("--request-id", default=None)
+    export_parser.add_argument("--source", default=None, choices=_VALID_SOURCES)
+    export_parser.add_argument("--outcome", default=None, choices=_VALID_OUTCOMES)
+    export_parser.add_argument("--stage", default=None, choices=_VALID_STAGES)
+    export_parser.add_argument("--tag", default=None, choices=_VALID_TAGS)
+    export_parser.add_argument("--model", default=None)
+    export_parser.add_argument("--since", type=_zoned_time, default=None)
+    export_parser.add_argument("--until", type=_zoned_time, default=None)
+    export_parser.add_argument("--include-input", action="store_true")
+    export_parser.add_argument("--out", default=None, help="Output file path (mode 0600, must not exist)")
+    for operator_parser in (estimated_parser, write_off_parser, blocks_parser, unblock_parser, export_parser):
         operator_parser.add_argument("--db", default=None, help="SQLite DB path (default from settings)")
 
     args = parser.parse_args()
@@ -1302,7 +1652,7 @@ def main() -> None:
             finally:
                 os.close(fd)
 
-        elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock"):
+        elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock", "audit-export"):
             db_path = Path(args.db) if args.db else get_settings().sqlite_db_path
             with _operator_ledger(db_path) as conn:
                 if args.command == "estimated":
@@ -1314,6 +1664,25 @@ def main() -> None:
                     if not cleared:
                         raise ValueError(f"No block is open for {args.provider} {args.model}")
                     print(f"Cleared {cleared} blocks of {args.provider} {args.model}")
+                elif args.command == "audit-export":
+                    query = AuditQuery(
+                        client=args.client,
+                        session_id=args.session_id,
+                        request_id=args.request_id,
+                        source=args.source,
+                        outcome=args.outcome,
+                        stage=args.stage,
+                        tag=args.tag,
+                        model=args.model,
+                        since=args.since,
+                        until=args.until,
+                    )
+                    out_path = Path(args.out) if args.out else None
+                    count = export_audit_ndjson(
+                        conn, query, include_input=args.include_input, out_path=out_path
+                    )
+                    if out_path is not None:
+                        print(f"Exported {count} audit entries to {out_path}")
                 else:
                     result = write_off_estimated(conn, before=args.before, apply=args.apply)
                     _print_write_off(result, args.before)

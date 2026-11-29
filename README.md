@@ -216,6 +216,7 @@ Settings come from `.env` in the project root; real environment variables overri
 | `GLOBAL_BUDGET_CAP_GBP` | `0.50` | Spend cap across all sessions in the database. Reset does not clear it. |
 | `CLIENT_BUDGET_CAP_GBP` | `0.10` | Spend cap for each client across its sessions, until an admin reset. |
 | `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
+| `AUDIT_STORE_INPUT` | `0` | Store full screened input in the audit ledger (`1`) or SHA-256 hash only (`0`). |
 | `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
 | `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, also by a link, and neither may be the other's `-wal`, `-shm`, `-journal`, `.lock` or `.prune.lock` file. |
 | `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
@@ -477,8 +478,11 @@ AgentGuard stores budget reservations, token usage, and audit logs in SQLite (`S
 The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, and restores:
 
 ```bash
-# Migrate database to schema v3 (runs automatically on startup)
+# Migrate database to schema v4 (runs automatically on startup)
 .venv/bin/python -m core.storage migrate
+
+# Export filtered audit entries as NDJSON (admin/operator only)
+.venv/bin/python -m core.storage audit-export --client alice --out alice-audit.ndjson
 
 # Prune old audit entries and rollup usage older than retention window (default: off)
 .venv/bin/python -m core.storage prune --days 30

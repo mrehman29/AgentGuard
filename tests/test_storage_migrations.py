@@ -38,7 +38,7 @@ def backups(path):
 def test_upgrade_from_the_committed_v1_dump(v1):
     before = dump(v1)
     tracker = budget_store.get_tracker()
-    assert query(v1, "PRAGMA user_version") == [(3,)]
+    assert query(v1, "PRAGMA user_version") == [(4,)]
     [backup] = backups(v1)
     assert backup.name == "ledger.db.v1.bak" and backup.stat().st_mode & 0o777 == 0o600
     assert query(backup, "PRAGMA user_version") == [(0,)] and dump(backup) == before
@@ -99,7 +99,7 @@ def test_a_failed_upgrade_changes_nothing_and_can_be_retried(v1, monkeypatch):
     assert dump(v1) == before and query(v1, "PRAGMA user_version") == [(0,)]
     [first] = backups(v1)
     stamp = first.stat().st_mtime_ns
-    assert migrate(v1) == 3
+    assert migrate(v1) == 4
     # The name was taken: the retry made a new backup and left the first alone.
     assert len(backups(v1)) == 2 and first.stat().st_mtime_ns == stamp
     assert all(dump(b) == before for b in backups(v1))
@@ -166,7 +166,7 @@ def test_concurrent_process_starts_upgrade_once(v1):
     [backup] = backups(v1)
     assert query(backup, "PRAGMA user_version") == [(0,)]
     assert query(backup, "SELECT COUNT(*) FROM usage") == [(20_003,)]
-    assert query(v1, "PRAGMA user_version") == [(3,)]
+    assert query(v1, "PRAGMA user_version") == [(4,)]
 
 
 def test_a_current_ledger_opens_while_another_process_is_writing(tmp_path, monkeypatch):
