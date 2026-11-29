@@ -290,7 +290,7 @@ def test_workflow_keeps_every_rule():
         ("      contents: read\n", "      contents: write\n"),
         ("-euo pipefail {0}", "-eo pipefail {0}"),
         ("runs-on: ubuntu-24.04", "runs-on: self-hosted"),
-        ("    timeout-minutes: 20\n", ""),
+        ("    timeout-minutes: 25\n", ""),
         (CHECKOUT, "actions/checkout@v7"),
         (SETUP_PYTHON, "someone/setup-python@" + "0" * 40),
         ("          persist-credentials: false\n", "          persist-credentials: true\n"),
