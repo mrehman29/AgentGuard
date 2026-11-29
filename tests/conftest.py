@@ -70,3 +70,25 @@ def test_authentication(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTH_MODE", "disabled")
     monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
     monkeypatch.setattr(auth, "_stdio", False)
+
+
+LIMIT_SETTINGS = (
+    "RATE_LIMIT_RPM",
+    "RATE_LIMIT_BURST",
+    "MAX_CONCURRENT_RUNS_PER_CLIENT",
+    "RUN_LEASE_TTL_SEC",
+    "SANDBOX_MAX_CONTAINERS",
+    "SANDBOX_SLOT_WAIT_SEC",
+    "MAX_REQUEST_BODY_BYTES",
+)
+
+
+@pytest.fixture(autouse=True)
+def test_limits(monkeypatch, tmp_path):
+    """Isolate rate/concurrency DB and sandbox slot lockfiles per test."""
+    for name in LIMIT_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RATE_LIMIT_BURST", "1000")
+    monkeypatch.setenv("RATE_LIMIT_RPM", "6000")
+    monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "100")
+    monkeypatch.setenv("LIMITS_DB_PATH", str(tmp_path / "limits.db"))

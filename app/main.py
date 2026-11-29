@@ -5,9 +5,10 @@ import json
 import logging
 from datetime import datetime
 import re
+import sqlite3
 import sys
-from collections.abc import AsyncIterator, Awaitable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import allows_host, allows_origin, mcp
-from core import audit, auth, budget_store
+from core import audit, auth, budget_store, limits
 from core.budget_store import only_dots, session_key, split_session_key
 from core.config import PROJECT_ROOT, get_settings
 from core.schemas import (
@@ -148,6 +149,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await asyncio.get_running_loop().run_in_executor(None, budget_store.get_tracker)
     if settings.auth_mode == "required":
         await auth.check_store_at_startup()
+    await limits.acheck_store_at_startup()
     try:
         async with mcp.session_manager.run():
             yield
@@ -308,9 +310,125 @@ class RewriteMcpMiddleware:
         await self.app(scope, receive, send)
 
 
-# The last added runs first: Host checks, Origin check, authentication, MCP
-# request checks, route.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_ASCII_DIGITS = re.compile(r"[0-9]+", re.ASCII)
+
+
+class BodySizeLimitMiddleware:
+    """Enforce MAX_REQUEST_BODY_BYTES before JSON, Pydantic, or MCP SDK parsing."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        headers = Headers(scope=scope)
+        content_lengths = headers.getlist("content-length")
+        content_length = 0
+        if content_lengths:
+            if len(set(content_lengths)) > 1 or any(
+                not _ASCII_DIGITS.fullmatch(val) for val in content_lengths
+            ):
+                auth.log_refusal(scope, 400, "invalid content-length header")
+                response = JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+                return await response(scope, receive, send)
+            content_length = int(content_lengths[0])
+
+        max_bytes = get_settings().max_request_body_bytes
+        if content_length > max_bytes:
+            auth.log_refusal(scope, 413, "request body too large")
+            response = JSONResponse(
+                status_code=413,
+                content={"detail": "Request body too large."},
+            )
+            return await response(scope, receive, send)
+
+        if (
+            scope["method"] not in _BODY_METHODS
+            and "transfer-encoding" not in headers
+            and content_length == 0
+        ):
+            return await self.app(scope, receive, send)
+
+        chunks: list[bytes] = []
+        total = 0
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body = message.get("body", b"")
+            total += len(body)
+            if total > max_bytes:
+                auth.log_refusal(scope, 413, "request body too large")
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body too large."},
+                )
+                return await response(scope, receive, send)
+            if body:
+                chunks.append(body)
+            more_body = bool(message.get("more_body", False))
+
+        buffered = b"".join(chunks)
+        sent_body = False
+
+        async def replay_receive() -> Any:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+class McpLimitMiddleware:
+    """Enforce per-client rate limits on /mcp before MCP SDK parsing or dispatch."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or not auth.is_mcp_path(get_route_path(scope)):
+            return await self.app(scope, receive, send)
+
+        principal = scope.get(auth.PRINCIPAL_SCOPE_KEY)
+        if principal is not None:
+            try:
+                decision = await limits.rate_limiter.acheck_and_consume(limits.client_key(principal))
+            except (sqlite3.Error, limits.LimitsStoreError):
+                logger.exception("Limits store unavailable for MCP request")
+                auth.log_refusal(scope, 503, "limits store unavailable")
+                response = JSONResponse(
+                    status_code=503,
+                    content={"detail": "Service unavailable."},
+                )
+                return await response(scope, receive, send)
+            if not decision.allowed:
+                auth.log_refusal(scope, 429, "rate limit exceeded")
+                response = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Try again later."},
+                    headers={"Retry-After": str(decision.retry_after_sec)},
+                )
+                return await response(scope, receive, send)
+
+        await self.app(scope, receive, send)
+
+
+# The last added runs first: Host checks, Origin check, RewriteMcp, Auth,
+# BodySizeLimit, McpLimit, McpRequest, route.
 app.add_middleware(McpRequestMiddleware)
+app.add_middleware(McpLimitMiddleware)
+app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(auth.AuthMiddleware)
 app.add_middleware(RewriteMcpMiddleware)
 app.add_middleware(OriginMiddleware)
@@ -722,11 +840,70 @@ async def export_audit(
     return Response(content=body, media_type="application/x-ndjson", headers=headers)
 
 
+class _LeasedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees shielded run-lease release on completion or cancel."""
+
+    def __init__(self, *args: Any, release: Callable[[], Awaitable[None]], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await asyncio.shield(self._release())
+
+
 @app.post("/api/run")
-async def run_agent(req: RunRequest, request: Request) -> StreamingResponse:
+async def run_agent(req: RunRequest, request: Request) -> Response:
     principal = _principal(request)
+    key = limits.client_key(principal)
+    try:
+        decision = await limits.rate_limiter.acheck_and_consume(key)
+    except (sqlite3.Error, limits.LimitsStoreError) as exc:
+        raise _unavailable(request, exc) from exc
+    if not decision.allowed:
+        auth.log_refusal(request.scope, 429, "rate limit exceeded")
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Try again later."},
+            headers={"Retry-After": str(decision.retry_after_sec)},
+        )
+
     if not req.prompt and req.preset != "loop":
         raise HTTPException(status_code=400, detail="Prompt is required.")
+
+    try:
+        lease_id = await limits.acquire_lease_cancellable(limits.run_limiter, key)
+    except (sqlite3.Error, limits.LimitsStoreError) as exc:
+        raise _unavailable(request, exc) from exc
+    if lease_id is None:
+        auth.log_refusal(request.scope, 429, "concurrent run limit exceeded")
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many concurrent runs for this client."},
+            headers={"Retry-After": "1"},
+        )
+
+    ttl_sec = get_settings().run_lease_ttl_sec
+    heartbeat = asyncio.create_task(
+        limits.run_lease_heartbeat(limits.run_limiter, lease_id, ttl_sec)
+    )
+    released = False
+
+    async def release_once() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        if not heartbeat.done():
+            heartbeat.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat
+        try:
+            await limits.run_limiter.arelease(lease_id)
+        except Exception:
+            logger.exception("Failed to release run lease %s", lease_id)
 
     async def event_generator() -> AsyncIterator[str]:
         gen = run_agent_workflow(
@@ -752,9 +929,13 @@ async def run_agent(req: RunRequest, request: Request) -> StreamingResponse:
                     yield err_ev.to_ndjson()
                     break
         finally:
-            await gen.aclose()
+            try:
+                await gen.aclose()
+            finally:
+                await asyncio.shield(release_once())
 
-    return StreamingResponse(
+    return _LeasedStreamingResponse(
         event_generator(),
         media_type="application/x-ndjson",
+        release=release_once,
     )

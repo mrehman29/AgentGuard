@@ -9,9 +9,9 @@ import time
 from contextlib import suppress
 from datetime import datetime
 from uuid import uuid4
-from weakref import WeakKeyDictionary
 
 from core.config import Settings, get_settings
+from core.limits import SandboxBusyError, sandbox_slot_pool
 from core.schemas import MAX_OUTPUT_CHARS, SandboxRequest, SandboxResult
 from sandbox.base import SandboxProvider
 from sandbox.subprocesses import close_process
@@ -194,12 +194,6 @@ async def _destroy(name: str, process: asyncio.subprocess.Process, io: asyncio.F
 
 
 _swept = False
-_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
-
-
-def _slot() -> asyncio.Semaphore:
-    """The run limit. One semaphore per event loop: asyncio binds them to a loop."""
-    return _slots.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(MAX_PARALLEL_RUNS))
 
 
 async def _remove_stale_containers() -> None:
@@ -301,9 +295,13 @@ class DockerSandboxProvider(SandboxProvider):
     provider_name = "docker"
 
     async def execute(self, request: SandboxRequest) -> SandboxResult:
+        wait_start = time.monotonic()
         await _remove_stale_containers()
-        async with _slot():  # waiting for a slot does not count against the deadline
-            return await self._run(request)
+        try:
+            async with sandbox_slot_pool.acquire():  # waiting for a slot does not count against the deadline
+                return await self._run(request)
+        except (SandboxBusyError, OSError):
+            return self._unavailable("sandbox container limit reached; try again later.", wait_start)
 
     async def _run(self, request: SandboxRequest) -> SandboxResult:
         start = time.monotonic()
