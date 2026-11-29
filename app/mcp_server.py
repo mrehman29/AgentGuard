@@ -16,6 +16,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from core import audit, auth, budget_store, guard_core
 from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
+from core.config import ConfigError
 from core.schemas import GuardEvaluation, error_block
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,15 @@ async def _record_refusal(
         logger.warning("ledger update failed")
 
 
+def _safe_trace(
+    request_id: str, tool_name: Any, args: Any, *, raw: str | None = None
+) -> audit.DecisionTrace:
+    try:
+        return audit.trace(request_id, tool_name, args, raw=raw)
+    except ConfigError:
+        return audit.trace(request_id, tool_name, args, raw=raw, store_input=False)
+
+
 def _reply(guard: GuardEvaluation, request_id: str) -> dict[str, Any]:
     return {**guard.model_dump(), "request_id": request_id}
 
@@ -217,13 +227,20 @@ async def guard_check_action(
     except Exception as exc:
         guard = error_block(f"Invalid request: {exc}.")
         # The received text, hashed as it came.
-        tr = audit.trace(request_id, tool_name, None, raw=args_json if isinstance(args_json, str) else None)
+        tr = _safe_trace(request_id, tool_name, None, raw=args_json if isinstance(args_json, str) else None)
         await _record_refusal(
             tracker, tr, guard, session_key(client, _safe_session_id(session_id)), "check"
         )
         return _reply(guard, request_id)
 
-    tr = audit.trace(request_id, tool_name, args)
+    try:
+        tr = audit.trace(request_id, tool_name, args)
+    except ConfigError:
+        logger.warning("MCP guard_check_action invalid config during trace")
+        tr = audit.trace(request_id, tool_name, args, store_input=False)
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "check")
+        return _reply(guard, request_id)
     try:
         eval_result = await guard_core.evaluate_action(
             tool_name=tool_name,
@@ -265,10 +282,19 @@ async def guard_execute_sandbox(
             provider = _validate_arg_str(provider, "provider", max_len=32)
     except Exception as exc:
         guard = error_block(f"Invalid request: {exc}.")
-        tr = audit.trace(request_id, "execute_python", None, raw=code if isinstance(code, str) else None)
+        tr = _safe_trace(request_id, "execute_python", None, raw=code if isinstance(code, str) else None)
         await _record_refusal(
             tracker, tr, guard, session_key(client, _safe_session_id(session_id)), "execute"
         )
+        return _reply(guard, request_id)
+
+    try:
+        tr = audit.trace(request_id, "execute_python", {"code": code})
+    except ConfigError:
+        logger.warning("MCP guard_execute_sandbox invalid config during trace")
+        tr = audit.trace(request_id, "execute_python", {"code": code}, store_input=False)
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "execute")
         return _reply(guard, request_id)
 
     try:
@@ -280,7 +306,7 @@ async def guard_execute_sandbox(
             provider=provider,
             source="mcp",
             label="execute",
-            trace=audit.trace(request_id, "execute_python", {"code": code}),
+            trace=tr,
         )
         return {**auth.public_result(result, principal).model_dump(), "request_id": request_id}
     except Exception:
@@ -304,7 +330,7 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
     if not _is_session_id(session_id):
         request_id = audit.new_request_id()
         guard = error_block("Invalid session_id")
-        tr = audit.trace(
+        tr = _safe_trace(
             request_id, "guard_get_budget_status", None,
             raw=session_id if isinstance(session_id, str) else None,
         )

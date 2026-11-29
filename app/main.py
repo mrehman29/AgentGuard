@@ -677,7 +677,7 @@ async def export_audit(
     model: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    after: int = Query(default=0, ge=0),
+    after: int = Query(default=0, ge=0, le=2**63 - 1),
     limit: int = Query(default=AUDIT_PAGE_LIMIT, ge=1, le=AUDIT_PAGE_LIMIT),
     include_input: bool = Query(default=False),
 ) -> Response:

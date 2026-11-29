@@ -362,6 +362,7 @@ def test_audit_never_reaches_serialisation():
 
 
 async def test_input_is_not_stored_unless_asked(env, monkeypatch):
+    monkeypatch.delenv("AUDIT_STORE_INPUT", raising=False)
     marker = "UNIQUE-MARKER-123"
     args = {"code": f"print('{marker}')"}
     await guard_core.evaluate_action("execute_python", args, "s")
@@ -458,7 +459,7 @@ def test_entries_are_built_only_in_the_audit_module():
 import asyncio
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
@@ -488,10 +489,22 @@ async def test_cancellation_stores_model_only_when_entered(env, monkeypatch):
     monkeypatch.setattr(gemini, "_client", lambda api_key, base_url: client)
 
     task = asyncio.create_task(guard_core.evaluate_action(*SAFE_CALL, "s"))
-    await entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    try:
+        entered_wait = asyncio.create_task(entered.wait())
+        _, pending = await asyncio.wait(
+            {entered_wait, task}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+        )
+        for pending_task in pending - {task}:
+            pending_task.cancel()
+        if not entered.is_set():
+            raise AssertionError(f"classifier was not entered; task={task}")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     [row] = rows(env)
     assert row["model"] == "gemini/gemini-3.5-flash-lite"
     assert row["stage"] == "OWASP_LLM"
@@ -785,3 +798,128 @@ async def test_non_string_mcp_inputs_produce_null_hash(env, monkeypatch):
     recorded = rows(env)
     assert len(recorded) == 3
     assert all(r["input_sha256"] is None for r in recorded)
+
+
+# --- R3 CodeRabbit fixes ---
+
+
+async def test_mcp_and_agent_loop_handle_invalid_audit_store_input_after_startup(
+    env, monkeypatch
+):
+    from app import agent_loop, mcp_server
+
+    tracker = budget_store.get_tracker()
+    settings = get_settings()
+
+    def broken_store_input():
+        raise ConfigError("AUDIT_STORE_INPUT must be 0 or 1")
+
+    monkeypatch.setattr(audit, "store_input_enabled", broken_store_input)
+    monkeypatch.setattr(auth, "_stdio", True)
+
+    res_check = await mcp_server.guard_check_action("execute_python", '{"code": "1"}', "s")
+    assert res_check["decision"] == "BLOCK" and res_check["request_id"]
+    res_exec = await mcp_server.guard_execute_sandbox("print(1)", "s")
+    assert res_exec["decision"] == "BLOCK" and res_exec["request_id"]
+    res_budget = await mcp_server.guard_get_budget_status("..")
+    assert res_budget["error"] == "Invalid session_id"
+
+    queue: asyncio.Queue = asyncio.Queue()
+    await agent_loop._run_standard_workflow(
+        queue, "run_" + "a" * 32, "hello", "s", None, None, None, settings, tracker, "a" * 32
+    )
+    events = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert events[-1].type == "run_finished"
+    assert events[2].type == "step_finished"
+    assert events[2].result.guard.decision.value == "BLOCK"
+
+    recorded = rows(env)
+    assert len(recorded) == 4
+    assert all(r["screened_input"] is None for r in recorded)
+
+
+def test_ledger_entry_hash_matches_equality_across_timezones():
+    t_utc = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
+    t_plus1 = t_utc.astimezone(timezone(timedelta(hours=1)))
+    e1 = LedgerEntry(
+        time=t_utc, source="web", session_id="s", label="screen", outcome="ALLOW", cost_gbp=0.0
+    )
+    e2 = LedgerEntry(
+        time=t_plus1, source="web", session_id="s", label="screen", outcome="ALLOW", cost_gbp=0.0
+    )
+    assert e1 == e2 and hash(e1) == hash(e2)
+    assert len({e1, e2}) == 1
+
+
+def test_audit_export_rejects_after_above_sqlite_max_int(monkeypatch, tmp_path):
+    db_path = tmp_path / "guard.db"
+    _seed_export_db(db_path)
+    conn = connect(db_path)
+    with pytest.raises(ValueError, match="after"):
+        storage.audit_page(conn, storage.AuditQuery(), after=2**63)
+    conn.close()
+
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setenv("SQLITE_DB_PATH", str(db_path))
+    monkeypatch.setattr(budget_store, "_tracker", None)
+    admin_key = auth.create_key("root", role="admin")
+    with TestClient(app) as client:
+        resp = client.get(
+            f"/api/audit/export?after={2**63}",
+            headers={"Authorization": f"Bearer {admin_key}"},
+        )
+    assert resp.status_code == 422
+
+
+def test_export_audit_ndjson_uses_single_read_transaction(tmp_path):
+    db_path = tmp_path / "multi.db"
+    storage.prepare_database(db_path)
+    conn = connect(db_path)
+    conn.execute("BEGIN")
+    blank = json.dumps({
+        "time": "2026-11-29T12:00:00+00:00",
+        "source": "web", "session_id": "s", "label": "screen",
+        "outcome": "ALLOW", "cost_gbp": 0.0,
+    })
+    conn.executemany(
+        "INSERT INTO entries (entry, created_at, request_id) VALUES (?, 1.0, ?)",
+        [(blank, f"id{i}") for i in range(1050)],
+    )
+    conn.execute("COMMIT")
+
+    tx_events = []
+    conn.set_trace_callback(
+        lambda sql: tx_events.append(sql.strip())
+        if sql.strip().startswith(("BEGIN", "COMMIT", "ROLLBACK"))
+        else None
+    )
+    out = tmp_path / "out.ndjson"
+    count = storage.export_audit_ndjson(conn, storage.AuditQuery(), out_path=out)
+    conn.close()
+    assert count == 1050
+    assert tx_events == ["BEGIN", "COMMIT"]
+
+
+def test_restore_rejects_backup_with_altered_v4_trigger(db, tmp_path):
+    backup = storage.backup_database(db, tmp_path / "bad_trigger.db")
+    bconn = connect(backup)
+    bconn.execute("DROP TRIGGER entries_no_delete")
+    bconn.execute(
+        "CREATE TRIGGER entries_no_delete BEFORE DELETE ON entries BEGIN SELECT 1; END"
+    )
+    bconn.close()
+
+    target = tmp_path / "target.db"
+    with pytest.raises(ValueError, match="altered"):
+        storage.restore_database(backup, target, force=True)
+    assert not target.exists()
+
+    # Missing trigger in backup is still accepted and repaired on open
+    missing_bak = storage.backup_database(db, tmp_path / "missing_trigger.db")
+    mconn = connect(missing_bak)
+    mconn.execute("DROP TRIGGER entries_no_update")
+    mconn.close()
+    storage.restore_database(missing_bak, target, force=True)
+    storage.prepare_database(target)
+    assert target.exists()

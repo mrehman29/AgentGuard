@@ -198,7 +198,17 @@ class LedgerEntry(Frozen):
         return self.model_dump() == other.model_dump()
 
     def __hash__(self) -> int:
-        return hash(self.model_dump_json())
+        return hash(
+            (
+                self.time,
+                self.source,
+                self.session_id,
+                self.label,
+                self.outcome,
+                self.cost_gbp,
+                self.estimated,
+            )
+        )
 
 
 class LedgerView(LedgerEntry):

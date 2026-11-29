@@ -1074,6 +1074,7 @@ def _print_blocks(conn: sqlite3.Connection) -> None:
 
 
 AUDIT_PAGE_LIMIT = 1000
+SQLITE_MAX_INT = 2**63 - 1
 AUDIT_SCAN_WINDOW = 10_000
 _VALID_SOURCES = ("web", "mcp")
 _VALID_OUTCOMES = (
@@ -1164,8 +1165,8 @@ def audit_page(
     Examines at most AUDIT_SCAN_WINDOW rows per call so a sparse filter cannot hold a
     read snapshot or thread for long.
     """
-    if after < 0:
-        raise ValueError("after must be >= 0")
+    if not 0 <= after <= SQLITE_MAX_INT:
+        raise ValueError(f"after must be between 0 and {SQLITE_MAX_INT}")
     if not 1 <= limit <= AUDIT_PAGE_LIMIT:
         raise ValueError(f"limit must be between 1 and {AUDIT_PAGE_LIMIT}")
 
@@ -1267,23 +1268,27 @@ def export_audit_ndjson(
     out_path: Path | None = None,
 ) -> int:
     """Export all matching entries up to the current max id as ASCII NDJSON."""
-    high_water = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM entries").fetchone()[0])
 
     def write_lines(stream: Any) -> int:
-        count = 0
-        after = 0
-        while after < high_water:
-            page = audit_page(
-                conn, query, after=after, limit=AUDIT_PAGE_LIMIT,
-                include_input=include_input, max_id=high_water,
+        conn.execute("BEGIN")
+        with _commit_or_roll_back(conn):
+            high_water = int(
+                conn.execute("SELECT COALESCE(MAX(id), 0) FROM entries").fetchone()[0]
             )
-            for row in page.rows:
-                stream.write(json.dumps(row, ensure_ascii=True) + "\n")
-                count += 1
-            if page.next_after is None:
-                break
-            after = page.next_after
-        return count
+            count = 0
+            after = 0
+            while after < high_water:
+                page = audit_page(
+                    conn, query, after=after, limit=AUDIT_PAGE_LIMIT,
+                    include_input=include_input, max_id=high_water,
+                )
+                for row in page.rows:
+                    stream.write(json.dumps(row, ensure_ascii=True) + "\n")
+                    count += 1
+                if page.next_after is None:
+                    break
+                after = page.next_after
+            return count
 
     if out_path is None:
         return write_lines(sys.stdout)
@@ -1379,6 +1384,8 @@ def _verify_backup(backup: Path) -> None:
                 raise ValueError(
                     f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
                 )
+        if version >= 4:
+            _triggers_to_create(conn)
     finally:
         conn.close()
 

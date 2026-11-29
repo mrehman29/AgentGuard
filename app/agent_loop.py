@@ -14,7 +14,7 @@ from typing import Any
 import anyio
 
 from core import audit, budget_store, guard_core, metering
-from core.config import Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
+from core.config import ConfigError, Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
@@ -304,20 +304,13 @@ async def _run_standard_workflow(
                 )
             )
 
-    screen_trace = audit.trace(request_id, "agent_prompt", prompt_args)
     try:
-        guard = await guard_core.evaluate_action(
-            tool_name="agent_prompt",
-            args=prompt_args,
-            session_id=active_session,
-            source="web",
-            label="screen",
-            on_event=on_screen_event,
-            record=True,
-            trace=screen_trace,
+        screen_trace = audit.trace(request_id, "agent_prompt", prompt_args)
+    except ConfigError:
+        logger.warning("Prompt screen invalid config during trace")
+        screen_trace = audit.trace(
+            request_id, "agent_prompt", prompt_args, store_input=False
         )
-    except Exception:
-        logger.exception("Prompt screen guard evaluation failed")
         guard = error_block("Guard error. Failing closed.", latency_ms=0)
         try:
             await tracker.arecord(
@@ -327,6 +320,29 @@ async def _run_standard_workflow(
             )
         except Exception:
             pass
+    else:
+        try:
+            guard = await guard_core.evaluate_action(
+                tool_name="agent_prompt",
+                args=prompt_args,
+                session_id=active_session,
+                source="web",
+                label="screen",
+                on_event=on_screen_event,
+                record=True,
+                trace=screen_trace,
+            )
+        except Exception:
+            logger.exception("Prompt screen guard evaluation failed")
+            guard = error_block("Guard error. Failing closed.", latency_ms=0)
+            try:
+                await tracker.arecord(
+                    audit.decision_entry(
+                        screen_trace, guard, session_id=active_session, source="web", label="screen"
+                    )
+                )
+            except Exception:
+                pass
 
     step_0_result = PipelineStepResult(
         intent="Screen the agent prompt for security policy compliance.",
