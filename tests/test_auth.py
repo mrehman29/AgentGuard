@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from dotenv import dotenv_values
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -28,7 +30,7 @@ from starlette import testclient
 
 from app import agent_loop, mcp_server
 from app.main import _same_origin, app, lifespan
-from core import auth, budget_store, guard_core, pipeline
+from core import auth, budget_store, config, guard_core, pipeline
 from core.config import PROJECT_ROOT, ConfigError, get_settings, token_cost_gbp
 from core.providers import ModelReply, openai
 from core.schemas import (
@@ -455,6 +457,62 @@ def test_an_unusable_key_database_fails_closed(keys, model, caplog, damage):
     assert keys["alice"] not in caplog.text
 
 
+LAYOUT_DAMAGE = {
+    "no console_sessions": "DROP TABLE console_sessions",
+    "no api_keys": "DROP TABLE api_keys",
+    "a missing column": "ALTER TABLE console_sessions DROP COLUMN expires_at",
+    "an added column": "ALTER TABLE api_keys ADD COLUMN note TEXT",
+    "a renamed column": "ALTER TABLE api_keys RENAME COLUMN hash TO digest",
+    "a view": "ALTER TABLE console_sessions RENAME TO s;"
+              " CREATE VIEW console_sessions AS SELECT * FROM s",
+    "another type": "DROP TABLE console_sessions; CREATE TABLE console_sessions (token_hash TEXT"
+                    " PRIMARY KEY, key_id TEXT NOT NULL, created_at REAL NOT NULL,"
+                    " expires_at TEXT NOT NULL)",
+    "no primary key": "DROP TABLE console_sessions; CREATE TABLE console_sessions (token_hash TEXT,"
+                      " key_id TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "optional columns": "DROP TABLE console_sessions; CREATE TABLE console_sessions (token_hash"
+                        " TEXT PRIMARY KEY, key_id TEXT, created_at REAL, expires_at REAL)",
+}
+
+
+@pytest.mark.parametrize("damage", LAYOUT_DAMAGE.values(), ids=LAYOUT_DAMAGE)
+def test_a_key_database_of_another_layout_stops_startup_and_is_not_changed(keys, damage):
+    path = get_settings().auth_db_path
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(damage)
+
+    def contents():
+        with closing(sqlite3.connect(path)) as db:
+            return list(db.iterdump()), db.execute("PRAGMA user_version").fetchone()
+
+    before = contents()
+    with pytest.raises(auth.AuthStoreError, match="(api_keys|console_sessions) table"):
+        with TestClient(app):
+            pass
+    with pytest.raises(auth.AuthStoreError):
+        auth.create_key("carol", "client")
+    assert contents() == before
+
+
+def test_a_current_version_without_any_table_is_refused_and_an_empty_file_is_not():
+    path = get_settings().auth_db_path
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(f"PRAGMA user_version={auth.SCHEMA_VERSION}")
+    with pytest.raises(auth.AuthStoreError, match="no api_keys table"), TestClient(app):
+        pass
+    path.rename(path.with_name("aside.db"))
+    path.touch()
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+    assert auth.create_key("root", "admin")
+
+
+def test_a_table_of_the_operators_own_does_no_harm(keys):
+    change(get_settings().auth_db_path, "CREATE TABLE notes (text TEXT)")
+    with TestClient(app) as client:
+        assert client.get("/api/config", headers=bearer(keys["alice"])).status_code == 200
+
+
 def test_a_key_database_locked_too_long_fails_closed(keys, web, monkeypatch):
     assert auth.BUSY_TIMEOUT_SEC == 5.0
     monkeypatch.setattr(auth, "BUSY_TIMEOUT_SEC", 0.2)
@@ -514,6 +572,38 @@ async def test_the_documented_restore_of_the_key_database(keys, tmp_path):
     assert await auth.verify_key(keys["bob"]) is not None
 
 
+GUIDE = PROJECT_ROOT / "docs" / "backup_and_restore.md"
+
+
+def test_the_documented_way_to_resolve_the_key_database_path(tmp_path):
+    [line] = [x for x in GUIDE.read_text().splitlines() if x.startswith("AUTH_DB=$(")]
+    script = line.replace(".venv/bin/python", sys.executable) + '\nprintf %s "$AUTH_DB"'
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    for setting, expected in (
+        (str(tmp_path / "link" / "team.db"), real / "team.db"),
+        ("data/team.db", PROJECT_ROOT.resolve() / "data" / "team.db"),
+    ):
+        found = subprocess.run(
+            ["sh", "-c", script], cwd=PROJECT_ROOT, env={**os.environ, "AUTH_DB_PATH": setting},
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        assert found.stdout == str(expected)
+    # Only the resolved path is moved or written in the restore steps.
+    section = GUIDE.read_text().split("## 4. ")[1].split("## 5. ")[0]
+    assert section.count("data/auth.db") == 2  # the default, and the example output
+    stop, listing = section.index("1. Stop everything"), section.index("take the last list of keys")
+    assert stop < listing < section.index("3. Move")
+
+
+def test_the_documented_scheduled_jobs_run_in_the_project():
+    jobs = [x for x in GUIDE.read_text().splitlines() if " * * " in x and "core.storage" in x]
+    assert len(jobs) == 3
+    for job in jobs:
+        assert " cd /path/to/project && .venv/bin/python -m core.storage " in job
+
+
 # --- settings and startup (A1, A4) ---
 
 
@@ -527,6 +617,8 @@ def test_authentication_is_required_by_default(monkeypatch):
 
 INVALID_SETTINGS = [
     ("AUTH_MODE", "off"), ("AUTH_MODE", "Disabled"), ("AUTH_MODE", "none"),
+    ("AUTH_MODE", ""), ("AUTH_MODE", " "), ("AUTH_MODE", " disabled "), ("AUTH_MODE", "disabled\n"),
+    ("AUTH_MODE", "required "),
     ("CONSOLE_SESSION_HOURS", "0"), ("CONSOLE_SESSION_HOURS", "-1"),
     ("CONSOLE_SESSION_HOURS", "inf"), ("CONSOLE_SESSION_HOURS", "soon"),
     ("CONSOLE_SESSION_HOURS", "1e308"), ("CONSOLE_SESSION_HOURS", "1e-30"),
@@ -552,7 +644,68 @@ def test_the_key_database_cannot_be_the_ledger(monkeypatch):
         get_settings()
 
 
-@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize(
+    ("line", "mode"),
+    [("AUTH_MODE=disabled", "disabled"), ('AUTH_MODE="required"', "required"), ("", "required"),
+     ("AUTH_MODE", "required"), ("AUTH_MODE=", None), ('AUTH_MODE=" disabled"', None)],
+)
+def test_the_mode_in_the_env_file_is_also_used_as_written(monkeypatch, tmp_path, line, mode):
+    monkeypatch.delenv("AUTH_MODE")
+    file = tmp_path / "env"
+    file.write_text(line)
+    monkeypatch.setattr(config, "dotenv_values", lambda path: dotenv_values(file))
+    if mode is None:
+        with pytest.raises(ConfigError, match="AUTH_MODE"):
+            get_settings()
+    else:
+        assert get_settings().auth_mode == mode
+
+
+def test_the_key_database_cannot_be_the_ledger_under_another_name(monkeypatch, tmp_path):
+    ledger, key_db = tmp_path / "guard.db", tmp_path / "keys.db"
+    monkeypatch.setenv("AUTH_DB_PATH", str(key_db))
+    get_settings()  # neither exists
+    ledger.touch()
+    get_settings()  # one exists
+    key_db.hardlink_to(ledger)
+    with pytest.raises(ConfigError, match="AUTH_DB_PATH must not be the ledger"):
+        get_settings()
+    with pytest.raises(ConfigError), TestClient(app):
+        pass
+    assert ledger.stat().st_size == 0 and not (tmp_path / "guard.db-wal").exists()
+    key_db.rename(tmp_path / "moved.db")
+    get_settings()
+    key_db.symlink_to(ledger)
+    with pytest.raises(ConfigError, match="AUTH_DB_PATH must not be the ledger"):
+        get_settings()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".lock", ".prune.lock"])
+@pytest.mark.parametrize(
+    ("main", "side"),
+    [("AUTH_DB_PATH", "SQLITE_DB_PATH"), ("SQLITE_DB_PATH", "AUTH_DB_PATH")],
+)
+def test_a_database_cannot_be_linked_to_the_others_side_file(
+    monkeypatch, tmp_path, main, side, suffix
+):
+    monkeypatch.setenv(main, str(tmp_path / "one.db"))
+    monkeypatch.setenv(side, str(tmp_path / "two.db"))
+    (tmp_path / f"one.db{suffix}").touch()
+    (tmp_path / "two.db").hardlink_to(tmp_path / f"one.db{suffix}")
+    with pytest.raises(ConfigError, match="side files"):
+        get_settings()
+
+
+def test_side_files_that_took_the_same_inode_in_turn_are_not_compared(monkeypatch, tmp_path):
+    """SQLite deletes and makes them while requests read the settings."""
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "keys.db"))
+    for name in ("guard.db", "keys.db", "guard.db-wal"):
+        (tmp_path / name).touch()
+    (tmp_path / "keys.db-wal").hardlink_to(tmp_path / "guard.db-wal")  # as it would look
+    get_settings()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".lock", ".prune.lock"])
 @pytest.mark.parametrize(
     ("main", "side"),
     [("AUTH_DB_PATH", "SQLITE_DB_PATH"), ("SQLITE_DB_PATH", "AUTH_DB_PATH")],
@@ -564,7 +717,7 @@ def test_neither_database_can_be_the_others_side_file(monkeypatch, tmp_path, mai
     for path in (tmp_path / f"one.db{suffix}", linked / f"one.db{suffix}",
                  tmp_path / "x" / ".." / f"one.db{suffix}"):
         monkeypatch.setenv(side, str(path))
-        with pytest.raises(ConfigError, match=f"{suffix}.* file|must not name each other"):
+        with pytest.raises(ConfigError, match="must not name each other"):
             get_settings()
         with pytest.raises(ConfigError), TestClient(app):
             pass
@@ -828,7 +981,10 @@ def test_public_paths_give_nothing_away(web, keys):
     assert web.get("/static/console.js").status_code == 200
     assert web.get("/health").json() == {"status": "ok"}
     assert web.get("/health", headers=bearer("ag_wrong")).json() == {"status": "ok"}
-    detailed = web.get("/health", headers=bearer(keys["alice"])).json()
+    identified = web.get("/health", headers=bearer(keys["alice"]))
+    assert identified.headers["cache-control"] == "no-store"
+    assert "cache-control" not in web.get("/health").headers
+    detailed = identified.json()
     assert set(detailed) == {"status", "provider", "providers"}
 
 
@@ -2531,6 +2687,25 @@ def test_a_clients_allowance_counts_expired_and_estimated_spend_until_written_of
     assert budget(web, keys["root"])["global_spent_gbp"] == pytest.approx(
         whole - 0.035000001, abs=1e-12
     )
+
+
+def test_the_configuration_says_whose_it_is(web, keys):
+    """As the session does, so that the console can tell in one answer."""
+    for name in ("root", "alice"):
+        token = token_of(sign_in(web, keys[name]))
+        web.cookies.clear()
+        cookie = cookie_of(token)
+        session = web.get("/api/auth/session", headers=cookie).json()
+        viewer = web.get("/api/config", headers=cookie).json()["viewer"]
+        assert viewer == session and viewer["name"] == name and len(viewer["csrf_token"]) == 64
+        # A key's caller has no console session, and so no CSRF token.
+        assert web.get("/api/config", headers=bearer(keys[name])).json()["viewer"] == {
+            **session, "csrf_token": None,
+        }
+
+
+def test_the_configuration_in_disabled_mode_says_whose_it_is(disabled, web):
+    assert web.get("/api/config").json()["viewer"] == web.get("/api/auth/session").json()
 
 
 @pytest.mark.parametrize("how", ["client", "session"])

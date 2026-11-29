@@ -28,6 +28,8 @@ _clamped: set[str] = set()
 # How long a console session may last: from 6 minutes to 30 days.
 MIN_SESSION_HOURS = 0.1
 MAX_SESSION_HOURS = 720
+# What SQLite and the ledger keep beside a database, added to its name.
+SIDE_FILES = ("-wal", "-shm", "-journal", ".lock", ".prune.lock")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_NAMES = ("gemini", "openai")
@@ -137,6 +139,19 @@ def _check_url(name: str, url: str) -> None:
             f"{name} must be an https URL (http only for a loopback host)"
             " without credentials, query or fragment"
         )
+
+
+def _same_file(one: str, other: str) -> bool:
+    """By name, or by identity if both exist: a hard link, or a name that differs only
+    in a way the file system ignores. Side files are never compared with each other:
+    SQLite deletes and makes them, so two can have had the same inode in turn.
+    """
+    if one == other:
+        return True
+    try:
+        return os.path.samefile(one, other)
+    except OSError:  # at least one does not exist
+        return False
 
 
 def get_settings() -> Settings:
@@ -355,21 +370,23 @@ def get_settings() -> Settings:
         return path if path.is_absolute() else PROJECT_ROOT / path
 
     db_path = _path("SQLITE_DB_PATH", "data/guard_state.db")
-    auth_mode = _text("AUTH_MODE", "required")
-    # Exact values only: anything else must not turn authentication off.
+    # Exactly as given, and the default only if it is not given at all: nothing but the
+    # word itself may turn authentication off, and a mistake must not pass unnoticed.
+    auth_mode = values.get("AUTH_MODE", "required")
     if auth_mode not in ("required", "disabled"):
         raise ConfigError("AUTH_MODE must be required or disabled")
     auth_db_path = _path("AUTH_DB_PATH", "data/auth.db")
     ledger_file, auth_file = str(db_path.resolve()), str(auth_db_path.resolve())
-    if auth_file == ledger_file:
+    if _same_file(auth_file, ledger_file):
         raise ConfigError("AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH")
-    # SQLite would write one database's side file over the other database.
+    # SQLite or AgentGuard would write one database's side file over the other database.
     if any(
-        auth_file == ledger_file + suffix or ledger_file == auth_file + suffix
-        for suffix in ("-wal", "-shm", "-journal")
+        _same_file(auth_file, ledger_file + suffix) or _same_file(ledger_file, auth_file + suffix)
+        for suffix in SIDE_FILES
     ):
         raise ConfigError(
-            "AUTH_DB_PATH and SQLITE_DB_PATH must not name each other's -wal, -shm or -journal file"
+            "AUTH_DB_PATH and SQLITE_DB_PATH must not name each other's side files: "
+            + ", ".join(SIDE_FILES)
         )
     session_hours = _number("CONSOLE_SESSION_HOURS", 12.0)
     # Within these a session has a finite end, after its start.

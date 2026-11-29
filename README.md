@@ -216,8 +216,8 @@ Settings come from `.env` in the project root; real environment variables overri
 | `GLOBAL_BUDGET_CAP_GBP` | `0.50` | Spend cap across all sessions in the database. Reset does not clear it. |
 | `CLIENT_BUDGET_CAP_GBP` | `0.10` | Spend cap for each client across its sessions, until an admin reset. |
 | `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
-| `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Anything else is an error. |
-| `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, and neither may be the other's `-wal`, `-shm` or `-journal` file. |
+| `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
+| `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, also by a link, and neither may be the other's `-wal`, `-shm`, `-journal`, `.lock` or `.prune.lock` file. |
 | `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
 | `SANDBOX_PROVIDER` | `docker` | `docker` or `cloudrun`. |
 | `SANDBOX_DOCKER_IMAGE` | `agentguard-sandbox:latest` | Local image for the Docker provider. |

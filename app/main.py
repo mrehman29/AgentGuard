@@ -422,9 +422,10 @@ async def logout(request: Request, response: Response) -> dict[str, str]:
 
 
 @app.get("/health")
-async def health_check(request: Request) -> dict[str, Any]:
+async def health_check(request: Request, response: Response) -> dict[str, Any]:
     if request.scope.get(auth.PRINCIPAL_SCOPE_KEY) is None:
         return {"status": "ok"}  # liveness only: provider checks need credentials
+    response.headers["Cache-Control"] = "no-store"
     settings = get_settings()
     providers_health: dict[str, bool] = {}
     for name in PROVIDERS:
@@ -480,6 +481,8 @@ async def get_config(request: Request, response: Response) -> dict[str, Any]:
     base_url = str(request.base_url).rstrip("/")
     cap_formatted = f"£{settings.preset3_session_cap_gbp:.4f}"
     return {
+        # Whose configuration this is: the console's cookie can have been replaced.
+        "viewer": _session_info(principal, request.scope.get(auth.SESSION_SCOPE_KEY)),
         "presets": [
             {
                 "id": "safe",

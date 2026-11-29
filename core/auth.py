@@ -24,10 +24,10 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -189,6 +189,40 @@ def _state(db: sqlite3.Connection) -> tuple[int, int]:
     ).fetchone()
 
 
+_Layout = dict[str, list[tuple[Any, ...]]]
+
+
+def _layout(db: sqlite3.Connection) -> _Layout:
+    """The columns of our tables: name, type, NOT NULL, default, place in the key."""
+    found: _Layout = {}
+    for table, *column in db.execute(
+        "SELECT m.name, c.name, c.type, c.\"notnull\", c.dflt_value, c.pk"
+        " FROM sqlite_master AS m, pragma_table_info(m.name) AS c"
+        " WHERE m.type = 'table' AND m.name IN ('api_keys', 'console_sessions')"
+        " ORDER BY m.name, c.cid"
+    ):
+        found.setdefault(table, []).append(tuple(column))
+    return found
+
+
+@cache
+def _expected_layout() -> _Layout:
+    with closing(sqlite3.connect(":memory:")) as db:
+        for statement in _SCHEMA:
+            db.execute(statement)
+        return _layout(db)
+
+
+def _check_layout(db: sqlite3.Connection) -> None:
+    """Refuse a database of our version whose tables are not ours. Changes nothing."""
+    found = _layout(db)
+    for table, columns in _expected_layout().items():
+        if table not in found:
+            raise AuthStoreError(f"the key database has no {table} table")
+        if found[table] != columns:
+            raise AuthStoreError(f"the key database has an incompatible {table} table")
+
+
 def _unknown(version: int) -> AuthStoreError:
     return AuthStoreError(
         f"the key database has an unknown layout (user_version {version});"
@@ -234,6 +268,7 @@ def _database() -> Iterator[sqlite3.Connection]:
     try:
         if _state(db)[0] != SCHEMA_VERSION:
             _create_schema(db)
+        _check_layout(db)
         yield db
     finally:
         db.close()  # rolls back anything not committed
