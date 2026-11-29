@@ -487,12 +487,14 @@ def reply(decision="ALLOW", tag=OwaspTag.SAFE, risk=1, text=None, usage=True, fi
 
 @pytest.fixture
 def model(monkeypatch):
-    """Fake Gemini client. Set .response, .error or .delay."""
-    state = SimpleNamespace(response=reply(), error=None, delay=0.0, calls=[])
+    """Fake Gemini client. Set .response, .error, .delay or .hold (an event to wait for)."""
+    state = SimpleNamespace(response=reply(), error=None, delay=0.0, hold=None, calls=[])
 
     async def generate_content(**kwargs):
         state.calls.append(kwargs)
         await asyncio.sleep(state.delay)
+        if state.hold:
+            await state.hold.wait()
         if state.error:
             raise state.error
         return state.response
@@ -842,10 +844,17 @@ def classifier_reservation() -> float:
 
 
 async def test_concurrent_actions_cannot_pass_the_cap(model, tracker):
-    model.delay = 0.05
+    model.hold = asyncio.Event()
     cap = 3.5 * classifier_reservation()  # room for three
     tracker.set_session_cap("demo", cap)
-    results = await asyncio.gather(*(guard_core.evaluate_action(*SAFE_CALL, "demo") for _ in range(10)))
+    tasks = [asyncio.create_task(guard_core.evaluate_action(*SAFE_CALL, "demo")) for _ in range(10)]
+    # No reply until each call is at the model or refused: a reply is charged less than
+    # was reserved, which would make room for a call that has yet to reserve.
+    async with asyncio.timeout(5):
+        while len(model.calls) + sum(task.done() for task in tasks) < len(tasks):
+            await asyncio.sleep(0.005)
+    model.hold.set()
+    results = await asyncio.gather(*tasks)
     assert sum(r.decision is Decision.ALLOW for r in results) == len(model.calls) == 3
     assert all(r.stage is Stage.BUDGET for r in results if r.decision is Decision.BLOCK)
     assert tracker.check_budget("demo").spent_gbp <= cap
