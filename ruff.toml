@@ -20,7 +20,6 @@ ignore = ["S110"]
 ]
 "app/main.py" = [
     "E402", # imports placed beside the exception handler that uses them
-    "F841", # get_settings() runs so that a bad setting stops startup; its value is not used
 ]
 "app/mcp_server.py" = [
     "F841", # exception bound but unused; logger.exception records it
@@ -28,17 +27,27 @@ ignore = ["S110"]
 "app/mcp_stdio.py" = [
     "E402", # deliberate: sys.path is set before the project imports
 ]
+"core/budget_store.py" = [
+    "S608", # _totals: the column and its clauses are literals from callers here; values are bound
+]
 "core/config.py" = [
     "B018", # deliberate: reading parts.port raises ValueError for a bad port
 ]
 "core/guard_core.py" = [
     "F401", # unused import of TokenUsage
 ]
+"core/metering.py" = [
+    "B904", # an assertion after a helper that always raises when given a cancellation
+]
 "core/providers/gemini.py" = [
     "F401", # imports MAX_CLIENTS so that its tests can read the cache bound here
 ]
 "core/storage.py" = [
-    "S608", # builds only "?" placeholders, one per id; the ids are bound parameters
+    # _delete_usage builds only "?" marks. _rebuild takes tables, columns and expressions
+    # from this file's schema, and its one value is float(now). write_off_estimated and
+    # model_blocks join literals and field names. Every other value is bound.
+    "S608",
+    "S311", # random.uniform spreads the retries of processes that start together
     "B905", # zip(*parts) transposes rows that come from queries of the same five columns
 ]
 "sandbox/cloudrun_provider.py" = [
@@ -62,12 +71,18 @@ ignore = ["S110"]
     "F401", # unused import
 ]
 "tests/test_openai_provider.py" = [
-    "F401", # fixtures imported from test_providers, and an unused import of guard_core
+    "F401", # fixtures imported from test_providers
     "F811", # a parameter named after an imported fixture
     "B905", # zips lists of four that the test writes out
 ]
 "tests/test_providers.py" = [
     "F811", # a real defect: test_agent_text is defined twice, so the first never runs
+]
+"tests/test_spend_accounting.py" = [
+    "F401", # fixtures imported from test_providers
+    "F811", # a parameter named after an imported fixture
+    "B905", # zips two lists whose lengths the test has just compared
+    "B023", # the lambdas run only within the loop pass that made them
 ]
 "tests/test_storage_retention_batches.py" = [
     "E731", # a local lambda
