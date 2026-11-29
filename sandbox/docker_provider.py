@@ -353,13 +353,19 @@ class DockerSandboxProvider(SandboxProvider):
             # Also runs when the caller cancels; shield so cleanup finishes.
             if not completed:
                 await asyncio.shield(_destroy(name, process, io))
-            elif (
-                not marked.started
-                or process.returncode < 0
-                or process.returncode == UNAVAILABLE_EXIT_CODE
-            ):
-                # A client that failed or was killed may have left the container.
-                await asyncio.shield(_remove(name))
+            else:
+                try:
+                    if (
+                        not marked.started
+                        or process.returncode < 0
+                        or process.returncode == UNAVAILABLE_EXIT_CODE
+                    ):
+                        # A client that failed or was killed may have left the container.
+                        await asyncio.shield(_remove(name))
+                finally:
+                    # wait() returns at once for a client that had already ended, even
+                    # with its input unwritten, so the pipes may still be connected.
+                    await asyncio.shield(close_process(process, KILL_WAIT_SEC))
 
         if not marked.started:  # the code is not known to have run
             detail = marked.prefix.decode("utf-8", errors="replace").strip()

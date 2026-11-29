@@ -509,6 +509,23 @@ async def test_docker_leaves_no_open_transport(monkeypatch, tmp_path, transports
     assert transports and all(map(released, transports))
 
 
+async def test_docker_closes_a_client_that_ended_before_it_was_awaited(monkeypatch, tmp_path, transports):
+    """As on a busy machine: wait() then returns at once, with input still unwritten."""
+    script = 'case "$1" in run) exec 3<&0; /bin/sleep 3 <&3 >/dev/null 2>&1 & ;; esac'
+    holding_client(tmp_path, monkeypatch, "docker", script)
+    real = asyncio.subprocess.Process.wait
+
+    async def late(process):
+        await asyncio.sleep(0.5)
+        return await real(process)
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", late)
+    monkeypatch.setattr(docker_provider, "KILL_WAIT_SEC", 0.1)
+    result = await docker_run("#" + "\U0001f600" * 19_000, timeout_sec=1)
+    assert result.exit_code == 125
+    assert transports and all(map(released, transports))
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("script", ["exec /bin/sleep 30", "/bin/sleep 3"])
 async def test_gcloud_leaves_no_open_transport(monkeypatch, tmp_path, transports, script, cancel):
