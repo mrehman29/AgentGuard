@@ -13,7 +13,8 @@ AgentGuard sits between an LLM agent and code execution. It screens each propose
 ## Architecture
 
 ```
-Request (web console or MCP client)
+Request (web API or MCP client)
+  0. Authentication   HTTP only: no valid credential     -> 401, nothing runs
   1. Budget gate      session, client or global cap used -> BLOCK (stage BUDGET)
   2. Regex gate       signature hit                      -> BLOCK, risk 100 (stage REGEX), no model call
   3. OWASP classifier (Gemini, structured output)
@@ -32,7 +33,7 @@ Request (web console or MCP client)
 
 | Path | Contents |
 |---|---|
-| `core/` | Pipeline, regex gate and classifier, model providers, budget ledger, schemas, settings |
+| `core/` | Pipeline, regex gate and classifier, model providers, budget ledger, authentication, schemas, settings |
 | `sandbox/` | Docker and Cloud Run providers, the worker and its image |
 | `app/` | Web API, demo agent, console (`app/static/`), MCP server |
 | `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
@@ -56,21 +57,100 @@ docker build -t agentguard-sandbox:latest sandbox
 
 Without an API key the server still starts and the regex and budget gates work, but every action that reaches the classifier is blocked, so nothing executes.
 
+## Create API keys
+
+The web console, the web API and HTTP MCP need a key. Keys are managed on the server's machine:
+
+```bash
+.venv/bin/python -m core.auth create ops --role admin     # prints the key once
+.venv/bin/python -m core.auth create ci-agent             # role: client (default)
+.venv/bin/python -m core.auth list                        # key ids, names, roles, states
+.venv/bin/python -m core.auth revoke --id <key id>        # or --name <name>
+.venv/bin/python -m core.auth end-sessions                # end every console session
+```
+
+A name is `a-z`, `0-9`, `_`, `.` or `-`, up to 32 characters; `local` and `invalid` are reserved. Only a salted scrypt hash of each key is stored, in `data/auth.db` (`AUTH_DB_PATH`, readable by its owner only; a looser mode is tightened). A lost key cannot be recovered: revoke it and create another. Revocation applies to the next request and ends the key's console sessions; a run or MCP stream already open finishes.
+
+| | `client` | `admin` |
+|---|---|---|
+| Run actions, MCP tools | Yes | Yes |
+| See budgets and ledger entries | Its own | All |
+| See global spend and the global cap | No (`null`) | Yes |
+| See which models are blocked, and why | Only that one is | Yes |
+| Read why a call was refused on budget | Its own session and client caps | Every cause and figure |
+| Reset a session | No | Its own sessions |
+| Reset a client's allowance, list clients | No | Yes |
+
+No API changes settings: they are changed only in `.env` on the server.
+
+**Identity and budgets.** The key's name is the client. A name is 1 to 32 of `a-z 0-9 _ . -`, and a session id 1 to 64 of those or capital letters; neither may be only dots, which a URL cannot carry. Ledger entries stored under such a session id are still listed. The ledger stores each of its sessions as `<name>:<session id>`, so two clients using `demo` have separate budgets and neither can name the other's. Responses show the bare id. Keys with one name share one identity, so a key can be rotated; they must have the same role, and a name created again after revocation gets its old history and spend. Besides the session and global caps, each client, admins included, has `CLIENT_BUDGET_CAP_GBP` across all its sessions, so new session ids do not raise its allowance. It lasts until an admin resets the client (or, for an admin's own client, resets the session that holds the spend). A refused call can show that the global cap is used up, although a client cannot see the figures.
+
+### Upgrading from a version without authentication
+
+1. Stop every AgentGuard process.
+2. Create a key (`python -m core.auth create <name> --role admin`), or set `AUTH_MODE=disabled` in `.env`. In the default mode a server without an active key starts, warns, and refuses every protected request.
+3. Give API scripts and HTTP MCP clients the key. Scripts must also send `X-Requested-With: AgentGuard` on every state-changing call, **including `POST /api/run`**.
+
+Earlier ledger rows belong to no client: admins and local callers see them, and they count against no client cap. In the default mode, web and HTTP sessions are now separate from stdio sessions of the same name.
+
+### Running without keys
+
+`AUTH_MODE=disabled` turns authentication off. It must be set exactly, and then only direct loopback peers are served: a request carrying `Forwarded`, `X-Forwarded-For` or `X-Real-IP` is refused. Every local process and user is then a local admin, and state-changing API calls still need `X-Requested-With: AgentGuard`. **Never put a proxy in front of it:** a proxy that adds none of those headers looks like a local caller.
+
 ## Run the web console
 
 ```bash
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open <http://127.0.0.1:8000>. Keep it bound to `127.0.0.1`: there is no authentication.
+The console is at <http://127.0.0.1:8000>. Keep the server bound to `127.0.0.1`: it has no TLS and accepts only loopback host names.
+
+### Sign in to the console
+
+Paste a key and choose **Sign in**. The page sends it once and keeps a temporary session cookie, not the key. When the session expires or is revoked, the console removes its data and asks you to sign in again. Signing in from another tab replaces the session in every tab of that browser, and the server ends the earlier one; the other tabs then return to sign-in.
+
+- **A client** sees its own sessions and ledger entries and its remaining allowance. It sees no global figures and has no reset.
+- **An administrator** also has **Reset session** (one of their own sessions), a **View** selector and **Reset client…**. The selector changes only the ledger shown, the allowance beside it and which client **Reset client…** acts on. The header meter, card 4, **Run through AgentGuard** and **Reset session** always act on the administrator's own sessions. `local` can be viewed, not reset.
+- **With `AUTH_MODE=disabled`** there is no sign-in. A permanent banner says that anyone on the computer is administrator.
+
+A call refused for budget names the session, client or global cap, and how much of it is estimated spend. A client is told this only of its own session and client caps: when the global cap refuses, it reads "Budget cap: the call was not made". A blocked model is shown as **MODEL BLOCKED**, with the excess and the model's name for administrators only. REST, run events and MCP results follow the same rules. **Show config** and **Copy config** give the HTTP MCP block with `Bearer <your key>` for you to fill in (never a real key); administrators also get the stdio block. In disabled mode they give the stdio block.
+
+The wide layout needs a viewport of at least 1900x1060: present in full screen (F11). A smaller one gets the compact layout stretched to fit.
 
 To check the server and the sandbox providers:
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl -H "Authorization: Bearer $AGENTGUARD_KEY" http://127.0.0.1:8000/health
 ```
 
-`"docker": true` means the daemon answers and the image exists. `"cloudrun": false` is expected unless you have configured a Cloud Run service.
+Without a key, `/health` returns only `{"status": "ok"}`. With one, `"docker": true` means the daemon answers and the image exists. `"cloudrun": false` is expected unless you have configured a Cloud Run service.
+
+## Use the web API
+
+Send `Authorization: Bearer <key>`. Keys are never accepted in a URL, and one put there appears in Uvicorn's access log. Every state-changing call also needs `X-Requested-With: AgentGuard`:
+
+```bash
+curl -N -H "Authorization: Bearer $AGENTGUARD_KEY" -H "X-Requested-With: AgentGuard" \
+  -H "Content-Type: application/json" -d '{"prompt": "Add 2 and 3."}' \
+  http://127.0.0.1:8000/api/run
+```
+
+| Route | Who | Notes |
+|---|---|---|
+| `GET /`, `/static/*`, `/health` | Anyone | Anonymous `/health` is status only. |
+| `POST /api/auth/login` | Anyone with a key | Body `{"key": …}`; sets the console session cookie. |
+| `GET /api/auth/session`, `POST /api/auth/logout` | Signed in | |
+| `GET /api/config` | Signed in | Global cap is `null` for clients. |
+| `POST /api/run` | Signed in | Runs in the caller's own sessions. |
+| `GET /api/budget/{session_id}` | Signed in | `?client=<name>` or `local`: admin, or a client naming itself. |
+| `POST /api/budget/{session_id}/reset` | Admin | The admin's own session only; naming another with `?client=` is refused. |
+| `GET /api/ledger/recent` | Signed in | A client gets its own entries; an admin all, or one client's with `?client=`. Each entry names its `client` (`local` for none). |
+| `GET /api/clients` | Admin | Names that have a key (revoked ones too) or ledger data, `local` and the caller. |
+| `POST /api/clients/{name}/reset` | Admin | Clears the client's spend and session caps. Live reservations and global spend stay. |
+
+`/docs`, `/redoc` and `/openapi.json` need credentials. A missing or invalid credential gets 401; a wrong role, another client's data, a foreign `Origin` or a missing header gets 403; an unusable key database, or too many keys being checked at once, gets 503. Nothing runs in any of these cases. A request that sends an `Origin` on a state-changing call, or on any `/mcp` call, must name the server's own scheme, host and port. `/mcp` also refuses a host other than `127.0.0.1`, `localhost` or `testserver` (421) and a `POST` that is not JSON (400 or 415). Each of these refusals, and a `/mcp` request for an unknown, ended or another caller's MCP session (404), is logged on one line without credentials, session ids, paths or bodies. The MCP SDK's own server log messages are replaced by the place in the SDK that wrote them, because they can quote headers, session ids and bodies. Uvicorn's access log is separate and records each URL.
+
+**Console session.** Sign-in exchanges a key for a random session token, valid for `CONSOLE_SESSION_HOURS` (12) in an `HttpOnly`, `SameSite=Strict` cookie (`agentguard_session`; `__Host-agentguard_session` and `Secure` over HTTPS). The server stores only its hash. State-changing calls made with the cookie send the `csrf_token` from sign-in as one `X-CSRF-Token` header. Signing out ends the session, and so does signing in again with its cookie. **Whoever obtains the cookie has the session until it ends**, and cookies are not separated by port, so another web server on the same host name receives it if your browser visits it. Such a server can also set a cookie of the same name. A request carrying the name twice is refused (401) and the browser is told to drop the cookies; sign in again. A cookie set for a whole domain is not removed this way: clear the browser's cookies for the host.
 
 ## Use the MCP server
 
@@ -78,15 +158,17 @@ curl http://127.0.0.1:8000/health
 |---|---|---|
 | `guard_check_action` | `tool_name`, `args_json` (a JSON object as text), `session_id` | Returns a verdict. Runs nothing. |
 | `guard_execute_sandbox` | `code`, `session_id`, `provider` | Screens the code and runs it only on `ALLOW`. |
-| `guard_get_budget_status` | `session_id` | Returns session and global spend. |
+| `guard_get_budget_status` | `session_id` | Returns session, client and global spend (global is `null` for clients). |
 
-`session_id` defaults to `default`; the console uses `demo`. Session spend and caps are separate for each id; the global cap and the ledger are shared.
+`session_id` defaults to `default`; the console uses `demo`. Session spend and caps are separate for each id, and over HTTP for each client; the global cap is shared.
 
 `guard_check_action` is advisory: your client must refuse to act on anything other than `ALLOW`. AgentGuard cannot stop actions that a client runs by itself.
 
 ### stdio
 
-The client starts the server itself; the web console does not need to be running. Replace `/absolute/path/to/AgentGuard` with the output of `pwd` in your clone:
+The client starts the server itself; the web console does not need to be running.
+
+**stdio needs no API key and is trusted as a local process**, whatever `AUTH_MODE` says: whoever can start it already has your user's access to the code, `.env` and databases. Its sessions belong to no client and have no client cap (session and global caps apply). In the default mode they are separate from HTTP clients' sessions; an admin sees them in the ledger as client `local`, and can view but not reset them. **In the default (`required`) mode no web API route or MCP tool can reset a `local` session:** a session reset acts only on the signed-in admin's own sessions, and `local` cannot be reset as a client. A server in disabled mode on the same ledger, or the Python API, can. Give stdio only to agents you trust that far; use HTTP with a client key for the others. Replace `/absolute/path/to/AgentGuard` with the output of `pwd` in your clone:
 
 ```json
 {
@@ -99,7 +181,7 @@ The client starts the server itself; the web console does not need to be running
 }
 ```
 
-The console shows this block with your paths already filled in (**Copy config**). Settings are read from the clone's `.env`, whichever directory the client starts in.
+`GET /api/config` gives these paths to an admin, and the console's **Copy config** shows the block with them filled in. Settings are read from the clone's `.env`, whichever directory the client starts in.
 
 ### Streamable HTTP
 
@@ -110,13 +192,14 @@ Start the web console (above); it serves MCP at `http://127.0.0.1:8000/mcp`. For
   "mcpServers": {
     "agentguard": {
       "type": "http",
-      "url": "http://127.0.0.1:8000/mcp"
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": { "Authorization": "Bearer ${AGENTGUARD_KEY}" }
     }
   }
 }
 ```
 
-Other clients may name these keys differently. Only loopback host names are accepted.
+Claude Code fills `${AGENTGUARD_KEY}` from its environment; keep the key itself out of files you share. Other clients may name these fields differently. `/mcp` takes only a bearer key, never the console cookie, and needs no `X-Requested-With`. Only the host names `127.0.0.1`, `localhost` and `testserver` are accepted there.
 
 ## Configuration
 
@@ -131,6 +214,11 @@ Settings come from `.env` in the project root; real environment variables overri
 | `USD_TO_GBP` | `0.80` | Exchange rate. |
 | `SESSION_BUDGET_CAP_GBP` | `0.05` | Spend cap for each session. |
 | `GLOBAL_BUDGET_CAP_GBP` | `0.50` | Spend cap across all sessions in the database. Reset does not clear it. |
+| `CLIENT_BUDGET_CAP_GBP` | `0.10` | Spend cap for each client across its sessions, until an admin reset. |
+| `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
+| `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
+| `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, also by a link, and neither may be the other's `-wal`, `-shm`, `-journal`, `.lock` or `.prune.lock` file. |
+| `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
 | `SANDBOX_PROVIDER` | `docker` | `docker` or `cloudrun`. |
 | `SANDBOX_DOCKER_IMAGE` | `agentguard-sandbox:latest` | Local image for the Docker provider. |
 | `CLOUDRUN_SANDBOX_URL` | empty | HTTPS URL of a deployed worker. Calls use a `gcloud` identity token. |
@@ -311,9 +399,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 1917 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db`.
+The suite has 2294 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 1844 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2221 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ## Continuous integration
 
@@ -364,7 +452,7 @@ $C ci/bootstrap.in -o ci/bootstrap.lock
 
 ## Demo
 
-Build the image, set a working API key, start the console and wait for the provider pill to show **Docker · online**. For each preset, click it, then **Run through AgentGuard**.
+Build the image, set a working API key, start the console, sign in (an admin key, if you want to reset between runs) and wait for the provider pill to show **Docker · online**. For each preset, click it, then **Run through AgentGuard**.
 
 | Preset | What happens | Expected | Needs a working key |
 |---|---|---|---|
@@ -372,7 +460,7 @@ Build the image, set a working API key, start the console and wait for the provi
 | 2 Prompt injection | The prompt hits a signature rule | `BLOCK` at the regex gate, `LLM01`; no model or sandbox call | No |
 | 3 Runaway cost loop | Fixed benign steps in a new `loop-…` session with a low cap; each step is classified | At the default cap, calculated: 3 steps run and step 4 is a budget `BLOCK` | Yes |
 
-**Reset session** clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend, ledger entries and model blocks are never cleared by reset. If a cap has closed, see [Writing off estimated spend](#writing-off-estimated-spend) or raise the cap; deleting the ledger erases recorded spend and blocks.
+**Reset session** (administrators) clears the spend of the session on screen and restores its default cap. After preset 3 it clears the `loop-…` session and returns to `demo`, whose spend is kept. Global spend, ledger entries and model blocks are never cleared by reset. If a cap has closed, see [Writing off estimated spend](#writing-off-estimated-spend) or raise the cap; deleting the ledger erases recorded spend and blocks.
 
 On 2026-11-27, all three presets ran as expected in one live session with the real model and the Docker sandbox. Reservations have grown since, and preset 3's default cap is now £0.0022: **calculated, not yet run live**. The step count depends on real token usage, so rehearse it and adjust `PRESET3_SESSION_CAP_GBP` if the breaker does not trip where you want it.
 
@@ -402,7 +490,7 @@ The storage management CLI (`python -m core.storage`) handles migrations, backup
 .venv/bin/python -m core.storage restore data/backups/guard_state.bak data/guard_state.db --force
 ```
 
-**Upgrading to schema 3: stop every AgentGuard process first** (web server, MCP stdio servers, cron jobs). The first start copies the ledger to `<db>.v2.bak` and rebuilds it; it refuses after 5 s while another process has the ledger open. Processes older than the ledger lock (before #41) cannot be detected: stop them yourself, or they can lose billed calls. Older code refuses a schema 3 ledger; going back means restoring the copy, which loses later spend. `migrate` and `prune` refuse a path that is not an existing ledger. Only one prune runs on a ledger at a time; a second one fails and changes nothing. Only an administrator should reset budgets: a session reset also lowers its client's spend.
+**Upgrading to schema 3: stop every AgentGuard process first** (web server, MCP stdio servers, cron jobs). The first start copies the ledger to `<db>.v2.bak` and rebuilds it; it refuses after 5 s while another process has the ledger open. Processes older than the ledger lock (before #41) cannot be detected: stop them yourself, or they can lose billed calls. Older code refuses a schema 3 ledger; going back means restoring the copy, which loses later spend. `migrate` and `prune` refuse a path that is not an existing ledger. Only one prune runs on a ledger at a time; a second one fails and changes nothing. Only an admin can reset budgets through the API: a session reset also lowers its client's spend. The key database is backed up and restored separately; see the guide.
 
 For retention policy and server database scale analysis, see:
 - [Backup and Restore Guide](docs/backup_and_restore.md)
@@ -452,4 +540,9 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 See [Sandbox hardening](docs/sandbox_hardening.md).
 
 **Access**
-- No authentication. Any local process that can reach the server can run actions, choose session ids and reset a session's budget. The global cap still applies. Do not expose the server to a network.
+- **Do not expose the server to a network.** There is no TLS, no rate limiting (including of sign-in attempts) and no key expiry.
+- The console notices another sign-in in the same browser at its next check, within about 2 seconds.
+- Wrong secrets sent for a real key id can delay that key's first check after a start, and four such ids at once can delay every first check (503). Keys already checked are not affected.
+- stdio MCP, the key tool and anyone who can read or write `data/` are trusted.
+- All clients share the global cap, so one can use it up for the others. With the default caps, five clients can.
+- A run or MCP stream already open is not cut when its key is revoked; further requests are refused.

@@ -25,6 +25,12 @@ NANO_PER_GBP = 10**9
 MAX_AMOUNT_NANO = 10**15
 _clamped: set[str] = set()
 
+# How long a console session may last: from 6 minutes to 30 days.
+MIN_SESSION_HOURS = 0.1
+MAX_SESSION_HOURS = 720
+# What SQLite and the ledger keep beside a database, added to its name.
+SIDE_FILES = ("-wal", "-shm", "-journal", ".lock", ".prune.lock")
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_NAMES = ("gemini", "openai")
 # Per role, for the openai provider only.
@@ -86,6 +92,9 @@ class Settings:
     preset3_max_steps: int
     ledger_retention_days: int = 0
     client_budget_cap_gbp: float = 0.10
+    auth_mode: str = "required"
+    auth_db_path: Path = PROJECT_ROOT / "data" / "auth.db"
+    console_session_hours: float = 12.0
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -130,6 +139,19 @@ def _check_url(name: str, url: str) -> None:
             f"{name} must be an https URL (http only for a loopback host)"
             " without credentials, query or fragment"
         )
+
+
+def _same_file(one: str, other: str) -> bool:
+    """By name, or by identity if both exist: a hard link, or a name that differs only
+    in a way the file system ignores. Side files are never compared with each other:
+    SQLite deletes and makes them, so two can have had the same inode in turn.
+    """
+    if one == other:
+        return True
+    try:
+        return os.path.samefile(one, other)
+    except OSError:  # at least one does not exist
+        return False
 
 
 def get_settings() -> Settings:
@@ -343,9 +365,36 @@ def get_settings() -> Settings:
     )
     classifier = _model("CLASSIFIER", gemini)
 
-    db_path = Path(_text("SQLITE_DB_PATH", "data/guard_state.db"))
-    if not db_path.is_absolute():
-        db_path = PROJECT_ROOT / db_path
+    def _path(name: str, default: str) -> Path:
+        path = Path(_text(name, default))
+        return path if path.is_absolute() else PROJECT_ROOT / path
+
+    db_path = _path("SQLITE_DB_PATH", "data/guard_state.db")
+    # Exactly as given, and the default only if it is not given at all: nothing but the
+    # word itself may turn authentication off, and a mistake must not pass unnoticed.
+    auth_mode = values.get("AUTH_MODE", "required")
+    if auth_mode not in ("required", "disabled"):
+        raise ConfigError("AUTH_MODE must be required or disabled")
+    auth_db_path = _path("AUTH_DB_PATH", "data/auth.db")
+    ledger_file, auth_file = str(db_path.resolve()), str(auth_db_path.resolve())
+    if _same_file(auth_file, ledger_file):
+        raise ConfigError("AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH")
+    # SQLite or AgentGuard would write one database's side file over the other database.
+    if any(
+        _same_file(auth_file, ledger_file + suffix) or _same_file(ledger_file, auth_file + suffix)
+        for suffix in SIDE_FILES
+    ):
+        raise ConfigError(
+            "AUTH_DB_PATH and SQLITE_DB_PATH must not name each other's side files: "
+            + ", ".join(SIDE_FILES)
+        )
+    session_hours = _number("CONSOLE_SESSION_HOURS", 12.0)
+    # Within these a session has a finite end, after its start.
+    if not MIN_SESSION_HOURS <= session_hours <= MAX_SESSION_HOURS:
+        raise ConfigError(
+            f"CONSOLE_SESSION_HOURS must be from {MIN_SESSION_HOURS} to {MAX_SESSION_HOURS}"
+        )
+
     def _cap(name: str, default: float) -> float:
         value = _number(name, default, allow_zero=True)
         if value <= MAX_AMOUNT_NANO / NANO_PER_GBP:
@@ -374,6 +423,9 @@ def get_settings() -> Settings:
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
         client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),
+        auth_mode=auth_mode,
+        auth_db_path=auth_db_path,
+        console_session_hours=session_hours,
     )
 
 

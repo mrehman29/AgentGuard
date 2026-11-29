@@ -85,7 +85,7 @@ def estimate(tool_name: str, args: dict) -> float:
 
 
 async def run(client: httpx.AsyncClient, **body) -> list[dict]:
-    response = await client.post("/api/run", json=body)
+    response = await client.post("/api/run", json=body, headers=API)
     assert response.status_code == 200, response.text
     return [json.loads(line) for line in response.text.splitlines() if line]
 
@@ -185,7 +185,7 @@ async def test_disconnect_during_the_agent_turn_is_recorded(database, tmp_path):
         async with asyncio.timeout(30):
             async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=20) as client:
                 body = {"prompt": "slow-agent", "session_id": "gone"}
-                async with client.stream("POST", "/api/run", json=body) as response:
+                async with client.stream("POST", "/api/run", json=body, headers=API) as response:
                     async for _ in response.aiter_lines():
                         while not (await client.get("/__test__/state")).json()["agent_calls"]:
                             await asyncio.sleep(0.02)

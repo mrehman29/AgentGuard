@@ -98,7 +98,7 @@ Version 3 holds money as whole nano-pounds (spend and reservations rounded up, c
 
 The upgrade takes the ledger's lock exclusively. While another process has an old ledger open, a start refuses after 5 s; while another start is upgrading it (or a restore runs), it waits up to 120 s. **Processes from before Story #41 take no lock and cannot be detected: stop them yourself.** The rebuild is one transaction and either completes or changes nothing. Measured on a local ext4 disk, with the copy: 100,000 usage rows took about 1 s, 500,000 about 5 s and 2,000,000 about 17 s. A ledger that needs more than 120 s makes waiting starts give up (the upgrading one carries on); start them again afterwards.
 
-Reservations that had already expired at the upgrade count as estimated spend against the **global cap only**. Their number and sum are logged, with a warning if this leaves the global cap closed; check the provider's bill and [write them off](#5-estimated-spend-and-model-blocks) if they were not billed.
+Reservations that had already expired at the upgrade count as estimated spend against the **global cap only**. Their number and sum are logged, with a warning if this leaves the global cap closed; check the provider's bill and [write them off](#6-estimated-spend-and-model-blocks) if they were not billed.
 
 **Rolling back:** older code refuses a version 3 ledger. Stop everything and restore the `.v2.bak` copy; spend recorded since the upgrade is lost.
 
@@ -133,7 +133,7 @@ Restoring replaces the target database with a verified backup.
 2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3, `model_blocks`) with the columns its version needs, and have `user_version` 0, 1, 2 or 3. An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
-5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. With client authentication (Story #33), keys revoked after the backup must be revoked again in `auth.db`.
+5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
 
 ### Restoring from Backup
 
@@ -152,21 +152,59 @@ restore_database("backups/guard_state_backup.bak", "data/guard_state.db", force=
 
 ---
 
-## 4. Automated Maintenance (Cron Example)
+## 4. The Key Database (`auth.db`)
 
-To schedule daily backups and weekly retention pruning, standard cron entries can be configured:
+API keys (as hashes) and console sessions are in `AUTH_DB_PATH` (default `data/auth.db`), not in the ledger. Run everything in this section from the project directory, in one shell, with the settings the servers use. Resolve the path once and use it throughout:
+
+```bash
+AUTH_DB=$(.venv/bin/python -c 'from core.config import get_settings; print(get_settings().auth_db_path.resolve())')
+echo "$AUTH_DB"    # by default <project>/data/auth.db
+```
+
+The key database also runs in WAL mode, so do not copy the live file with `cp`. The storage command's backup works for it (the copy is mode `0600`):
+
+```bash
+.venv/bin/python -m core.storage backup "$AUTH_DB" backups/auth_$(date +%F).bak
+```
+
+Protect backups like the database itself.
+
+**An older copy brings back keys that were revoked after it was made, and console sessions that had not expired then.** The storage command's `restore` is for the ledger only and refuses this file. To restore it:
+
+1. Stop everything that uses the key database: pause scheduled jobs (the backup below included) and anything else that creates or revokes keys, stop every web server, and wait for running `python -m core.auth` and backup commands to exit. Moving or replacing a database that a program has open can corrupt it, and a key revoked after the next step would be missed.
+2. Only then take the last list of keys, if the file can still be read: `.venv/bin/python -m core.auth list`. Note every key revoked since the backup. Decide now whether that list is **complete**: it is not if the file cannot be read, has been damaged or replaced, or you cannot account for every revocation. From here until step 4 is done run no `core.auth` command: it would open, or create, the file you are replacing.
+3. Move `$AUTH_DB` and any `$AUTH_DB-wal`, `$AUTH_DB-shm` and `$AUTH_DB-journal` files to another directory. A leftover `-wal` file would be applied to the restored copy.
+4. Install the copy: `install -m 600 backups/auth_<date>.bak "$AUTH_DB"`.
+5. End every session: `.venv/bin/python -m core.auth end-sessions`. This revokes no key: whoever holds a restored key can sign in again.
+6. Revoke keys **before any server starts**, with `.venv/bin/python -m core.auth revoke --id <key id>`:
+   - **The list from step 2 is complete:** every key on it.
+   - **It is not, or there is none:** every active key that `.venv/bin/python -m core.auth list` now shows. Then create a replacement for each caller that should have access.
+
+   Keys created since the backup are gone and must be created again.
+7. Start the servers and resume the scheduled jobs.
+
+A server does not start on a key database whose tables are missing or of another layout, and changes nothing in it.
+
+---
+
+## 5. Automated Maintenance (Cron Example)
+
+To schedule daily backups and weekly retention pruning, standard cron entries can be configured. Each changes to the project directory first: `core` is imported from there, and so are `.env` and relative paths resolved. Give your own paths if `SQLITE_DB_PATH` or `AUTH_DB_PATH` is set (for the key database, what `echo "$AUTH_DB"` printed in section 4).
 
 ```cron
 # Daily backup at 02:00 (mode 0600)
-0 2 * * * /path/to/project/.venv/bin/python -m core.storage backup /path/to/project/data/guard_state.db /path/to/backups/guard_$(date +\%Y\%m\%d).bak
+0 2 * * * cd /path/to/project && .venv/bin/python -m core.storage backup data/guard_state.db /path/to/backups/guard_$(date +\%Y\%m\%d).bak
+
+# Daily backup of the key database
+5 2 * * * cd /path/to/project && .venv/bin/python -m core.storage backup data/auth.db /path/to/backups/auth_$(date +\%Y\%m\%d).bak
 
 # Weekly retention prune (prunes records older than 30 days) on Sunday at 03:00
-0 3 * * 0 /path/to/project/.venv/bin/python -m core.storage prune --days 30
+0 3 * * 0 cd /path/to/project && .venv/bin/python -m core.storage prune --days 30
 ```
 
 ---
 
-## 5. Estimated spend and model blocks
+## 6. Estimated spend and model blocks
 
 Operator commands. They need a version 3 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
 

@@ -70,6 +70,8 @@ ul { list-style: none; }
 
 /* ---------- Page frame ---------- */
 
+#console-root { display: contents; }
+
 .app {
   display: flex;
   flex-direction: column;
@@ -82,7 +84,7 @@ ul { list-style: none; }
   flex: 0 0 var(--header-h);
   align-items: center;
   justify-content: space-between;
-  gap: var(--lg);
+  gap: var(--xl);
   padding: 0 var(--lg);
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
@@ -118,12 +120,15 @@ ul { list-style: none; }
 .btn-secondary { background: var(--bg-surface); color: var(--text-accent); }
 .btn-secondary:hover:enabled { background: var(--bg-raised); }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled="true"] {
   border-color: var(--border-default);
   color: var(--text-muted);
   cursor: default;
 }
 .btn-primary:disabled { background: var(--bg-raised); }
+.btn-secondary[aria-disabled="true"],
+.btn-secondary[aria-disabled="true"]:hover { background: var(--bg-raised); }
 
 .btn-secondary.copied,
 .btn-secondary.copied:hover:enabled {
@@ -133,6 +138,13 @@ ul { list-style: none; }
 }
 
 .btn:focus-visible { border-color: var(--text-primary); }
+
+.btn-small {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 8px;
+}
 
 /* ---------- Provider pill ---------- */
 
@@ -170,7 +182,7 @@ ul { list-style: none; }
 
 .meter {
   display: flex;
-  flex: 0 1 500px;
+  flex: 1 1 0;
   flex-direction: column;
   gap: var(--xs);
   min-width: 0;
@@ -197,7 +209,7 @@ ul { list-style: none; }
 }
 .meter-bar.amber { background: var(--status-flag); }
 .meter-bar.red { background: var(--status-block); }
-.meter-global { color: var(--text-secondary); }
+.meter-detail { color: var(--text-secondary); white-space: nowrap; }
 
 /* ---------- Left column ---------- */
 
@@ -437,6 +449,15 @@ ul { list-style: none; }
 .headline { color: var(--status-block); font-size: 18px; font-weight: 600; line-height: 24px; }
 .metrics { display: flex; gap: var(--sm); }
 
+/* Compact failed run: one line of metrics, so that the output fits. */
+.card.one-line .metrics { flex-wrap: wrap; gap: 0 var(--md); }
+.card.one-line .metric { flex: none; flex-direction: row; align-items: baseline; gap: var(--xs); }
+.card.one-line .metric-value { font-size: 16px; line-height: 22px; }
+.card.exit-stated .metric-exit { display: none; }
+/* A headline without the exit code leaves four metrics, which take two lines. */
+.card.one-line:not(.exit-stated) .card-body { gap: 2px; }
+.card.one-line:not(.exit-stated) .output { padding-block: 2px; }
+
 /* Token P&L: money in two rows when compact, never smaller than token counts */
 
 .money { display: grid; grid-template-columns: 1fr 1fr; gap: var(--xs) var(--md); }
@@ -445,6 +466,13 @@ ul { list-style: none; }
 .global-line { color: var(--text-secondary); }
 .budget-note { color: var(--text-secondary); font-size: 18px; font-weight: 600; line-height: 24px; }
 .budget-note.alert-text { color: var(--status-block); }
+
+/* A long refusal or block note. What card 4 drops is in the header or identity
+   bar, then the token counts; card 2 has no OWASP tag to show. */
+#card-2.dense .tag, #card-4.dense .global-line, #card-4.denser .tokens { display: none; }
+#card-2.denser .verdict { padding: 2px var(--md); font-size: 28px; line-height: 34px; }
+#card-2.denser .verdict img { width: 26px; height: 26px; }
+#card-4.denser .money .metric-value { font-size: 18px; line-height: 22px; }
 
 /* ---------- MCP card ---------- */
 
@@ -475,8 +503,288 @@ ul { list-style: none; }
   overflow-wrap: anywhere;
 }
 
-.mcp-overlay { position: absolute; right: 0; bottom: 0; left: 0; z-index: 2; }
 .wide-only { display: none; }
+
+/* ---------- Identity bar ---------- */
+
+.idbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--md);
+  min-height: 54px;
+  padding: 6px var(--lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+}
+.idbar[data-tone="low"], .idbar[data-tone="banner"] {
+  background: var(--bg-flag);
+  border-color: var(--status-flag);
+}
+.idbar[data-tone="low"] .id-text, .idbar[data-tone="banner"] .id-text { color: var(--status-flag); }
+.idbar[data-tone="used"] { background: var(--bg-block); border-color: var(--status-block); }
+.idbar[data-tone="used"] .id-text { color: var(--status-block); }
+.id-text { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 20px; }
+
+.id-message {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px 13px;
+  border: 1px solid;
+  border-radius: 8px;
+  line-height: 24px;
+}
+.id-message.ok { background: var(--bg-allow); border-color: var(--status-allow); color: var(--status-allow); }
+.id-message.bad { background: var(--bg-block); border-color: var(--status-block); color: var(--status-block); }
+/* An empty live region stays in the tree, so that new text is announced. */
+.id-message:empty, .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+/* Banner and result together: both wrap within the bar. */
+.idbar[data-tone="banner"].with-message .id-text,
+.idbar[data-tone="banner"].with-message .id-message {
+  font-size: 16px;
+  line-height: 20px;
+}
+.idbar[data-tone="banner"].with-message .id-message { align-content: center; padding-block: 0; }
+
+.view-box {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding-left: var(--md);
+  background: var(--bg-code);
+  border: 2px solid var(--border-accent);
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.view-box::after {
+  content: "▾";
+  position: absolute;
+  right: var(--md);
+  font-size: 14px;
+  pointer-events: none;
+}
+.view-box select {
+  height: 100%;
+  max-width: 260px;
+  padding: 0 28px 0 0;
+  appearance: none;
+  field-sizing: content;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+.view-box option { background: var(--bg-raised); color: var(--text-primary); }
+.view-box:focus-within { outline: 4px solid var(--text-primary); }
+.view-box select:focus-visible { outline: none; }
+.view-box:has(select:disabled) { border-color: var(--border-default); color: var(--text-muted); }
+.view-box select:disabled { color: var(--text-muted); cursor: default; }
+
+.view-allowance {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 22px;
+}
+
+.allowance-meter {
+  position: relative;
+  flex: none;
+  width: 200px;
+  height: 12px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-accent);
+  border-radius: var(--radius-sm);
+}
+.allowance-meter > div {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  left: -1px;
+  max-width: calc(100% + 2px);
+  background: var(--bg-accent);
+  border-radius: var(--radius-sm);
+}
+.allowance-meter.low > div { background: var(--status-flag); }
+.allowance-meter.unknown { border-style: dashed; }
+
+/* ---------- Dialogs ---------- */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--lg);
+  background: rgba(0, 0, 0, 0.65);
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 520px;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: auto;
+  padding: var(--xl);
+  background: var(--bg-surface);
+  border: 2px solid var(--border-accent);
+  border-radius: 12px;
+}
+.dialog-wide { width: 760px; }
+.dialog h2 { font-size: 22px; font-weight: 600; line-height: 28px; overflow-wrap: anywhere; }
+.dialog > p { color: var(--text-secondary); font-size: 18px; line-height: 26px; }
+.dialog-code {
+  flex: 0 1 auto;
+  min-height: 66px;
+  overflow: auto;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  line-height: 22px;
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dialog-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--md);
+  padding: var(--xs) var(--xs) var(--xs) 0;
+}
+
+/* ---------- Sign-in ---------- */
+
+.signin {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 100vh;
+  padding: 40px var(--lg) var(--lg);
+}
+.signin-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--md);
+  width: 480px;
+  max-width: 100%;
+  padding: var(--xl) 32px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+}
+.signin-card h1 { font-size: 28px; font-weight: 700; line-height: 34px; }
+.signin-card h2 { font-size: 22px; font-weight: 600; line-height: 28px; }
+.subtitle-line { color: var(--text-secondary); }
+.checking { color: var(--text-secondary); font-size: 20px; line-height: 28px; }
+.signin-form { display: flex; flex-direction: column; gap: var(--md); }
+
+.signin-message {
+  display: flex;
+  flex-direction: column;
+  gap: var(--xs);
+  padding: var(--md);
+  border: 1px solid;
+  border-radius: 8px;
+}
+/* Empty: kept for announcements, taking no room (the margin undoes the gap). */
+.signin-message[data-tone=""] { height: 0; margin-top: calc(-1 * var(--md)); padding: 0; border: 0; }
+.signin-message[data-tone="bad"] { background: var(--bg-block); border-color: var(--status-block); }
+.signin-message[data-tone="warn"] { background: var(--bg-flag); border-color: var(--status-flag); }
+.signin-message strong { font-size: 18px; font-weight: 600; line-height: 24px; }
+.signin-message[data-tone="bad"] strong { color: var(--status-block); }
+.signin-message[data-tone="warn"] strong { color: var(--status-flag); }
+
+.key-field { display: flex; flex-direction: column; gap: 6px; }
+.key-field label { font-size: 18px; font-weight: 600; line-height: 24px; }
+.key-row { display: flex; align-items: center; gap: var(--sm); }
+.key-row input {
+  flex: 1;
+  min-width: 0;
+  height: 56px;
+  padding: 0 14px;
+  background: var(--bg-code);
+  border: 2px solid var(--border-accent);
+  border-radius: 8px;
+  color: var(--text-primary);
+  font: 400 17px/24px var(--mono);
+  font-variant-ligatures: none;
+  text-overflow: ellipsis;
+}
+.key-row input::placeholder { color: var(--text-muted); }
+.key-row input:focus-visible { outline: 4px solid var(--text-primary); }
+.key-row input[aria-invalid="true"] { border-color: var(--status-block); }
+.key-row input:read-only { border: 1px solid var(--border-default); }
+
+.btn-show, .btn-signin {
+  border-radius: 8px;
+  font: 600 18px/24px "Inter", system-ui, sans-serif;
+  cursor: pointer;
+}
+.btn-show {
+  flex: none;
+  height: 54px;
+  padding: 0 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-accent);
+  color: var(--text-accent);
+}
+.btn-signin {
+  min-height: 52px;
+  background: var(--bg-accent);
+  border: 1px solid var(--border-accent);
+  color: var(--text-on-accent);
+}
+.btn-signin[aria-disabled="true"] {
+  background: var(--bg-raised);
+  border-color: var(--border-default);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.key-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--md);
+  background: var(--bg-raised);
+  border-radius: 8px;
+}
+.key-hint p { color: var(--text-secondary); }
+.key-hint pre {
+  font-family: var(--mono);
+  line-height: 22px;
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+}
+.key-note { color: var(--text-muted); }
+
+@media (min-width: 1900px) and (min-height: 1000px) {
+  .signin { padding-top: 180px; }
+}
 
 /* ---------- Wide layout: projector at 1920x1080 ---------- */
 
@@ -492,7 +800,6 @@ ul { list-style: none; }
 
   .header { padding: 0 var(--xl); }
   .brand h1 { font-size: 28px; font-weight: 700; line-height: 34px; }
-  .meter { flex-basis: 460px; }
   .prompt { font-size: 18px; line-height: 26px; }
   .right { gap: var(--lg); }
   .card { gap: var(--sm); padding: var(--md) var(--lg); }
@@ -510,8 +817,14 @@ ul { list-style: none; }
   .global-line { font-size: 18px; line-height: 26px; }
   .card.split { --stderr-lines: 3; }
 
+  /* A failed run has the most to show, under an identity bar: closer spacing
+     keeps both outputs inside card 3. */
+  .card.failed, .card.failed .card-body { gap: var(--xs); }
+  .card.failed .metric { gap: 0; }
+  .card.failed .output { gap: 0; padding-block: 6px; }
+
   .wide-only { display: block; }
-  .compact-only, .mcp-short, .mcp-overlay { display: none; }
+  .compact-only, .mcp-short { display: none; }
 }
 
 /* ---------- Narrower and shorter screens ---------- */
@@ -524,6 +837,8 @@ ul { list-style: none; }
   .app { height: auto; min-height: 0; }
   .header { flex: none; flex-wrap: wrap; padding-block: var(--sm); }
   .meter { flex-basis: 320px; }
+  .meter-detail { white-space: normal; }
+  .idbar { flex-wrap: wrap; }
   .meter-text { white-space: normal; }
   .body { flex-direction: column; }
   .left { flex: none; }

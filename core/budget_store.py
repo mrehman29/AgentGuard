@@ -14,6 +14,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -143,6 +144,27 @@ def _cap_refusal(position: "_Position", estimate: int | None) -> Refusal | None:
     return Refusal(kind, message)
 
 
+# The refusals that hold nothing but the caller's own figures.
+_OWN_REFUSAL = re.compile(
+    r"Budget cap: (?:the call's largest cost is above any cap, so it was not made\."
+    r"|(?:the (?:session|client) cap is reached\."
+    r"|this call could exceed the (?:session|client) cap, so it was not made\.)"
+    r"(?: (?:Session|Client) cap(?: reached)?: £[0-9.]+ of £[0-9.]+ is estimated spend\.)?)"
+)
+
+
+def client_refusal(message: str) -> str:
+    """A budget refusal as a client may read it. Any message not known to hold only
+    the client's own figures is withheld: the global cap and what a block reports
+    come from other callers' spend.
+    """
+    if message.startswith(BLOCK_PREFIX):
+        return f"{BLOCK_PREFIX}. An operator must unblock it."
+    if _OWN_REFUSAL.fullmatch(message):
+        return message
+    return "Budget cap: the call was not made."
+
+
 def _block_if_over(
     db: sqlite3.Connection, held: "_Reservation", usage: TokenUsage, reported: int
 ) -> None:
@@ -176,6 +198,11 @@ def _block_if_over(
         "model %s/%s blocked after a charge above its reservation: %s",
         held.rates.provider, held.rates.model, excess,
     )
+
+
+def only_dots(name: str) -> bool:
+    """"." and "..", which URL normalisation removes from a path, and longer runs."""
+    return not name.strip(".")
 
 
 def session_key(client_id: str | None, session_id: str) -> str:
@@ -763,6 +790,28 @@ class SessionBudgetTracker:
                 ).fetchall()
         return [LedgerEntry.model_validate_json(row[0]) for row in reversed(rows)]
 
+    def recent_local_entries(self, limit: int = 50) -> list[LedgerEntry]:
+        """Oldest first: only entries that belong to no client."""
+        if limit <= 0:
+            return []
+        with self._transaction("DEFERRED") as db:
+            rows = db.execute(
+                "SELECT entry FROM entries WHERE client_id IS NULL ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [LedgerEntry.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def client_ids(self) -> list[str]:
+        """Every client with usage, a reservation or an audit entry, sorted."""
+        with self._transaction("DEFERRED") as db:
+            rows = db.execute(
+                "SELECT client_id FROM usage WHERE client_id IS NOT NULL"
+                " UNION SELECT client_id FROM reservations WHERE client_id IS NOT NULL"
+                " UNION SELECT client_id FROM entries WHERE client_id IS NOT NULL"
+                " ORDER BY client_id"
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def apply_retention(
         self, retention_days: int, *, stop: threading.Event | None = None
     ) -> RetentionStats:
@@ -907,6 +956,12 @@ class SessionBudgetTracker:
         self, limit: int = 50, client_id: str | None = None
     ) -> list[LedgerEntry]:
         return await self._read(self.recent_entries, limit, client_id)
+
+    async def arecent_local_entries(self, limit: int = 50) -> list[LedgerEntry]:
+        return await self._read(self.recent_local_entries, limit)
+
+    async def aclient_ids(self) -> list[str]:
+        return await self._read(self.client_ids)
 
     async def aapply_retention(self, retention_days: int) -> RetentionStats:
         """Prune. A cancelled call stops it after the transaction in progress."""

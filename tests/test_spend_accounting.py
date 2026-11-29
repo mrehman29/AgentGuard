@@ -1889,11 +1889,13 @@ async def test_the_new_async_ledger_calls_stay_off_the_event_loop(tracker, monke
 
 # --- the console (2.5, note D4) ---
 
-CONSOLE = PROJECT_ROOT / "app" / "static" / "console.js"
+STATIC_DIR = PROJECT_ROOT / "app" / "static"
+CONSOLE = [STATIC_DIR / "access.js", STATIC_DIR / "console.js"]
+ADMIN = {"name": "ops", "role": "admin", "auth_mode": "required", "csrf_token": "c"}
 
 
 def test_the_console_matches_the_servers_block_prefix():
-    assert f"const BLOCK_PREFIX = '{budget_store.BLOCK_PREFIX}';" in CONSOLE.read_text()
+    assert f"const BLOCK_PREFIX = '{budget_store.BLOCK_PREFIX}';" in CONSOLE[0].read_text()
 
 
 # Runs the console's own script against a page of blank elements.
@@ -1918,7 +1920,7 @@ const element = () => {
 };
 const never = () => new Promise(() => {});
 const context = vm.createContext({
-  console, fetch: never, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => 0,
+  console, AbortController, DOMException, fetch: never, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => 0,
   window: { matchMedia: () => element(), addEventListener: () => {},
             location: { origin: '' } },
   document: {
@@ -1928,13 +1930,13 @@ const context = vm.createContext({
   },
   navigator: {},
 });
-vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
-const [guard, budget] = JSON.parse(process.argv[2]);
-context.guard = guard;
-context.budget = budget;
+const [scripts, viewer, guard, budget] = JSON.parse(process.argv[1]);
+for (const script of scripts) vm.runInContext(fs.readFileSync(script, 'utf8'), context);
+Object.assign(context, { viewer, guard, budget });
 vm.runInContext(
-  `state.budget = budget; state.session = budget.session_id;
-   state.breaker = guard ? breakerFor(guard, budget) : null; renderBudget();`, context);
+  `state = newState(viewer); state.budget = budget; state.session = budget.session_id;
+   state.breaker = guard ? AccessView.refusalCause(guard.reason) : null; renderBudget();`,
+  context);
 const read = (id) => ({ text: elements[id].textContent, classes: [...elements[id].classes] });
 console.log(JSON.stringify({
   breaker: vm.runInContext('state.breaker', context),
@@ -1943,7 +1945,7 @@ console.log(JSON.stringify({
 """
 
 
-def render(guard, **budget):
+def render(guard, viewer=ADMIN, **budget):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
@@ -1953,7 +1955,7 @@ def render(guard, **budget):
         "is_exceeded": False, "blocked_models": [], **budget,
     }
     result = subprocess.run(
-        [node, "-e", HARNESS, str(CONSOLE), json.dumps([guard, status])],
+        [node, "-e", HARNESS, json.dumps([[str(p) for p in CONSOLE], viewer, guard, status])],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
@@ -1977,10 +1979,52 @@ def test_the_console_shows_a_block_as_a_block():
     assert "cap" not in shown["note"]["text"].replace("Circuit", "")
 
 
-def test_the_console_still_names_a_cap():
-    shown = render({"stage": "BUDGET", "reason": "Budget cap: x"}, remaining_gbp=0.0)
-    assert shown["breaker"] == "session" and "session cap" in shown["note"]["text"]
-    assert "red" in shown["bar"]["classes"] and "BREAKER OPEN" in shown["meter"]["text"]
+@pytest.mark.parametrize("kind", ["session", "client", "global"])
+@pytest.mark.parametrize("reached", [True, False])
+def test_the_console_names_the_cap_that_the_server_names(kind, reached):
+    none = budget_store._Totals(0, 0, 0, (0, 0, 0))
+    used = {"session": none, "client": none, "global": none}
+    used[kind] = budget_store._Totals(10 if reached else 9, 5, 0, (0, 0, 0))
+    position = budget_store._Position(
+        session=used["session"], session_cap=10, ledger=used["global"], global_cap=10,
+        client=used["client"], client_cap=10,
+    )
+    reason = budget_store._cap_refusal(position, 5).message
+    assert "is estimated spend" in reason and ("reached" in reason) == reached
+    # Whatever the figures suggest: a tighter cap is not the cause.
+    shown = render({"stage": "BUDGET", "reason": reason}, remaining_gbp=0.0)
+    assert shown["breaker"] == kind and f"{kind} cap" in shown["note"]["text"]
+    assert ("red" in shown["bar"]["classes"]) == (kind == "session")
+    assert "BREAKER OPEN" in shown["meter"]["text"]
+
+
+CLIENT = {**ADMIN, "name": "alice", "role": "client"}
+CLIENT_BUDGET = {
+    "global_spent_gbp": None, "global_cap_gbp": None, "blocked_models": None,
+    "client_spent_gbp": 0.01, "client_reserved_gbp": 0, "client_cap_gbp": 0.1,
+}
+
+
+def test_the_console_guesses_no_cap_that_a_client_is_not_told():
+    reason = budget_store.client_refusal("Budget cap: the global cap is reached.")
+    shown = render({"stage": "BUDGET", "reason": reason}, CLIENT, **CLIENT_BUDGET)
+    assert shown["breaker"] == "cap"
+    assert shown["note"]["text"] == "Budget cap: the call was not made"
+    assert "red" not in shown["bar"]["classes"] and "BREAKER OPEN" in shown["meter"]["text"]
+
+
+def test_the_console_shows_a_client_a_block_without_its_model():
+    reason = budget_store.client_refusal(
+        f"{budget_store.BLOCK_PREFIX} (cost over by £0.01). An operator must unblock it."
+    )
+    shown = render({"stage": "BUDGET", "reason": reason}, CLIENT, **CLIENT_BUDGET)
+    assert shown["breaker"] == "block"
+    assert shown["note"]["text"] == (
+        "Circuit breaker open: a model is blocked after a charge above its reservation."
+        " Reset does not clear it."
+    )
+    assert shown["meter"]["text"].endswith("· MODEL BLOCKED")
+    assert render(None, CLIENT, **CLIENT_BUDGET)["note"]["text"] == "Within budget"
 
 
 def test_the_console_notes_a_block_while_no_breaker_is_open():

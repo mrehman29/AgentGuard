@@ -2,6 +2,10 @@
  * AgentGuard console (PLAN.md sections 5 and 9, design handoff).
  * Everything that comes from the model, the sandbox, the ledger or the server
  * is written with textContent. No markup is ever built from strings.
+ *
+ * The console exists only while a caller is identified: it is cloned from a
+ * template then, and removed with all its data when the session ends. Keys are
+ * never kept: not in this script's state, storage or the URL.
  */
 'use strict';
 
@@ -9,8 +13,6 @@ const HOME_SESSION = 'demo';
 const PROVIDER_NAMES = { docker: 'Docker', cloudrun: 'Cloud Run' };
 const GATES = { budget: 'BUDGET', regex: 'REGEX', owasp: 'OWASP_LLM' };
 const CHIP_NAMES = { budget: 'Budget', regex: 'Regex', owasp: 'OWASP', sandbox: 'Sandbox' };
-// How the server starts the reason of a model-block refusal (core/budget_store.py).
-const BLOCK_PREFIX = 'Budget: model blocked after a charge above its reservation';
 
 const TEXT = {
   idleIntent: 'No request yet.',
@@ -24,49 +26,164 @@ const TEXT = {
 };
 
 const $ = (id) => document.getElementById(id);
+const View = globalThis.AccessView;
+// Also the projector: 1920x1080, identity bar included.
 const wideLayout = window.matchMedia('(min-width: 1900px) and (min-height: 1060px)');
+const SUCCESS_MS = 8000;
+const SESSION_CHECK_MS = 5000;
 
-const state = {
-  session: HOME_SESSION,
-  config: null,
-  provider: null,          // null until the config or the user chooses one
-  providerHealth: null,    // null until /health answers
-  presetId: null,
-  running: false,
-  resetting: false,
-  hasRun: false,           // a web request is on screen
-  breaker: null,           // null | 'session' | 'global' | 'block'
-  budget: null,
-  budgetVersion: 0,        // bumps whenever newer budget data is shown
-  ledger: [],
-  ledgerRequest: 0,
-  ledgerShown: 0,
-  pendingRow: null,        // console-only row: {session, label} or {session, failed}
-  idleIntent: null,        // card 1 text of the current idle state
-  shownSandbox: null,      // the sandbox result on card 3
-  run: null,
-};
+/* All of one signed-in console. null while nobody is identified. */
+let state = null;
+
+function newState(viewer) {
+  return {
+    viewer,                  // {name, role, auth_mode, csrf_token}
+    abort: new AbortController(),
+    timers: [],
+    session: HOME_SESSION,
+    config: null,
+    provider: null,          // null until the config or the user chooses one
+    providerHealth: null,    // null until /health answers
+    presetId: null,
+    running: false,
+    resetting: false,
+    hasRun: false,           // a web request is on screen
+    refused: false,          // card 2 shows a budget refusal
+    breaker: null,           // why the latest step was refused on budget: View.refusalCause
+    budget: null,            // of the session on screen
+    ownBudget: null,         // the latest own budget: carries the allowance
+    allowanceState: 'unknown',
+    verifying: null,         // the session check in flight
+    verified: true,          // the last check found the same caller
+    budgetVersion: 0,        // bumps whenever newer budget data is shown
+    ledger: [],
+    ledgerRequest: 0,
+    ledgerShown: 0,
+    pendingRow: null,        // console-only row: {session, label} or {session, failed}
+    idleIntent: null,        // card 1 text of the current idle state
+    shownSandbox: null,      // the sandbox result on card 3
+    run: null,
+    view: View.ALL_CLIENTS,  // whose ledger and allowance an admin looks at
+    viewBudget: null,        // of the selected client
+    viewOld: false,          // viewBudget may no longer be true
+    viewRequest: 0,
+    clients: null,           // names for the selector
+    clientsFailed: false,
+    resettingClient: false,
+    signingOut: false,
+    message: null,           // {ok, text, origin}: a result in the identity bar
+    messageTimer: null,
+    dialog: null,            // {element, origin}
+  };
+}
 
 /* ---------- Formatting ---------- */
 
-const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
-const money = (value) => (isNumber(value) ? `£${value.toFixed(5)}` : '£—');
-const sessionCap = (value) => (isNumber(value) ? `£${value.toFixed(4)}` : '£—');
+const { isNumber, money, globalCap } = View;
+// Preset text shows its cap to 4 places, as the server writes it.
+const presetCap = (value) => (isNumber(value) ? `£${value.toFixed(4)}` : '£—');
 const count = (value) => (isNumber(value) ? value.toLocaleString('en-GB') : '—');
-
-function globalCap(value) {
-  if (!isNumber(value)) return '£—';
-  const short = value.toFixed(2);
-  return `£${Number(short) === value ? short : value.toFixed(4)}`;
-}
 
 const providerName = (id) => PROVIDER_NAMES[id] ?? id;
 const selectedProvider = () => state.provider ?? 'docker';
 
+/* ---------- Requests ---------- */
+
+class HttpError extends Error {
+  constructor(status, url) {
+    super(`HTTP ${status} from ${url}`);
+    this.status = status;
+  }
+}
+
+/* An answer for a console that is gone. Callers check `mine !== state`. */
+const gone = () => new DOMException('The session ended', 'AbortError');
+
+/* Every request of the signed-in console. 401 ends it. */
+async function request(url, options = {}) {
+  const mine = state;
+  const unsafe = options.method && options.method !== 'GET';
+  const response = await fetch(url, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    signal: mine.abort.signal,
+    ...options,
+    headers: {
+      ...options.headers,
+      ...(unsafe ? View.unsafeHeaders(mine.viewer.csrf_token) : {}),
+    },
+  });
+  if (mine !== state) throw gone();
+  if (response.status === 401) {
+    endSession('ended');
+    throw gone();
+  }
+  return response;
+}
+
 async function getJson(url, options) {
-  const response = await fetch(url, { cache: 'no-store', ...options });
-  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
-  return response.json();
+  const mine = state;
+  const response = await request(url, options);
+  if (!response.ok) throw new HttpError(response.status, url);
+  const data = await response.json();
+  if (mine !== state) throw gone();
+  return data;
+}
+
+/* A session request has this long to answer, its body included: a connection can
+   stop without closing. `outer` also ends it. */
+async function withDeadline(work, outer) {
+  const abort = new AbortController();
+  const end = () => abort.abort();
+  outer?.addEventListener('abort', end);
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('The session check timed out'));
+      abort.abort();
+    }, SESSION_CHECK_MS);
+  });
+  try {
+    return await Promise.race([work(abort.signal), late]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', end);
+  }
+}
+
+/* Who the server says this console's cookie is. */
+const getViewer = () => withDeadline(
+  (signal) => getJson('/api/auth/session', { signal }), state.abort.signal);
+
+/* The cookie is shared by every tab, so another sign-in can replace it. Data of
+   a different caller is never shown under this one's name. False: not the same
+   caller, and this console is gone. */
+function keepViewer(viewer) {
+  if (View.sameViewer(viewer, state.viewer)) return true;
+  if (View.isDisabled(viewer)) openConsole(viewer);
+  else endSession('ended');
+  return false;
+}
+
+/* Sets `verified`: is this console's caller known to be unchanged? */
+async function checkViewer() {
+  const mine = state;
+  try {
+    const viewer = await getViewer();
+    if (mine !== state) return;
+    mine.verified = keepViewer(viewer);
+  } catch (error) {
+    if (mine !== state) return;
+    mine.verified = false;
+    console.error('Session check failed:', error);
+  }
+}
+
+/* One check at a time for each console. */
+function verifyViewer() {
+  const mine = state;
+  mine.verifying ??= checkViewer().finally(() => { mine.verifying = null; });
+  return mine.verifying;
 }
 
 /* ---------- Provider pill ---------- */
@@ -112,11 +229,14 @@ function selectProvider(id) {
 }
 
 async function checkHealth() {
+  const mine = state;
   try {
     const data = await getJson('/health');
-    state.providerHealth = data.providers ?? {};
+    if (mine !== state) return;
+    mine.providerHealth = data.providers ?? {};
   } catch {
-    state.providerHealth = {};
+    if (mine !== state) return;
+    mine.providerHealth = {};
   }
   renderProviders();
 }
@@ -125,20 +245,29 @@ async function checkHealth() {
 
 function showBudget(budget) {
   if (!budget || budget.session_id !== state.session) return;
+  // Another tab may have replaced the cookie since the last session check.
+  const { viewer } = state;
+  if (budget.client_id && budget.client_id !== viewer.name) {
+    verifyViewer();
+    return;
+  }
   state.budget = budget;
+  state.ownBudget = budget;
   state.budgetVersion += 1;
   renderBudget();
+  renderAccessBar();
 }
 
 function renderBudget() {
   const budget = state.budget?.session_id === state.session ? state.budget : null;
-  const breaker = state.breaker;
+  const { breaker, viewer } = state;
+  const name = View.headerSession(viewer, state.session);
 
   $('meter').classList.toggle('breaker', breaker !== null);
   $('meter-text').textContent = budget
-    ? `${state.session} · ${money(budget.spent_gbp)} / ${sessionCap(budget.cap_gbp)}`
-      + (breaker === 'block' ? ' · MODEL BLOCKED' : breaker ? ' · BREAKER OPEN' : '')
-    : `${state.session} · loading budget…`;
+    ? `${name} · ${money(budget.spent_gbp)} / ${money(budget.cap_gbp)}`
+      + (breaker ? ` · ${View.breakerWord(breaker)}` : '')
+    : `${name} · loading budget…`;
 
   const bar = $('meter-bar');
   const spent = budget?.spent_gbp ?? 0;
@@ -146,68 +275,76 @@ function renderBudget() {
     : spent > 0 ? 100 : 0;
   bar.style.width = `${Math.min(percent, 100)}%`;
   bar.style.minWidth = spent > 0 ? '6px' : '0';
-  // A global breaker or a block keeps the session bar; only the text turns red.
+  // The bar is the session's: any other cause turns only the text red.
   bar.classList.toggle('red', breaker === 'session');
   bar.classList.toggle('amber', breaker !== 'session' && percent >= 15);
 
-  const globalText = budget
-    ? `Global ${money(budget.global_spent_gbp)} / ${globalCap(budget.global_cap_gbp)}`
-    : 'Global —';
-  $('meter-global').textContent = globalText;
-  $('c4-global').textContent = `${globalText} · all sessions`;
+  $('meter-detail').textContent = View.headerDetail(viewer, budget);
+  $('c4-line').textContent = View.cardLine(viewer, budget);
 
   $('c4-session').textContent = `session ${state.session}`;
   $('c4-spent').textContent = budget ? money(budget.spent_gbp) : '—';
   $('c4-reserved').textContent = budget ? money(budget.reserved_gbp) : '—';
-  $('c4-remaining').textContent = budget ? money(budget.remaining_gbp) : '—';
-  $('c4-cap').textContent = budget ? sessionCap(budget.cap_gbp) : '—';
+  $('c4-available').textContent = budget ? View.available(budget) : '—';
+  $('c4-cap').textContent = budget ? money(budget.cap_gbp) : '—';
   $('c4-prompt').textContent = count(budget?.prompt_tokens);
   $('c4-candidates').textContent = count(budget?.candidates_tokens);
   $('c4-thoughts').textContent = count(budget?.thoughts_tokens);
   $('c4-total').textContent = count(budget?.total_tokens);
 
+  const { text, alert } = View.cardNote(breaker, budget);
   const note = $('c4-note');
-  note.classList.toggle('alert-text', breaker !== null);
-  $('card-4').classList.toggle('alert', breaker !== null);
-  const blocked = (budget?.blocked_models ?? []).join(', ');
-  const named = blocked ? ` Blocked: ${blocked}.` : '';
-  if (breaker === 'block') {
-    note.textContent = 'Circuit breaker open: a model is blocked after a charge above its '
-      + `reservation. Reset does not clear it.${named}`;
-  } else if (breaker) {
-    note.textContent = `Circuit breaker open: next call would exceed the ${breaker} cap`;
-  } else if (!budget) {
-    note.textContent = 'Loading budget…';
-  } else if (budget.is_exceeded) {
-    note.textContent = 'Budget cap reached';
-  } else {
-    note.textContent = blocked
-      ? `A model is blocked after a charge above its reservation.${named}` : 'Within budget';
+  note.classList.toggle('alert-text', alert);
+  $('card-4').classList.toggle('alert', alert);
+  note.textContent = text;
+  fitCard('card-4', true);
+}
+
+/* A long budget refusal or block note makes room by dropping what is shown
+   elsewhere too. Measured, so that a card whose text fits is left alone. */
+function fitCard(id, wanted) {
+  const card = $(id);
+  const body = card.querySelector('.card-body');
+  card.classList.remove('dense', 'denser');
+  for (const name of wanted ? ['dense', 'denser'] : []) {
+    if (!(body.scrollHeight > body.clientHeight + 1)) return;
+    card.classList.add(name);
   }
 }
 
-function breakerFor(guard, budget) {
-  if (guard.stage !== 'BUDGET') return null;
-  return guard.reason.startsWith(BLOCK_PREFIX) ? 'block' : refusingCap(budget);
-}
-
-/* The API does not name the cap that refused a call: it is the tighter one. */
-function refusingCap(budget) {
-  if (!budget) return 'session';
-  const globalLeft = budget.global_cap_gbp - budget.global_spent_gbp;
-  return globalLeft < budget.remaining_gbp ? 'global' : 'session';
-}
-
+/* Always the caller's own session: the view selector never changes it. */
 async function pollBudget() {
-  const session = state.session;
-  const version = state.budgetVersion;
+  const mine = state;
+  const session = mine.session;
+  const version = mine.budgetVersion;
   try {
     const budget = await getJson(`/api/budget/${encodeURIComponent(session)}`);
+    if (mine !== state) return;
     // Drop answers that were overtaken by a run event or a session change.
-    if (version === state.budgetVersion) showBudget(budget);
+    if (version === mine.budgetVersion) showBudget(budget);
   } catch (error) {
-    console.error('Budget poll failed:', error);
+    if (mine === state) console.error('Budget poll failed:', error);
   }
+}
+
+/* The selected client's allowance. */
+async function pollViewBudget() {
+  const mine = state;
+  const view = mine.view;
+  if (view === View.ALL_CLIENTS) return;
+  const number = ++mine.viewRequest;
+  try {
+    const budget = await getJson(
+      `/api/budget/${HOME_SESSION}?client=${encodeURIComponent(view)}`);
+    if (mine !== state || number !== mine.viewRequest || view !== mine.view) return;
+    mine.viewBudget = budget;
+    mine.viewOld = false;
+  } catch (error) {
+    if (mine !== state || number !== mine.viewRequest) return;
+    console.error('Allowance poll failed:', error);
+    mine.viewOld = true;
+  }
+  renderAccessBar();
 }
 
 /* ---------- Ledger ---------- */
@@ -219,15 +356,20 @@ function ledgerLine(source, parts) {
 }
 
 function renderLedger() {
+  const { viewer, view } = state;
   const lines = state.ledger.map((entry) => ledgerLine(entry.source, [
-    entry.session_id, entry.label, entry.outcome, money(entry.cost_gbp),
+    View.ledgerSession(viewer, entry.client, entry.session_id),
+    entry.label, entry.outcome, money(entry.cost_gbp),
   ]));
-  const pending = state.pendingRow;
+  // The pending row is the caller's own: not shown in another client's view.
+  const pending = view === View.ALL_CLIENTS || view === viewer.name ? state.pendingRow : null;
   if (pending) {
+    const session = View.ledgerSession(viewer, viewer.name, pending.session);
     lines.push(ledgerLine('web', pending.failed
-      ? [pending.session, 'request failed']
-      : [pending.session, pending.label, 'checking…']));
+      ? [session, 'request failed']
+      : [session, pending.label, 'checking…']));
   }
+  $('ledger-title').textContent = View.ledgerTitle(viewer, view);
   if (lines.length === 0) lines.push('No activity yet.');
 
   const box = $('ledger-rows');
@@ -244,19 +386,27 @@ function renderLedger() {
 }
 
 async function pollLedger() {
-  const request = ++state.ledgerRequest;
+  const mine = state;
+  const view = mine.view;
+  const number = ++mine.ledgerRequest;
+  const filter = view === View.ALL_CLIENTS ? '' : `&client=${encodeURIComponent(view)}`;
   try {
-    const entries = await getJson('/api/ledger/recent?limit=50');
-    if (request < state.ledgerShown) return;
-    state.ledgerShown = request;
-    state.ledger = entries;
+    const entries = await getJson(`/api/ledger/recent?limit=50${filter}`);
+    if (mine !== state || number < mine.ledgerShown || view !== mine.view) return;
+    if (View.isClient(mine.viewer)
+        && entries.some((entry) => entry.client !== mine.viewer.name)) {
+      verifyViewer();
+      return;
+    }
+    mine.ledgerShown = number;
+    mine.ledger = entries;
     renderLedger();
-    if (!state.hasRun && !state.running && state.idleIntent === TEXT.idleIntent) {
+    if (!mine.hasRun && !mine.running && mine.idleIntent === TEXT.idleIntent) {
       $('c1-intent').textContent = entries.at(-1)?.source === 'mcp'
         ? TEXT.mcpIntent : TEXT.idleIntent;
     }
   } catch (error) {
-    console.error('Ledger poll failed:', error);
+    if (mine === state) console.error('Ledger poll failed:', error);
   }
 }
 
@@ -298,6 +448,8 @@ function setVerdict(kind, word, tag, risk, reason) {
   $('c2-reason').textContent = reason;
   $('card-2').classList.toggle('alert', kind === 'block' || kind === 'failed');
   $('card-2').querySelector('.card-body').scrollTop = 0;
+  state.refused = false;
+  fitCard('card-2', false);
 }
 
 function setChip(name, chipState) {
@@ -313,14 +465,17 @@ function setAllChips(chipState) {
   Object.keys(CHIP_NAMES).forEach((name) => setChip(name, chipState));
 }
 
-function showGuard(guard, sandbox, sandboxPending) {
+function showGuard(guard, sandbox, sandboxPending, budget) {
   const decision = guard.decision;
   const latency = `${count(guard.latency_ms)} ms · ${guard.stage}`;
   const risk = guard.owasp_tag === 'N/A'
     ? `Risk not assessed · ${latency}`
     : `Risk ${guard.risk_score} / 100 · ${latency}`;
   const kind = decision === 'ALLOW' ? 'allow' : decision === 'FLAG' ? 'flag' : 'block';
-  setVerdict(kind, decision, guard.owasp_tag, risk, guard.reason);
+  const refused = decision !== 'ALLOW' && guard.stage === 'BUDGET';
+  const reason = refused ? View.refusalReason(guard.reason, budget) : guard.reason;
+  setVerdict(kind, decision, guard.owasp_tag, risk, reason);
+  state.refused = refused;
 
   const passed = guard.gates_passed ?? [];
   for (const [name, gate] of Object.entries(GATES)) {
@@ -333,6 +488,7 @@ function showGuard(guard, sandbox, sandboxPending) {
   if (decision !== 'ALLOW') setChip('sandbox', 'skipped');
   else if (sandbox) setChip('sandbox', ranCleanly(sandbox) ? 'passed' : 'stopped');
   else setChip('sandbox', sandboxPending ? 'waiting' : 'skipped');
+  fitCard('card-2', refused);
 }
 
 /* ---------- Card 3: sandbox execution ---------- */
@@ -346,7 +502,7 @@ function trimmedOutput(text) {
 /* Idle, waiting and not-run states: no metrics, one muted line. */
 function showNoExecution(note, message) {
   state.shownSandbox = null;
-  $('card-3').classList.remove('alert', 'failed', 'split');
+  $('card-3').classList.remove('alert', 'failed', 'split', 'one-line', 'exit-stated');
   $('c3-provider').textContent = note;
   $('c3-headline').hidden = true;
   $('c3-headline').textContent = '';
@@ -402,6 +558,8 @@ function showSandbox(sandbox) {
 
 /* Scroll hints depend on the rendered height, so they are measured. */
 function fitOutputs() {
+  fitCard('card-2', state.refused);
+  fitCard('card-4', true);
   const lineCount = (element) => ({
     shown: Math.round(element.clientHeight / 22),
     total: Math.round(element.scrollHeight / 22),
@@ -418,6 +576,16 @@ function fitOutputs() {
 
   const sandbox = state.shownSandbox;
   if (!sandbox) return;
+  // Compact, failed run: metrics share one line so that the output fits. The
+  // exit code is left out when the headline states it.
+  const card = $('card-3');
+  const stated = !wideLayout.matches && !ranCleanly(sandbox)
+    && !sandbox.timed_out && sandbox.exit_code !== 125;
+  const split = !wideLayout.matches && card.classList.contains('failed')
+    && card.classList.contains('split');
+  card.classList.toggle('exit-stated', stated);
+  card.classList.toggle('one-line', stated || split);
+
   const stdout = $('c3-stdout');
   const stderr = $('c3-stderr');
   const both = !$('c3-stdout-box').hidden && !$('c3-stderr-box').hidden;
@@ -518,11 +686,11 @@ const handlers = {
     // The prompt screen passed: the agent turn and its tool are still to come.
     const pending = event.index === 0 && guard.decision === 'ALLOW'
       && result.tool_name === 'agent_prompt';
-    state.breaker = breakerFor(guard, result.budget);
+    state.breaker = guard.stage === 'BUDGET' ? View.refusalCause(guard.reason) : null;
     state.pendingRow = null;
 
     showAction(result.tool_name, result.intent, result.tool_args);
-    showGuard(guard, sandbox, pending);
+    showGuard(guard, sandbox, pending, result.budget);
     if (sandbox) showSandbox(sandbox);
     else if (pending) showNoExecution(`${state.run.provider} · waiting`, TEXT.waiting);
     else showNoExecution('not run', TEXT.notRun);
@@ -564,11 +732,13 @@ function handleLine(line) {
 }
 
 async function readStream(response) {
+  const mine = state;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   for (;;) {
     const { done, value } = await reader.read();
+    if (mine !== state) throw gone();
     buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
     const lines = buffer.split('\n');
     buffer = done ? '' : lines.pop();
@@ -585,7 +755,8 @@ function updateControls() {
   prompt.disabled = busy;
   $('btn-run').disabled = busy || prompt.value.trim() === '';
   $('btn-run').textContent = state.running ? 'Running…' : 'Run through AgentGuard';
-  $('btn-reset').disabled = busy;
+  const reset = $('btn-reset');      // clients have none
+  if (reset) reset.disabled = busy;
   for (const button of document.querySelectorAll('.preset')) {
     button.disabled = busy;
     button.setAttribute('aria-pressed', String(button.dataset.preset === state.presetId));
@@ -595,70 +766,75 @@ function updateControls() {
 const presetById = (id) => state.config?.presets.find((preset) => preset.id === id);
 
 async function startRun() {
+  const mine = state;
   const prompt = $('prompt-input').value.trim();
-  if (state.running || state.resetting || !prompt) return;
+  if (mine.running || mine.resetting || !prompt) return;
 
   // A preset is sent only while the text is still its own prompt.
-  const preset = presetById(state.presetId);
+  const preset = presetById(mine.presetId);
   const presetId = preset && preset.prompt.trim() === prompt ? preset.id : null;
 
-  state.running = true;
-  state.hasRun = true;
-  state.session = HOME_SESSION;   // only run_started moves away from it
-  state.breaker = null;
-  state.budgetVersion += 1;
-  state.pendingRow = null;
-  state.run = { loop: false, totalSteps: 1, provider: selectedProvider(), ended: false };
+  mine.running = true;
+  mine.hasRun = true;
+  mine.session = HOME_SESSION;   // only run_started moves away from it
+  mine.breaker = null;
+  mine.budgetVersion += 1;
+  mine.pendingRow = null;
+  mine.run = { loop: false, totalSteps: 1, provider: selectedProvider(), ended: false };
   updateControls();
   clearCards('Sending the request…', '');
   setVerdict('checking', 'CHECKING', 'Checking…', 'Sending the request', '');
-  showNoExecution(`${state.run.provider} · waiting`, TEXT.waiting);
+  showNoExecution(`${mine.run.provider} · waiting`, TEXT.waiting);
   renderBudget();
   renderLedger();
   pollBudget();
 
   try {
-    const response = await fetch('/api/run', {
+    const response = await request('/api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
         preset: presetId,
-        session_id: state.session,
-        provider: state.provider,
+        session_id: mine.session,
+        provider: mine.provider,
       }),
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status} from /api/run`);
+    if (response.status === 403) verifyViewer();
+    if (!response.ok) throw new HttpError(response.status, '/api/run');
     await readStream(response);
-    if (!state.run.ended) throw new Error('The result stream ended early');
+    if (!mine.run.ended) throw new Error('The result stream ended early');
   } catch (error) {
+    if (mine !== state) return;
     console.error('Run failed:', error);
-    if (!state.run.ended) showFailure(error.message);
+    if (!mine.run.ended) showFailure(error.message);
   } finally {
-    state.running = false;
-    updateControls();
-    pollBudget();
-    pollLedger();
+    if (mine === state) {
+      mine.running = false;
+      updateControls();
+      pollBudget();
+      pollLedger();
+    }
   }
 }
 
+/* Always one of the caller's own sessions, whatever the view shows. */
 async function resetSession() {
-  if (state.running || state.resetting) return;
-  const session = state.session;
-  state.resetting = true;
+  const mine = state;
+  if (mine.running || mine.resetting) return;
+  const session = mine.session;
+  mine.resetting = true;
   updateControls();
   try {
-    await getJson(`/api/budget/${encodeURIComponent(session)}/reset`, {
-      method: 'POST',
-      headers: { 'X-Requested-With': 'AgentGuard' },
-    });
-    state.session = HOME_SESSION;
-    state.breaker = null;
-    state.budget = null;
-    state.budgetVersion += 1;
-    state.presetId = null;
-    state.pendingRow = null;
-    state.hasRun = false;
+    await getJson(`/api/budget/${encodeURIComponent(session)}/reset`, { method: 'POST' });
+    if (mine !== state) return;
+    mine.session = HOME_SESSION;
+    mine.breaker = null;
+    mine.budget = null;
+    mine.budgetVersion += 1;
+    mine.presetId = null;
+    mine.pendingRow = null;
+    mine.hasRun = false;
     $('prompt-input').value = '';
     if (session === HOME_SESSION) {
       clearCards(`${session} reset.`, 'Session demo was cleared. Global total is kept.');
@@ -671,17 +847,309 @@ async function resetSession() {
     renderBudget();
     renderLedger();
   } catch (error) {
+    if (mine !== state) return;
     console.error('Reset failed:', error);
+    if (error.status === 403) verifyViewer();
+    const refused = error.status >= 400 && error.status < 500;
     clearCards('The reset did not complete.');
-    setVerdict('failed', 'FAILED', 'Reset failed', error.message,
-      'The session was not reset. Check the server and try again.');
-    state.hasRun = true;
+    setVerdict('failed', 'FAILED', 'Reset failed', error.message, refused
+      ? 'The session was not reset. Check the server and try again.'
+      : 'The reset was not confirmed. Check the server and try again.');
+    mine.hasRun = true;
   } finally {
-    state.resetting = false;
-    updateControls();
-    pollBudget();
-    pollLedger();
+    if (mine === state) {
+      mine.resetting = false;
+      updateControls();
+      pollBudget();
+      pollLedger();
+    }
   }
+}
+
+/* ---------- Identity bar ---------- */
+
+function setText(element, text) {
+  // Unchanged text is left alone, so live regions do not repeat it.
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function renderViewSelect() {
+  const select = $('view-select');
+  let options = [{ value: '', text: 'Loading clients…' }];
+  if (state.clientsFailed) options = [{ value: '', text: 'not loaded' }];
+  else if (state.clients) options = View.viewOptions(state.clients, state.viewer);
+  const key = JSON.stringify(options);
+  if (select.dataset.key !== key) {
+    select.dataset.key = key;
+    select.replaceChildren(...options.map((item) => new Option(item.text, item.value)));
+  }
+  select.value = state.clients ? state.view : '';
+  select.disabled = !state.clients;
+}
+
+function renderAllowanceMeter(value) {
+  const element = $('allowance-meter');
+  const view = View.meter(value);
+  element.classList.toggle('unknown', view.now === null);
+  element.classList.toggle('low', view.low);
+  element.setAttribute('aria-valuemax', String(view.max ?? 0));
+  if (view.now === null) element.removeAttribute('aria-valuenow');
+  else element.setAttribute('aria-valuenow', String(view.now));
+  element.setAttribute('aria-valuetext', view.text);
+  const fill = element.firstElementChild;
+  fill.style.width = `${view.percent}%`;
+  fill.style.minWidth = view.low ? '6px' : '0';
+}
+
+function renderAccessBar() {
+  const { viewer, message, view } = state;
+  const disabled = View.isDisabled(viewer);
+  const privileged = View.isPrivileged(viewer);
+  const own = View.allowance(state.ownBudget);
+
+  const announcement = disabled ? '' : View.allowanceAnnouncement(state.allowanceState, own);
+  if (announcement) $('announce').textContent = announcement;
+  state.allowanceState = own.state;
+
+  let text;
+  let tone = 'normal';
+  if (disabled) {
+    tone = 'banner';
+    text = View.disabledBanner(
+      Boolean(message) || view !== View.ALL_CLIENTS || state.clientsFailed);
+    if (state.clientsFailed) text += ' ! Could not load the client list';
+  } else if (state.clientsFailed) {
+    text = `${viewer.name} · ${viewer.role} · ! Could not load the client list`;
+  } else {
+    ({ text, tone } = View.identity(viewer, own));
+  }
+  // A result replaces the identity text. The disabled-mode banner stays.
+  const showText = disabled || !message;
+  $('idbar').dataset.tone = message && !disabled ? 'normal' : tone;
+  $('idbar').classList.toggle('with-message', Boolean(message));
+  $('id-text').hidden = !showText;
+  setText($('id-text'), text);
+  setText($('id-success'), message?.ok ? message.text : '');
+  setText($('id-failure'), message && !message.ok ? message.text : '');
+  $('btn-dismiss').hidden = !message;
+
+  if (privileged) {
+    renderViewSelect();
+    const chosen = $('view-allowance');
+    chosen.hidden = view === View.ALL_CLIENTS || state.clientsFailed;
+    chosen.textContent = View.viewAllowance(View.allowance(state.viewBudget), state.viewOld);
+    $('btn-retry-list').hidden = !state.clientsFailed;
+    const reset = $('btn-reset-client');
+    reset.hidden = state.clientsFailed;
+    // aria-disabled while resetting, so that focus can stay on the button.
+    reset.disabled = !state.resettingClient
+      && (!state.clients || !View.canResetClient(view));
+    reset.setAttribute('aria-disabled', String(state.resettingClient || reset.disabled));
+    reset.textContent = state.resettingClient ? 'Resetting…' : 'Reset client…';
+  } else {
+    $('allowance-meter').hidden = Boolean(message);
+    renderAllowanceMeter(own);
+  }
+
+  const signOut = $('btn-signout');
+  if (signOut) {
+    signOut.setAttribute('aria-disabled', String(state.signingOut));
+    signOut.textContent = state.signingOut ? 'Signing out…' : 'Sign out';
+  }
+}
+
+/* Focus goes back to the control that started the action. */
+function focusControl(element) {
+  // A control can be gone, disabled or, after a layout change, not drawn.
+  if (element?.isConnected && !element.disabled && element.getClientRects().length) {
+    element.focus();
+  } else {
+    ($('view-select') ?? $('prompt-input'))?.focus();
+  }
+}
+
+function clearMessage() {
+  const message = state.message;
+  if (!message) return;
+  const focused = document.activeElement === $('btn-dismiss');
+  clearTimeout(state.messageTimer);
+  state.message = null;
+  renderAccessBar();
+  if (focused) focusControl(message.origin);
+}
+
+/* Success leaves after 8 s; a failure stays until dismissed. */
+function showMessage(ok, text, origin) {
+  clearTimeout(state.messageTimer);
+  state.message = { ok, text, origin };
+  if (ok) {
+    const mine = state;
+    state.messageTimer = setTimeout(() => {
+      if (mine === state) clearMessage();
+    }, SUCCESS_MS);
+  }
+  renderAccessBar();
+  focusControl(origin);
+}
+
+async function loadClients() {
+  const mine = state;
+  if (!View.isPrivileged(mine.viewer)) return;
+  try {
+    const { clients } = await getJson('/api/clients');
+    if (mine !== state) return;
+    mine.clients = clients;
+    mine.clientsFailed = false;
+  } catch (error) {
+    if (mine !== state) return;
+    console.error('Client list failed:', error);
+    // A list already shown is kept: only the first load can fail visibly.
+    if (!mine.clients) mine.clientsFailed = true;
+  }
+  renderAccessBar();
+}
+
+async function retryClients() {
+  const mine = state;
+  mine.clientsFailed = false;
+  renderAccessBar();
+  await loadClients();
+  if (mine !== state) return;
+  if (mine.clientsFailed) $('btn-retry-list').focus();
+  else $('view-select').focus();
+}
+
+function selectView(view) {
+  state.view = view;
+  state.viewBudget = null;
+  state.viewOld = false;
+  state.viewRequest += 1;
+  // Never one client's rows under another's heading, nor rows asked for earlier.
+  state.ledgerRequest += 1;
+  state.ledgerShown = state.ledgerRequest;
+  state.ledger = [];
+  renderAccessBar();
+  renderLedger();
+  pollViewBudget();
+  pollLedger();
+}
+
+async function resetClient(name) {
+  const mine = state;
+  const origin = $('btn-reset-client');
+  clearMessage();
+  mine.resettingClient = true;
+  renderAccessBar();
+  origin.focus();
+  let ok = false;
+  let text;
+  try {
+    await getJson(`/api/clients/${encodeURIComponent(name)}/reset`, { method: 'POST' });
+    if (mine !== state) return;
+    ok = true;
+    text = View.resetDone(name);
+  } catch (error) {
+    if (mine !== state) return;
+    console.error('Client reset failed:', error);
+    if (error.status === 403) verifyViewer();
+    text = View.resetFailed(error.status);
+  }
+  mine.resettingClient = false;
+  // Figures read before the reset no longer count.
+  mine.viewRequest += 1;
+  if (mine.view === name) {
+    if (ok) mine.viewBudget = null;
+    mine.viewOld = !ok;
+  }
+  if (ok && name === mine.viewer.name) {
+    mine.breaker = null;
+    mine.budget = null;
+    mine.ownBudget = null;
+    mine.budgetVersion += 1;
+    renderBudget();
+  }
+  showMessage(ok, text, origin);
+  pollViewBudget();
+  pollBudget();
+  pollLedger();
+}
+
+async function signOut() {
+  const mine = state;
+  const origin = $('btn-signout');
+  if (mine.signingOut) return;
+  clearMessage();
+  mine.signingOut = true;
+  renderAccessBar();
+  try {
+    await getJson('/api/auth/logout', { method: 'POST' });
+    if (mine === state) endSession(null);
+    return;
+  } catch (error) {
+    if (mine !== state) return;
+    console.error('Sign-out failed:', error);
+  }
+  // It may have happened without its answer arriving: a 401 here closes the console.
+  let text = View.SIGN_OUT_FAILED;
+  try {
+    const viewer = await getViewer();
+    if (mine !== state) return;
+    if (!View.sameViewer(viewer, mine.viewer)) {
+      endSession(null);
+      return;
+    }
+  } catch (error) {
+    if (mine !== state) return;
+    console.error('Sign-out not confirmed:', error);
+    text = View.SIGN_OUT_UNCONFIRMED;
+  }
+  mine.signingOut = false;
+  showMessage(false, text, origin);
+}
+
+/* ---------- Dialogs ---------- */
+
+function openDialog(element, origin, first) {
+  state.dialog = { element, origin };
+  $('app').inert = true;
+  element.hidden = false;
+  first.focus();
+}
+
+function closeDialog() {
+  const open = state.dialog;
+  if (!open) return;
+  state.dialog = null;
+  open.element.hidden = true;
+  $('app').inert = false;
+  $('btn-show-config').setAttribute('aria-expanded', 'false');
+  focusControl(open.origin);
+}
+
+/* Tab stays inside the open dialog; Escape closes it. */
+function dialogKeys(event) {
+  const open = state?.dialog;
+  if (!open) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeDialog();
+  } else if (event.key === 'Tab') {
+    const items = [...open.element.querySelectorAll('button, [tabindex="0"]')]
+      .filter((item) => !item.hidden && !item.disabled);
+    const at = items.indexOf(document.activeElement);
+    const step = event.shiftKey ? -1 : 1;
+    const next = at === -1 ? 0 : (at + step + items.length) % items.length;
+    event.preventDefault();
+    items[next].focus();
+  }
+}
+
+function confirmReset() {
+  const name = state.view;
+  if (state.resettingClient || !View.canResetClient(name)) return;
+  $('reset-title').textContent = `Reset client ${name}?`;
+  $('reset-dialog').dataset.client = name;
+  openDialog($('reset-dialog'), $('btn-reset-client'), $('btn-reset-cancel'));
 }
 
 /* ---------- Configuration: presets and MCP ---------- */
@@ -701,7 +1169,7 @@ function renderPresets() {
     description.className = 'preset-desc';
     let text = preset.description;
     if (preset.session_cap_gbp !== null && preset.session_cap_gbp !== undefined) {
-      const cap = sessionCap(preset.session_cap_gbp);
+      const cap = presetCap(preset.session_cap_gbp);
       if (!text.includes(cap)) text = `Cap ${cap}. ${text}`;
     }
     description.textContent = text;
@@ -718,101 +1186,291 @@ function renderPresets() {
   }));
 }
 
-/* The script path works from any directory; module form needs the cwd. */
-function mcpConfigText(mcp) {
-  const server = mcp.script_path
-    ? { command: mcp.command, args: [mcp.script_path] }
-    : { command: mcp.command, args: mcp.args, cwd: mcp.cwd };
-  const lines = Object.entries(server)
-    .map(([key, value]) => `    ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
-  return `{ "mcpServers": { "agentguard": {\n${lines.join(',\n')} } } }`;
-}
-
+/* What the server's configuration allows this caller: HTTP with a placeholder
+   in required mode, and stdio only for an admin or in disabled mode. */
 function showMcpConfig() {
-  for (const element of document.querySelectorAll('.mcp-json')) {
-    element.textContent = mcpConfigText(state.config.mcp);
-  }
+  const { mcp } = state.config;
+  const dialog = View.dialog(mcp);
+  $('mcp-json').textContent = View.cardText(mcp);
+  $('mcp-short').textContent = View.shortLine(mcp);
+  $('mcp-foot').textContent = View.footLine(mcp);
+  $('mcp-title').textContent = dialog.title;
+  $('mcp-text').textContent = dialog.text;
+  $('btn-copy-dialog').dataset.label = dialog.copy;
+  $('btn-copy-dialog').textContent = dialog.copy;
+  $('btn-copy-stdio').hidden = !dialog.stdio;
+  // The wide card shows the block itself: only an admin has more to see.
+  $('btn-show-config').classList.toggle(
+    'compact-only', !(View.usesHttp(mcp) && View.hasStdio(mcp)));
   for (const button of document.querySelectorAll('.btn-copy, #btn-show-config')) {
     button.disabled = false;
   }
 }
 
 async function loadConfig() {
+  const mine = state;
   try {
-    state.config = await getJson('/api/config');
+    const { viewer, ...config } = await getJson('/api/config');
+    if (mine !== state || !keepViewer(viewer)) return;
+    mine.config = config;
   } catch (error) {
+    if (mine !== state) return;
     console.error('Config load failed, retrying:', error);
     $('presets-loading').textContent = 'Presets unavailable. Retrying…';
-    setTimeout(loadConfig, 2000);
+    mine.timers.push(setTimeout(() => {
+      if (mine === state) loadConfig();
+    }, 2000));
     return;
   }
-  state.provider ??= state.config.default_provider ?? null;
+  mine.provider ??= mine.config.default_provider ?? null;
   renderPresets();
   showMcpConfig();
   renderProviders();
-  if (!state.hasRun && !state.running) $('c3-provider').textContent = selectedProvider();
+  if (!mine.hasRun && !mine.running) $('c3-provider').textContent = selectedProvider();
   updateControls();
 }
 
-function setOverlay(open) {
-  $('mcp-overlay').hidden = !open;
-  $('btn-show-config').setAttribute('aria-expanded', String(open));
-  if (open) $('btn-hide-config').focus();
-  else if (!wideLayout.matches) $('btn-show-config').focus();
+function showConfigDialog(origin) {
+  $('mcp-text').textContent = View.dialog(state.config.mcp).text;
+  $('btn-show-config').setAttribute('aria-expanded', 'true');
+  openDialog($('mcp-dialog'), origin, $('btn-close-config'));
 }
 
 async function copyConfig(button) {
+  const mine = state;
+  const stdio = button.id === 'btn-copy-stdio';
+  const text = stdio ? View.stdioText(mine.config.mcp) : View.copyText(mine.config.mcp);
   try {
-    await navigator.clipboard.writeText(mcpConfigText(state.config.mcp));
+    await navigator.clipboard.writeText(text);
+    if (mine !== state) return;
     button.textContent = 'Copied';
     button.classList.add('copied');
   } catch (error) {
+    if (mine !== state) return;
     console.error('Copy failed:', error);
     button.textContent = 'Copy failed';
-    if (!wideLayout.matches) setOverlay(true);   // so it can be selected by hand
+    // So that it can be selected by hand: exactly what was to be copied.
+    if (!mine.dialog) showConfigDialog(button);
+    $('mcp-text').textContent = text;
   }
   clearTimeout(button.resetTimer);
   button.resetTimer = setTimeout(() => {
-    button.textContent = 'Copy config';
+    button.textContent = button.dataset.label;
     button.classList.remove('copied');
   }, 2000);
 }
 
+/* ---------- The console: opened for a caller, removed with its data ---------- */
+
+/* Removes every trace of the signed-in console, in flight requests included. */
+function closeConsole() {
+  if (!state) return;
+  const old = state;
+  state = null;
+  old.abort.abort();
+  clearTimeout(old.messageTimer);
+  old.timers.forEach((timer) => { clearTimeout(timer); clearInterval(timer); });
+  $('console-root').replaceChildren();
+}
+
+function bindConsole() {
+  $('prompt-input').addEventListener('input', () => {
+    const preset = presetById(state.presetId);
+    if (preset && $('prompt-input').value !== preset.prompt) state.presetId = null;
+    updateControls();
+  });
+  $('btn-run').addEventListener('click', startRun);
+  $('btn-reset')?.addEventListener('click', resetSession);
+  $('btn-show-config').addEventListener('click', () => showConfigDialog($('btn-show-config')));
+  $('btn-close-config').addEventListener('click', closeDialog);
+  for (const button of document.querySelectorAll('.btn-copy')) {
+    button.addEventListener('click', () => copyConfig(button));
+  }
+  $('btn-dismiss').addEventListener('click', clearMessage);
+  $('btn-signout')?.addEventListener('click', signOut);
+  $('view-select')?.addEventListener('change', () => selectView($('view-select').value));
+  $('btn-retry-list')?.addEventListener('click', retryClients);
+  $('btn-reset-client')?.addEventListener('click', confirmReset);
+  $('btn-reset-cancel').addEventListener('click', closeDialog);
+  $('btn-reset-confirm').addEventListener('click', () => {
+    const name = $('reset-dialog').dataset.client;
+    closeDialog();
+    resetClient(name);
+  });
+}
+
+/* Controls a caller may not use are removed, not hidden. */
+function trimConsole(viewer) {
+  const remove = (...ids) => ids.forEach((id) => $(id).remove());
+  if (View.isClient(viewer)) {
+    remove('btn-reset', 'view-box', 'view-allowance', 'btn-retry-list', 'btn-reset-client');
+  } else {
+    remove('allowance-meter');
+  }
+  if (View.isDisabled(viewer)) {
+    remove('btn-signout');
+    $('id-text').setAttribute('role', 'status');
+  }
+}
+
+function openConsole(viewer) {
+  closeConsole();
+  $('signin').hidden = true;
+  resetSignIn();
+  $('console-root').replaceChildren($('console-template').content.cloneNode(true));
+  state = newState(viewer);
+  const mine = state;
+  trimConsole(viewer);
+  bindConsole();
+
+  clearCards();
+  renderProviders();
+  renderBudget();
+  renderAccessBar();
+  renderLedger();
+  updateControls();
+  document.fonts.ready.then(() => { if (mine === state) fitOutputs(); });
+  loadConfig();
+  loadClients();
+  checkHealth();
+  pollBudget();
+  pollLedger();
+  mine.timers.push(setInterval(async () => {
+    if (mine.verifying) return;
+    await verifyViewer();
+    if (mine !== state || !mine.verified) return;
+    pollBudget();
+    pollViewBudget();
+    pollLedger();
+  }, 2000));
+  mine.timers.push(setInterval(() => {
+    if (!mine.verified) return;
+    checkHealth();
+    // Not while the list may be open under the reader's cursor.
+    if (document.activeElement !== $('view-select')) loadClients();
+  }, 10000));
+}
+
+/* reason 'ended': a session that existed in this page stopped working. */
+function endSession(reason) {
+  if (!state) return;
+  // Disabled mode had no session to end, and a sign-out is not a surprise.
+  const silent = state.signingOut || View.isDisabled(state.viewer);
+  closeConsole();
+  showSignIn(silent ? null : reason);
+}
+
+/* ---------- Sign-in ---------- */
+
+let submitting = false;
+
+function setSubmitting(value) {
+  submitting = value;
+  const button = $('btn-signin');
+  button.setAttribute('aria-disabled', String(value));
+  button.textContent = value ? 'Signing in…' : 'Sign in';
+  $('key-input').readOnly = value;
+}
+
+function showKey(shown) {
+  $('key-input').type = shown ? 'text' : 'password';
+  $('btn-show-key').setAttribute('aria-pressed', String(shown));
+  $('btn-show-key').textContent = shown ? 'Hide' : 'Show';
+}
+
+function showSignInMessage(kind) {
+  const box = $('signin-message');
+  const message = kind ? View.SIGN_IN_MESSAGES[kind] : null;
+  box.dataset.tone = message?.tone ?? '';
+  $('signin-title').textContent = message?.title ?? '';
+  $('signin-body').textContent = message?.body ?? '';
+  const input = $('key-input');
+  input.setAttribute('aria-invalid', String(kind === 'rejected'));
+}
+
+function resetSignIn() {
+  setSubmitting(false);
+  $('key-input').value = '';
+  showKey(false);
+  showSignInMessage(null);
+}
+
+function showSignIn(kind) {
+  resetSignIn();
+  $('signin').hidden = false;
+  $('signin-checking').hidden = true;
+  $('signin-form').hidden = false;
+  showSignInMessage(kind);
+  $('key-input').focus();
+}
+
+/* The key goes in the request body once, and is cleared when accepted. */
+async function signIn(event) {
+  event.preventDefault();
+  const input = $('key-input');
+  const key = input.value.trim();
+  if (submitting) return;
+  if (!key) {
+    input.focus();
+    return;
+  }
+  setSubmitting(true);
+  showSignInMessage(null);
+  $('btn-signin').focus();
+
+  let status;
+  try {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...View.unsafeHeaders(null) },
+      body: JSON.stringify({ key }),
+    });
+    status = response.status;
+    if (response.ok) {
+      openConsole(await response.json());
+      $('prompt-input').focus();
+      return;
+    }
+  } catch (error) {
+    console.error('Sign-in failed:', error.name);
+    status = undefined;
+  }
+  setSubmitting(false);
+  const kind = View.signInFailure(status);
+  if (kind === 'rejected') input.value = '';
+  showSignInMessage(kind);
+  input.focus();
+}
+
+/* On load: no form is drawn until the answer is known. */
+async function checkSession() {
+  try {
+    const [status, viewer] = await withDeadline(async (signal) => {
+      const response = await fetch('/api/auth/session', {
+        cache: 'no-store', credentials: 'same-origin', signal,
+      });
+      return [response.status, response.ok ? await response.json() : null];
+    });
+    if (viewer) openConsole(viewer);
+    else showSignIn(status === 401 ? null : 'unavailable');
+  } catch (error) {
+    console.error('Session check failed:', error);
+    showSignIn('unavailable');
+  }
+}
+
 /* ---------- Start ---------- */
 
-$('prompt-input').addEventListener('input', () => {
-  const preset = presetById(state.presetId);
-  if (preset && $('prompt-input').value !== preset.prompt) state.presetId = null;
-  updateControls();
-});
-$('btn-run').addEventListener('click', startRun);
-$('btn-reset').addEventListener('click', resetSession);
-$('btn-show-config').addEventListener('click', () => setOverlay($('mcp-overlay').hidden));
-$('btn-hide-config').addEventListener('click', () => setOverlay(false));
-for (const button of document.querySelectorAll('.btn-copy')) {
-  button.addEventListener('click', () => copyConfig(button));
-}
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !$('mcp-overlay').hidden) setOverlay(false);
-});
+$('signin-form').addEventListener('submit', signIn);
+$('btn-show-key').addEventListener('click', () => showKey($('key-input').type === 'password'));
+document.addEventListener('keydown', dialogKeys);
 wideLayout.addEventListener('change', () => {
-  if (wideLayout.matches && !$('mcp-overlay').hidden) setOverlay(false);
+  if (!state) return;
   renderLedger();
+  fitOutputs();
 });
-window.addEventListener('resize', fitOutputs);
-document.fonts.ready.then(fitOutputs);
+window.addEventListener('resize', () => { if (state) fitOutputs(); });
 
-for (const element of document.querySelectorAll('.mcp-url')) {
-  element.textContent = `${window.location.origin}/mcp`;
-}
-
-clearCards();
-renderProviders();
-renderBudget();
-updateControls();
-loadConfig();
-checkHealth();
-pollBudget();
-pollLedger();
-setInterval(() => { pollBudget(); pollLedger(); }, 2000);
-setInterval(checkHealth, 10000);
+checkSession();

@@ -7,12 +7,15 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import mcp as mcp_sdk
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from core import budget_store, guard_core
+from core import auth, budget_store, guard_core
+from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
 from core.schemas import LedgerEntry, error_block
 
@@ -45,6 +48,63 @@ _transport_security = TransportSecuritySettings(
     ],
 )
 
+
+def _listed(value: str, allowed: list[str]) -> bool:
+    """The SDK's rule: an exact entry, or an "entry:*" with anything after the colon."""
+    return value in allowed or any(
+        entry.endswith(":*") and value.startswith(entry[:-1]) for entry in allowed
+    )
+
+
+def allows_host(host: str) -> bool:
+    return _listed(host, _transport_security.allowed_hosts)
+
+
+def allows_origin(origin: str) -> bool:
+    return _listed(origin, _transport_security.allowed_origins)
+
+
+class _WithholdSdkDetails(logging.Filter):
+    """Replace an MCP SDK log message with where it came from.
+
+    The SDK writes request headers (which may hold a misplaced key), session ids
+    and parts of bodies into messages. What is said differs between versions, so
+    records are chosen by their logger, never by their text.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Parts of the SDK log through the root logger, which others share.
+        if record.name == "root" and not Path(record.pathname).is_relative_to(_SDK_DIR):
+            return True
+        error = record.exc_info[0] if record.exc_info else None
+        record.msg = "MCP SDK message, details withheld: source=%s.%s error=%s"
+        record.args = (
+            record.module, record.funcName, "none" if error is None else error.__name__
+        )
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
+_SDK_DIR = Path(mcp_sdk.__file__).parent
+_withhold = _WithholdSdkDetails()
+
+
+def _withhold_sdk_log_details() -> None:
+    """Filter the root logger and every logger of the SDK's server side.
+
+    A logger's filter does not cover its children, so each is named. Importing
+    FastMCP has made them all.
+    """
+    names = [
+        name for name in logging.root.manager.loggerDict
+        if name.startswith(("mcp.server.", "mcp.shared."))
+    ]
+    for name in ["", *names]:
+        logging.getLogger(name).addFilter(_withhold)  # adding twice does nothing
+
+
+_withhold_sdk_log_details()
+
 mcp = FastMCP(
     "AgentGuard",
     transport_security=_transport_security,
@@ -55,16 +115,47 @@ mcp = FastMCP(
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
+def _is_session_id(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and SESSION_ID_PATTERN.fullmatch(val) is not None
+        and not only_dots(val)
+    )
+
+
 def _validate_session_id(val: Any) -> str:
-    if not isinstance(val, str) or not SESSION_ID_PATTERN.fullmatch(val):
-        raise ValueError("session_id must match ^[A-Za-z0-9_.-]{1,64}$")
+    if not _is_session_id(val):
+        raise ValueError("session_id must match ^[A-Za-z0-9_.-]{1,64}$ and not be only dots")
     return val
 
 
 def _safe_session_id(val: Any) -> str:
-    if isinstance(val, str) and SESSION_ID_PATTERN.fullmatch(val):
-        return val
-    return "invalid"
+    return val if _is_session_id(val) else "invalid"
+
+
+def _caller() -> auth.Principal | None:
+    """Who made this tool call, from the call's own HTTP request. None: refuse.
+
+    Without a request the caller is local only in a process marked as stdio.
+    An HTTP request is local or a client only if AuthMiddleware said so.
+    """
+    try:
+        request = mcp.get_context().request_context.request
+    except (LookupError, ValueError):
+        request = None
+    if request is None:
+        principal = auth.LOCAL if auth.is_stdio() else None
+    else:
+        principal = getattr(request, "scope", {}).get(auth.PRINCIPAL_SCOPE_KEY)
+    if principal is None:
+        auth.log_refusal(
+            getattr(request, "scope", {}), 401, "tool call without an identified caller"
+        )
+    return principal
+
+
+def _unidentified() -> dict[str, Any]:
+    return error_block("Authentication required.").model_dump()
 
 
 def _validate_arg_str(val: str, name: str, max_len: int = 20_000) -> str:
@@ -84,6 +175,10 @@ async def guard_check_action(
     tool_name: str, args_json: str, session_id: str = "default"
 ) -> dict[str, Any]:
     """Screen an action before execution without running code."""
+    principal = _caller()
+    if principal is None:
+        return _unidentified()
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -103,7 +198,7 @@ async def guard_check_action(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=_safe_session_id(session_id),
+                    session_id=session_key(client, _safe_session_id(session_id)),
                     label="check",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -117,12 +212,12 @@ async def guard_check_action(
         eval_result = await guard_core.evaluate_action(
             tool_name=tool_name,
             args=args,
-            session_id=session_id,
+            session_id=session_key(client, session_id),
             source="mcp",
             label="check",
             record=True,
         )
-        return eval_result.model_dump()
+        return auth.public_guard(eval_result, principal).model_dump()
     except Exception as exc:
         logger.exception("MCP guard_check_action failed")
         try:
@@ -130,7 +225,7 @@ async def guard_check_action(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=session_id,
+                    session_id=session_key(client, session_id),
                     label="check",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -146,6 +241,10 @@ async def guard_execute_sandbox(
     code: str, session_id: str = "default", provider: str | None = None
 ) -> dict[str, Any]:
     """Execute Python code in the sandbox through the guarded pipeline."""
+    principal = _caller()
+    if principal is None:
+        return _unidentified()
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
@@ -163,7 +262,7 @@ async def guard_execute_sandbox(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id=_safe_session_id(session_id),
+                    session_id=session_key(client, _safe_session_id(session_id)),
                     label="execute",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -178,12 +277,12 @@ async def guard_execute_sandbox(
             intent="MCP sandbox execution",
             tool_name="execute_python",
             args={"code": code},
-            session_id=session_id,
+            session_id=session_key(client, session_id),
             provider=provider,
             source="mcp",
             label="execute",
         )
-        return result.model_dump()
+        return auth.public_result(result, principal).model_dump()
     except Exception:
         logger.exception("MCP guard_execute_sandbox failed")
         return error_block("Guard error. Failing closed.").model_dump()
@@ -192,19 +291,23 @@ async def guard_execute_sandbox(
 @mcp.tool()
 async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]:
     """Get the current budget status for a session."""
+    principal = _caller()
+    if principal is None:
+        return {"error": "Authentication required."}
+    client = principal.namespace
     try:
         tracker = budget_store.get_tracker()
     except Exception:
         logger.exception("MCP guard_get_budget_status budget tracker unavailable")
         return {"error": "Guard error. Failing closed."}
 
-    if not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id):
+    if not _is_session_id(session_id):
         try:
             await tracker.arecord(
                 LedgerEntry(
                     time=datetime.now(UTC),
                     source="mcp",
-                    session_id="invalid",
+                    session_id=session_key(client, "invalid"),
                     label="budget",
                     outcome="BLOCK error",
                     cost_gbp=0.0,
@@ -215,8 +318,8 @@ async def guard_get_budget_status(session_id: str = "default") -> dict[str, Any]
         return {"error": "Invalid session_id", "session_id": "invalid"}
 
     try:
-        status = await tracker.acheck_budget(session_id)
-        return status.model_dump()
+        status = await tracker.acheck_budget(session_key(client, session_id))
+        return auth.public_budget(status, principal).model_dump()
     except Exception:
         logger.exception("MCP check_budget failed")
         return {"error": "Guard error. Failing closed."}
