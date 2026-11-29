@@ -58,6 +58,7 @@ function load(routes) {
   const elements = new Map();
   const requests = [];
   const intervals = new Set();
+  const timers = new Set();
   const page = { focus: '', storageUsed: false };
   const outside = new Set(['signin', 'signin-checking', 'signin-form', 'signin-message',
     'signin-title', 'signin-body', 'key-input', 'btn-show-key', 'btn-signin',
@@ -102,13 +103,14 @@ function load(routes) {
     AbortController,
     DOMException,
     TextDecoder,
-    setTimeout: () => 0,
-    clearTimeout() {},
+    setTimeout: (handler, ms) => { const timer = { handler, ms }; timers.add(timer); return timer; },
+    clearTimeout: (timer) => timers.delete(timer),
     setInterval: (handler) => { intervals.add(handler); return handler; },
     clearInterval: (handler) => intervals.delete(handler),
     fetch: async (url, options = {}) => {
       const method = options.method ?? 'GET';
-      requests.push({ method, url, headers: options.headers ?? {}, body: options.body });
+      requests.push({
+        method, url, headers: options.headers ?? {}, body: options.body, signal: options.signal });
       const route = routes[`${method} ${url.split('?')[0]}`];
       if (route === undefined) return reply(503, {});
       return typeof route === 'function' ? route(url) : route;
@@ -123,7 +125,15 @@ function load(routes) {
     byId,
     requests,
     intervals,
+    timers,
     page,
+    // What is waiting on a timer of this length happens now.
+    expire: async (ms) => {
+      for (const timer of [...timers]) {
+        if (timer.ms === ms && timers.delete(timer)) timer.handler();
+      }
+      await settle();
+    },
     open: () => root().childElementCount > 0,
     run: (code) => vm.runInContext(code, context),
     // A timer cleared by an earlier one does not fire.
@@ -145,6 +155,15 @@ const budget = {
   spent_gbp: 0, reserved_gbp: 0, cap_gbp: 0.05, remaining_gbp: 0.05, global_spent_gbp: null,
   global_cap_gbp: null, is_exceeded: false, client_id: 'ops-bot', client_spent_gbp: 0,
   client_reserved_gbp: 0, client_cap_gbp: 0.1,
+};
+const config = {
+  presets: [], providers: ['docker', 'cloudrun'], default_provider: 'x',
+  mcp: { url: 'u', command: 'c', args: [], cwd: '/' },
+};
+// As an admin in required mode is given it: HTTP and stdio.
+const both = {
+  url: 'http://127.0.0.1:1/mcp', command: 'python', args: ['/x/app.py'], script_path: '/x/app.py',
+  cwd: '/x', http: { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { A: 'Bearer' } },
 };
 const signedIn = (who, extra = {}) => ({
   'GET /api/auth/session': reply(200, who),
@@ -456,7 +475,6 @@ test('selecting a view again drops the replies already on their way', async () =
 
 test('a config reply is not used by a console that was replaced meanwhile', async () => {
   // At every point between the reply's arrival and its use.
-  const mcp = { url: 'u', command: 'c', args: [], cwd: '/' };
   let used = 0;
   for (let depth = 0; depth < 10; depth += 1) {
     const routes = signedIn(viewer('admin'));
@@ -472,7 +490,7 @@ test('a config reply is not used by a console that was replaced meanwhile', asyn
       status: 200,
       json: async () => {
         replace(depth);
-        return { presets: [], providers: ['docker', 'cloudrun'], default_provider: 'x', mcp };
+        return { ...config, viewer: viewer('admin') };
       },
     };
     routes['GET /api/config'] = () => { routes['GET /api/config'] = reply(503, {}); return first; };
@@ -485,6 +503,223 @@ test('a config reply is not used by a console that was replaced meanwhile', asyn
     if (app.run('old.config') !== null) used += 1;
   }
   assert.ok(used > 0 && used < 10);   // some replacements came after it was used, not all
+});
+
+const others = [
+  ['another client', viewer('client', { name: 'bob' })],
+  ['an admin', viewer('admin')],
+  ['a new session of the same key', viewer('client', { csrf_token: 'csrf-2' })],
+];
+for (const [name, who] of others) {
+  test(`a configuration of ${name} is not shown, and ends this console`, async () => {
+    const app = load(signedIn(viewer('client'), {
+      'GET /api/config': reply(200, { ...config, viewer: who }),
+    }));
+    await settle();
+    assert.equal(app.open(), false);
+    assert.equal(app.byId('signin-title').textContent, '! Your session has ended');
+  });
+}
+
+test('a configuration of a server now without sign-in opens its console', async () => {
+  const local = viewer('admin', { name: 'local', auth_mode: 'disabled', csrf_token: null });
+  const app = load(signedIn(viewer('client'), {
+    'GET /api/config': reply(200, { ...config, viewer: local }),
+    'GET /api/budget/demo': reply(200, { ...budget, client_id: null }),
+  }));
+  await settle();
+  assert.equal(app.open(), true);
+  assert.equal(app.run('state.viewer.name'), 'local');
+  assert.equal(app.run('state.config.default_provider'), 'x');
+});
+
+test("this caller's own configuration is shown, without its identity kept in it", async () => {
+  const app = load(signedIn(viewer('client'), {
+    'GET /api/config': reply(200, { ...config, viewer: viewer('client') }),
+  }));
+  await settle();
+  assert.equal(app.run('state.config.mcp.url'), 'u');
+  assert.equal(app.run("'viewer' in state.config"), false);
+});
+
+/* The console is replaced at some point after the reply; `check` sees each outcome. */
+async function replacedDuring(route, start, check) {
+  let replacedFirst = 0;
+  for (let depth = 0; depth < 10; depth += 1) {
+    const errors = [];
+    const routes = signedIn(viewer('admin'));
+    const app = load(routes);
+    await settle();
+    app.run('globalThis.old = state;');
+    const replace = (left) => {
+      if (left > 0) Promise.resolve().then(() => replace(left - 1));
+      else {
+        app.run("closeConsole(); openConsole({ ...old.viewer, csrf_token: 'z' });");
+        app.run("$('prompt-input').value = 'typed';");
+      }
+    };
+    routes[route] = { ok: true, status: 200, json: async () => { replace(depth); return {}; } };
+    app.run(start).catch((error) => errors.push(error));
+    await settle();
+    await settle();
+    assert.deepEqual(errors, []);
+    assert.equal(app.run('state.viewer.csrf_token'), 'z');
+    replacedFirst += check(app) ? 1 : 0;
+  }
+  assert.ok(replacedFirst > 0);
+}
+
+test('a session reset draws nothing on a console that replaced its own', async () => {
+  await replacedDuring('POST /api/budget/demo/reset', 'resetSession()', (app) => {
+    assert.equal(app.byId('prompt-input').value, 'typed');
+    assert.equal(app.run('state.resetting'), false);
+    return app.run('old.resetting');      // left alone: the reply came to a closed console
+  });
+});
+
+test('a client reset draws nothing on a console that replaced its own', async () => {
+  await replacedDuring('POST /api/clients/ops-bot/reset', "resetClient('ops-bot')", (app) => {
+    assert.equal(app.run('state.message'), null);
+    assert.equal(app.run('state.viewRequest'), 0);
+    return app.run('old.resettingClient');
+  });
+});
+
+/* ---------- Copying the MCP configuration ---------- */
+
+async function copyConsole(write) {
+  const app = load(signedIn(viewer('admin'), {
+    'GET /api/config': reply(200, { ...config, mcp: both, viewer: viewer('admin') }),
+  }));
+  await settle();
+  app.run('globalThis.writes = [];');
+  app.run(`navigator.clipboard = { writeText: async (text) => { writes.push(text); ${write} } };`);
+  app.byId('mcp-dialog').hidden = true;
+  return app;
+}
+const shown = (app) => app.byId('mcp-text').textContent;
+const expected = (app, which) => app.run(`View.${which}(state.config.mcp)`);
+
+test('each failed copy shows exactly what it was to copy, dialog open or not', async () => {
+  const app = await copyConsole("throw new Error('denied');");
+  await app.run("copyConfig({ ...$('btn-run'), id: 'btn-copy' })");
+  assert.equal(app.byId('mcp-dialog').hidden, false);      // opened for it
+  assert.equal(shown(app), expected(app, 'copyText'));
+  await app.run("copyConfig($('btn-copy-stdio'))");
+  assert.equal(shown(app), expected(app, 'stdioText'));
+  await app.run("copyConfig($('btn-copy-dialog'))");       // not the stdio block any more
+  assert.equal(shown(app), expected(app, 'copyText'));
+  assert.notEqual(expected(app, 'copyText'), expected(app, 'stdioText'));
+  app.run('closeDialog()');
+  await app.run("copyConfig($('btn-copy-stdio'))");
+  assert.equal(app.byId('mcp-dialog').hidden, false);
+  assert.equal(shown(app), expected(app, 'stdioText'));
+  assert.equal(app.byId('btn-copy-stdio').textContent, 'Copy failed');
+  app.run("closeDialog(); showConfigDialog($('btn-show-config'))");
+  assert.equal(shown(app), app.run('View.dialog(state.config.mcp).text'));
+});
+
+test('a copy that works opens no dialog and changes no text', async () => {
+  const app = await copyConsole('');
+  app.byId('mcp-text').textContent = 'as it was';
+  await app.run("copyConfig($('btn-copy-stdio'))");
+  assert.equal(app.run('writes[0]'), expected(app, 'stdioText'));
+  assert.equal(app.byId('btn-copy-stdio').textContent, 'Copied');
+  assert.equal(app.byId('mcp-dialog').hidden, true);
+  assert.equal(shown(app), 'as it was');
+});
+
+/* ---------- A session check that hangs ---------- */
+
+const CHECK_MS = 5000;
+const hang = () => new Promise(() => {});
+const hangingBody = { ok: true, status: 200, json: hang };
+
+for (const [name, answer] of [['answers', hang], ['ends its body', () => hangingBody]]) {
+  test(`at startup: a check that never ${name} gives the sign-in form`, async () => {
+    const app = load({ 'GET /api/auth/session': answer });
+    await settle();
+    assert.equal(app.byId('signin-title').textContent, '');
+    await app.expire(CHECK_MS);
+    assert.equal(app.byId('signin-form').hidden, false);
+    assert.equal(app.byId('signin-title').textContent, '! Could not complete sign-in');
+    assert.equal(app.requests[0].signal.aborted, true);
+    assert.equal(app.open(), false);
+  });
+
+  test(`in a console: a check that never ${name} is given up, and the next tick retries`, async () => {
+    const routes = signedIn(viewer('client'));
+    const app = load(routes);
+    await settle();
+    const polls = () => app.requests.filter((r) => /budget|ledger|health/.test(r.url)).length;
+    const before = polls();
+    routes['GET /api/auth/session'] = answer;
+    const ticks = [...app.intervals].map((handler) => handler());
+    await settle();
+    assert.notEqual(app.run('state.verifying'), null);
+    const { signal } = app.requests.filter((r) => r.url === '/api/auth/session').at(-1);
+    const healthTick = polls();              // the last check was good until this one failed
+    await app.expire(CHECK_MS);
+    await Promise.all(ticks);
+    assert.equal(app.run('state.verifying'), null);
+    assert.equal(signal.aborted, true);
+    assert.equal(app.open(), true);
+    assert.equal(polls(), healthTick);       // not verified: nothing protected is asked for
+    for (const handler of [...app.intervals].slice(1)) handler();
+    await settle();
+    assert.equal(polls(), healthTick);
+    routes['GET /api/auth/session'] = reply(200, viewer('client'));
+    await app.tick();
+    assert.ok(polls() > healthTick && healthTick >= before);
+    assert.equal(app.run('state.verified'), true);
+  });
+
+  test(`signing out: a recheck that never ${name} is reported as not confirmed`, async () => {
+    const { app } = await signOutAnswered(lost, answer);
+    assert.equal(app.byId('btn-signout').textContent, 'Signing out…');
+    await app.expire(CHECK_MS);
+    assert.match(app.byId('id-failure').textContent, /^✕ Sign-out not confirmed/);
+  });
+}
+
+test('an answer after the deadline is not used', async () => {
+  const late = deferred();
+  const app = load({ ...signedIn(viewer('client')), 'GET /api/auth/session': () => late.promise });
+  await settle();
+  await app.expire(CHECK_MS);
+  late.resolve(reply(200, viewer('client')));
+  await settle();
+  assert.equal(app.open(), false);
+});
+
+test('a check that answers leaves no deadline behind, and closing the console ends one', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  await app.tick();
+  const deadlines = () => [...app.timers].filter((timer) => timer.ms === CHECK_MS).length;
+  assert.equal(deadlines(), 0);
+  routes['GET /api/auth/session'] = hang;
+  app.run('verifyViewer()');
+  await settle();
+  assert.equal(deadlines(), 1);
+  const { signal } = app.requests.at(-1);
+  app.run('closeConsole()');
+  assert.equal(signal.aborted, true);
+});
+
+test('a check that fails stops the protected polling until one succeeds', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  const polls = () => app.requests.filter((r) => /budget|ledger/.test(r.url)).length;
+  const before = polls();
+  routes['GET /api/auth/session'] = reply(503, {});
+  await app.tick();
+  assert.equal(polls(), before);
+  routes['GET /api/auth/session'] = reply(200, viewer('client'));
+  await app.tick();
+  assert.equal(polls(), before + 2);
 });
 
 /* ---------- Refusals (#38) ---------- */

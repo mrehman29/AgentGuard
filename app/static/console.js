@@ -30,6 +30,7 @@ const View = globalThis.AccessView;
 // Also the projector: 1920x1080, identity bar included.
 const wideLayout = window.matchMedia('(min-width: 1900px) and (min-height: 1060px)');
 const SUCCESS_MS = 8000;
+const SESSION_CHECK_MS = 5000;
 
 /* All of one signed-in console. null while nobody is identified. */
 let state = null;
@@ -53,6 +54,7 @@ function newState(viewer) {
     ownBudget: null,         // the latest own budget: carries the allowance
     allowanceState: 'unknown',
     verifying: null,         // the session check in flight
+    verified: true,          // the last check found the same caller
     budgetVersion: 0,        // bumps whenever newer budget data is shown
     ledger: [],
     ledgerRequest: 0,
@@ -128,19 +130,52 @@ async function getJson(url, options) {
   return data;
 }
 
+/* A session request has this long to answer, its body included: a connection can
+   stop without closing. `outer` also ends it. */
+async function withDeadline(work, outer) {
+  const abort = new AbortController();
+  const end = () => abort.abort();
+  outer?.addEventListener('abort', end);
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('The session check timed out'));
+      abort.abort();
+    }, SESSION_CHECK_MS);
+  });
+  try {
+    return await Promise.race([work(abort.signal), late]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', end);
+  }
+}
+
+/* Who the server says this console's cookie is. */
+const getViewer = () => withDeadline(
+  (signal) => getJson('/api/auth/session', { signal }), state.abort.signal);
+
 /* The cookie is shared by every tab, so another sign-in can replace it. Data of
-   a different caller is never shown under this one's name. */
+   a different caller is never shown under this one's name. False: not the same
+   caller, and this console is gone. */
+function keepViewer(viewer) {
+  if (View.sameViewer(viewer, state.viewer)) return true;
+  if (View.isDisabled(viewer)) openConsole(viewer);
+  else endSession('ended');
+  return false;
+}
+
+/* Sets `verified`: is this console's caller known to be unchanged? */
 async function checkViewer() {
   const mine = state;
   try {
-    const viewer = await getJson('/api/auth/session');
+    const viewer = await getViewer();
     if (mine !== state) return;
-    if (!View.sameViewer(viewer, mine.viewer)) {
-      if (View.isDisabled(viewer)) openConsole(viewer);
-      else endSession('ended');
-    }
+    mine.verified = keepViewer(viewer);
   } catch (error) {
-    if (mine === state) console.error('Session check failed:', error);
+    if (mine !== state) return;
+    mine.verified = false;
+    console.error('Session check failed:', error);
   }
 }
 
@@ -792,6 +827,7 @@ async function resetSession() {
   updateControls();
   try {
     await getJson(`/api/budget/${encodeURIComponent(session)}/reset`, { method: 'POST' });
+    if (mine !== state) return;
     mine.session = HOME_SESSION;
     mine.breaker = null;
     mine.budget = null;
@@ -1009,6 +1045,7 @@ async function resetClient(name) {
   let text;
   try {
     await getJson(`/api/clients/${encodeURIComponent(name)}/reset`, { method: 'POST' });
+    if (mine !== state) return;
     ok = true;
     text = View.resetDone(name);
   } catch (error) {
@@ -1055,7 +1092,7 @@ async function signOut() {
   // It may have happened without its answer arriving: a 401 here closes the console.
   let text = View.SIGN_OUT_FAILED;
   try {
-    const viewer = await getJson('/api/auth/session');
+    const viewer = await getViewer();
     if (mine !== state) return;
     if (!View.sameViewer(viewer, mine.viewer)) {
       endSession(null);
@@ -1173,8 +1210,8 @@ function showMcpConfig() {
 async function loadConfig() {
   const mine = state;
   try {
-    const config = await getJson('/api/config');
-    if (mine !== state) return;
+    const { viewer, ...config } = await getJson('/api/config');
+    if (mine !== state || !keepViewer(viewer)) return;
     mine.config = config;
   } catch (error) {
     if (mine !== state) return;
@@ -1212,9 +1249,9 @@ async function copyConfig(button) {
     if (mine !== state) return;
     console.error('Copy failed:', error);
     button.textContent = 'Copy failed';
-    // So that it can be selected by hand: stdio is otherwise shown shortened.
-    if (stdio) $('mcp-text').textContent = text;
-    else if (!mine.dialog) showConfigDialog(button);
+    // So that it can be selected by hand: exactly what was to be copied.
+    if (!mine.dialog) showConfigDialog(button);
+    $('mcp-text').textContent = text;
   }
   clearTimeout(button.resetTimer);
   button.resetTimer = setTimeout(() => {
@@ -1301,12 +1338,13 @@ function openConsole(viewer) {
   mine.timers.push(setInterval(async () => {
     if (mine.verifying) return;
     await verifyViewer();
-    if (mine !== state) return;
+    if (mine !== state || !mine.verified) return;
     pollBudget();
     pollViewBudget();
     pollLedger();
   }, 2000));
   mine.timers.push(setInterval(() => {
+    if (!mine.verified) return;
     checkHealth();
     // Not while the list may be open under the reader's cursor.
     if (document.activeElement !== $('view-select')) loadClients();
@@ -1409,11 +1447,14 @@ async function signIn(event) {
 /* On load: no form is drawn until the answer is known. */
 async function checkSession() {
   try {
-    const response = await fetch('/api/auth/session', {
-      cache: 'no-store', credentials: 'same-origin',
+    const [status, viewer] = await withDeadline(async (signal) => {
+      const response = await fetch('/api/auth/session', {
+        cache: 'no-store', credentials: 'same-origin', signal,
+      });
+      return [response.status, response.ok ? await response.json() : null];
     });
-    if (response.ok) openConsole(await response.json());
-    else showSignIn(response.status === 401 ? null : 'unavailable');
+    if (viewer) openConsole(viewer);
+    else showSignIn(status === 401 ? null : 'unavailable');
   } catch (error) {
     console.error('Session check failed:', error);
     showSignIn('unavailable');
