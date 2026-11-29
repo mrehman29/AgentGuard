@@ -1,0 +1,6 @@
+# The default rules, and no allowlists. An allowed finding is a fingerprint in
+# .gitleaksignore, with a comment that says why it is not a secret.
+title = "AgentGuard"
+
+[extend]
+useDefault = true

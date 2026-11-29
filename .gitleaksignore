@@ -1,0 +1,6 @@
+# Findings that were reviewed and are not secrets, one fingerprint per line, each
+# under a comment with the reason. Never add one for a real credential: rotate it.
+#   history scan: commit:file:rule:line  (a file in a resolved conflict shows as b/file)
+#   file scan:    file:rule:line
+# A history entry names a commit, so it relies on merge commits: a squash or rebase
+# changes the ID. gitleaks 8.30.1 found nothing when CI was introduced.
