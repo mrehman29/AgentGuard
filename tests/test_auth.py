@@ -38,6 +38,7 @@ from core.schemas import (
     ModelRates,
     SandboxResult,
     TokenUsage,
+    error_block,
 )
 from test_providers import FakeOpenAI, fake_server
 
@@ -262,9 +263,12 @@ async def test_expired_and_revoked_console_sessions_are_refused(keys, monkeypatc
     assert auth.end_sessions() == 1
     assert await auth.verify_console_session(other) is None
 
-    monkeypatch.setenv("CONSOLE_SESSION_HOURS", "0.00001")  # 36 ms
-    short, _ = await auth.open_console_session(keys["bob"])
-    await asyncio.sleep(0.1)
+    monkeypatch.setenv("CONSOLE_SESSION_HOURS", "0.1")
+    started = time.time() - 361  # six minutes and a second ago
+    with monkeypatch.context() as earlier:
+        earlier.setattr(auth.time, "time", lambda: started)
+        short, _ = await auth.open_console_session(keys["bob"])
+        assert await auth.verify_console_session(short) is not None
     assert await auth.verify_console_session(short) is None
     monkeypatch.delenv("CONSOLE_SESSION_HOURS")
     await auth.open_console_session(keys["bob"])  # deletes expired rows
@@ -525,6 +529,8 @@ INVALID_SETTINGS = [
     ("AUTH_MODE", "off"), ("AUTH_MODE", "Disabled"), ("AUTH_MODE", "none"),
     ("CONSOLE_SESSION_HOURS", "0"), ("CONSOLE_SESSION_HOURS", "-1"),
     ("CONSOLE_SESSION_HOURS", "inf"), ("CONSOLE_SESSION_HOURS", "soon"),
+    ("CONSOLE_SESSION_HOURS", "1e308"), ("CONSOLE_SESSION_HOURS", "1e-30"),
+    ("CONSOLE_SESSION_HOURS", "0.0999"), ("CONSOLE_SESSION_HOURS", "720.1"),
 ]
 
 
@@ -544,6 +550,41 @@ def test_the_key_database_cannot_be_the_ledger(monkeypatch):
     monkeypatch.setenv("AUTH_DB_PATH", os.environ["SQLITE_DB_PATH"])
     with pytest.raises(ConfigError, match="AUTH_DB_PATH"):
         get_settings()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize(
+    ("main", "side"),
+    [("AUTH_DB_PATH", "SQLITE_DB_PATH"), ("SQLITE_DB_PATH", "AUTH_DB_PATH")],
+)
+def test_neither_database_can_be_the_others_side_file(monkeypatch, tmp_path, main, side, suffix):
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path)
+    monkeypatch.setenv(main, str(tmp_path / "one.db"))
+    for path in (tmp_path / f"one.db{suffix}", linked / f"one.db{suffix}",
+                 tmp_path / "x" / ".." / f"one.db{suffix}"):
+        monkeypatch.setenv(side, str(path))
+        with pytest.raises(ConfigError, match=f"{suffix}.* file|must not name each other"):
+            get_settings()
+        with pytest.raises(ConfigError), TestClient(app):
+            pass
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["linked"]  # neither was opened
+    # Other names in the same directory are fine, as are other suffixes.
+    for name in ("two.db", "one.db.bak", "one-wal.db", f"two.db{suffix}"):
+        monkeypatch.setenv(side, str(tmp_path / name))
+        get_settings()
+
+
+@pytest.mark.parametrize("hours", ["0.1", "2", "12", "24.5", "720"])
+async def test_the_accepted_session_hours_give_a_usable_session(keys, monkeypatch, hours):
+    monkeypatch.setenv("CONSOLE_SESSION_HOURS", hours)
+    token, _ = await auth.open_console_session(keys["alice"])
+    assert await auth.verify_console_session(token) is not None
+    with sqlite3.connect(get_settings().auth_db_path) as db:
+        [(created, expires)] = db.execute(
+            "SELECT created_at, expires_at FROM console_sessions"
+        ).fetchall()
+    assert expires - created == pytest.approx(float(hours) * 3600, abs=0.01)
 
 
 def test_startup_warns_only_when_no_key_is_active(caplog):
@@ -1235,8 +1276,18 @@ def test_the_origin_rule_covers_mcp_which_needs_no_custom_header(web, keys, capl
 
 def test_mcp_in_disabled_mode_needs_json_and_the_same_origin(disabled, web):
     accept = {"accept": "application/json, text/event-stream"}
-    form = web.post("/mcp", content="a=b", headers={**accept, "content-type": "text/plain"})
-    assert form.status_code >= 400
+    # The same valid body: only its declared type differs.
+    body = json.dumps(INITIALIZE)
+    sent = {
+        kind: web.post("/mcp", content=body, headers={**accept, "content-type": kind})
+        for kind in ("application/json", "text/plain", "application/x-www-form-urlencoded")
+    }
+    assert sent["application/json"].status_code == 200
+    assert '"serverInfo"' in sent["application/json"].text
+    for kind in ("text/plain", "application/x-www-form-urlencoded"):
+        assert sent[kind].status_code == 400, kind
+        assert sent[kind].text == "Invalid Content-Type header"
+        assert "mcp-session-id" not in sent[kind].headers
     foreign = web.post("/mcp", json={}, headers={**accept, "Origin": "http://evil.example"})
     assert foreign.status_code == 403
 
@@ -1982,10 +2033,14 @@ async def test_mcp_budgets_and_ledger_are_bound_to_the_key(keys, model):
                 ("guard_check_action", CODE),
                 ("guard_execute_sandbox", {"code": "print(1)"}),
             ):
+                asked, ran = len(model), list(model.executed)
                 smuggled = await call(alice, tool, session_id="bob:default", **arguments)
-                assert "bob" not in json.dumps(smuggled).replace("bob:default", "")
-                assert smuggled.get("decision", "BLOCK") != "ALLOW"
-                assert "spent_gbp" not in smuggled
+                if tool == "guard_get_budget_status":
+                    assert smuggled == {"error": "Invalid session_id", "session_id": "invalid"}
+                else:  # a bare verdict: no guard, sandbox or budget of any session
+                    assert smuggled["reason"].startswith("Invalid request: session_id must match")
+                    assert smuggled == error_block(smuggled["reason"]).model_dump(mode="json")
+                assert (len(model), model.executed) == (asked, ran)  # nothing ran
         async with mcp_over_http(keys["bob"]) as (bob, _, _):
             theirs = await call(bob, "guard_get_budget_status")
             assert theirs["session_id"] == "default" and theirs["spent_gbp"] == 0
@@ -2186,6 +2241,42 @@ async def test_no_key_or_ledger_work_runs_on_the_event_loop(keys, model, monkeyp
             await call(bob, "guard_get_budget_status")
     assert on_loop == []
     assert called >= {*AUTH_BLOCKING, *TRACKER_BLOCKING} - {"release"}
+
+
+# --- responses: caching and framing ---
+
+NO_STORE_PATHS = (
+    "/api/budget/demo", "/api/ledger/recent", "/api/config", "/api/auth/session",
+)
+
+
+@pytest.mark.parametrize("name", ["root", "alice"])
+def test_responses_for_one_identity_are_never_stored(web, keys, name):
+    for path in (*NO_STORE_PATHS, *(["/api/clients"] if name == "root" else [])):
+        response = web.get(path, headers=bearer(keys[name]))
+        assert response.status_code == 200, path
+        assert response.headers["cache-control"] == "no-store", path
+
+
+def test_responses_are_never_stored_in_disabled_mode(disabled, web):
+    for path in (*NO_STORE_PATHS, "/api/clients"):
+        assert web.get(path).headers["cache-control"] == "no-store", path
+
+
+def test_no_page_may_embed_the_console(web, keys):
+    for path in ("/", "/static/index.html"):
+        for headers in ({}, bearer(keys["root"])):
+            response = web.get(path, headers=headers)
+            assert response.status_code == 200 and "console-template" in response.text
+            assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+            assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_no_page_may_embed_the_console_when_not_modified(web):
+    first = web.get("/static/index.html")
+    again = web.get("/static/index.html", headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304
+    assert again.headers["x-frame-options"] == "DENY"
 
 
 # --- spend accounting (#38) as each caller sees it ---

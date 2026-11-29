@@ -252,6 +252,8 @@
     : '✕ Reset not confirmed. Retry.');
 
   const SIGN_OUT_FAILED = '✕ Sign-out failed. Still signed in: retry, or ask an admin to end sessions.';
+  /* No answer, and no answer to the check that followed. */
+  const SIGN_OUT_UNCONFIRMED = '✕ Sign-out not confirmed: you may still be signed in. Retry.';
 
   /* ---------- MCP ---------- */
 
@@ -356,6 +358,7 @@
     BLOCK_PREFIX,
     SIGN_IN_MESSAGES,
     SIGN_OUT_FAILED,
+    SIGN_OUT_UNCONFIRMED,
     allowance,
     allowanceAnnouncement,
     available,

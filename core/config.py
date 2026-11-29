@@ -25,6 +25,10 @@ NANO_PER_GBP = 10**9
 MAX_AMOUNT_NANO = 10**15
 _clamped: set[str] = set()
 
+# How long a console session may last: from 6 minutes to 30 days.
+MIN_SESSION_HOURS = 0.1
+MAX_SESSION_HOURS = 720
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_NAMES = ("gemini", "openai")
 # Per role, for the openai provider only.
@@ -356,8 +360,23 @@ def get_settings() -> Settings:
     if auth_mode not in ("required", "disabled"):
         raise ConfigError("AUTH_MODE must be required or disabled")
     auth_db_path = _path("AUTH_DB_PATH", "data/auth.db")
-    if auth_db_path.resolve() == db_path.resolve():
+    ledger_file, auth_file = str(db_path.resolve()), str(auth_db_path.resolve())
+    if auth_file == ledger_file:
         raise ConfigError("AUTH_DB_PATH must not be the ledger, SQLITE_DB_PATH")
+    # SQLite would write one database's side file over the other database.
+    if any(
+        auth_file == ledger_file + suffix or ledger_file == auth_file + suffix
+        for suffix in ("-wal", "-shm", "-journal")
+    ):
+        raise ConfigError(
+            "AUTH_DB_PATH and SQLITE_DB_PATH must not name each other's -wal, -shm or -journal file"
+        )
+    session_hours = _number("CONSOLE_SESSION_HOURS", 12.0)
+    # Within these a session has a finite end, after its start.
+    if not MIN_SESSION_HOURS <= session_hours <= MAX_SESSION_HOURS:
+        raise ConfigError(
+            f"CONSOLE_SESSION_HOURS must be from {MIN_SESSION_HOURS} to {MAX_SESSION_HOURS}"
+        )
 
     def _cap(name: str, default: float) -> float:
         value = _number(name, default, allow_zero=True)
@@ -389,7 +408,7 @@ def get_settings() -> Settings:
         client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),
         auth_mode=auth_mode,
         auth_db_path=auth_db_path,
-        console_session_hours=_number("CONSOLE_SESSION_HOURS", 12.0),
+        console_session_hours=session_hours,
     )
 
 

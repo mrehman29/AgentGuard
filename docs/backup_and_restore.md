@@ -164,13 +164,17 @@ Protect backups like the database itself.
 
 **An older copy brings back keys that were revoked after it was made, and console sessions that had not expired then.** The storage command's `restore` is for the ledger only and refuses this file. To restore it:
 
-1. Note which keys have been revoked since the backup, if you can still run `python -m core.auth list`.
-2. Stop every web server, so that nothing has `auth.db` open.
+1. If the current `auth.db` can still be read, list its keys with `.venv/bin/python -m core.auth list` and note every key revoked since the backup. Decide now whether that list is **complete**: it is not if the file cannot be read, has been damaged or replaced, or you cannot account for every revocation.
+2. Stop every process that uses `auth.db`: pause scheduled jobs (the backup below included), stop every web server, and wait for running `python -m core.auth` and backup commands to exit. Moving or replacing a database that a program has open can corrupt it. From here until step 4 is done run no `core.auth` command: it would open, or create, the file you are replacing.
 3. Move `data/auth.db` and any `data/auth.db-wal`, `-shm` and `-journal` files out of `data/`. A leftover `-wal` file would be applied to the restored copy.
 4. Install the copy: `install -m 600 backups/auth_<date>.bak data/auth.db`.
-5. End every session: `.venv/bin/python -m core.auth end-sessions`.
-6. Revoke again every key that had been revoked since the backup: `.venv/bin/python -m core.auth revoke --id <key id>`. Keys created since the backup are gone and must be created again.
-7. Start the servers.
+5. End every session: `.venv/bin/python -m core.auth end-sessions`. This revokes no key: whoever holds a restored key can sign in again.
+6. Revoke keys **before any server starts**, with `.venv/bin/python -m core.auth revoke --id <key id>`:
+   - **The list from step 1 is complete:** every key on it.
+   - **It is not, or there is none:** every active key that `.venv/bin/python -m core.auth list` now shows. Then create a replacement for each caller that should have access.
+
+   Keys created since the backup are gone and must be created again.
+7. Start the servers and resume the scheduled jobs.
 
 ---
 
@@ -191,7 +195,7 @@ To schedule daily backups and weekly retention pruning, standard cron entries ca
 
 ---
 
-## 5. Estimated spend and model blocks
+## 6. Estimated spend and model blocks
 
 Operator commands. They need a version 3 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
 

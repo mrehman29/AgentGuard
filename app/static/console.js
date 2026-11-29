@@ -51,6 +51,7 @@ function newState(viewer) {
     budget: null,            // of the session on screen
     ownBudget: null,         // the latest own budget: carries the allowance
     allowanceState: 'unknown',
+    verifying: null,         // the session check in flight
     budgetVersion: 0,        // bumps whenever newer budget data is shown
     ledger: [],
     ledgerRequest: 0,
@@ -128,10 +129,11 @@ async function getJson(url, options) {
 
 /* The cookie is shared by every tab, so another sign-in can replace it. Data of
    a different caller is never shown under this one's name. */
-async function verifyViewer() {
+async function checkViewer() {
   const mine = state;
   try {
     const viewer = await getJson('/api/auth/session');
+    if (mine !== state) return;
     if (!View.sameViewer(viewer, mine.viewer)) {
       if (View.isDisabled(viewer)) openConsole(viewer);
       else endSession('ended');
@@ -139,6 +141,13 @@ async function verifyViewer() {
   } catch (error) {
     if (mine === state) console.error('Session check failed:', error);
   }
+}
+
+/* One check at a time for each console. */
+function verifyViewer() {
+  const mine = state;
+  mine.verifying ??= checkViewer().finally(() => { mine.verifying = null; });
+  return mine.verifying;
 }
 
 /* ---------- Provider pill ---------- */
@@ -187,6 +196,7 @@ async function checkHealth() {
   const mine = state;
   try {
     const data = await getJson('/health');
+    if (mine !== state) return;
     mine.providerHealth = data.providers ?? {};
   } catch {
     if (mine !== state) return;
@@ -260,6 +270,7 @@ async function pollBudget() {
   const version = mine.budgetVersion;
   try {
     const budget = await getJson(`/api/budget/${encodeURIComponent(session)}`);
+    if (mine !== state) return;
     // Drop answers that were overtaken by a run event or a session change.
     if (version === mine.budgetVersion) showBudget(budget);
   } catch (error) {
@@ -276,7 +287,7 @@ async function pollViewBudget() {
   try {
     const budget = await getJson(
       `/api/budget/${HOME_SESSION}?client=${encodeURIComponent(view)}`);
-    if (number !== mine.viewRequest || view !== mine.view) return;
+    if (mine !== state || number !== mine.viewRequest || view !== mine.view) return;
     mine.viewBudget = budget;
     mine.viewOld = false;
   } catch (error) {
@@ -332,7 +343,7 @@ async function pollLedger() {
   const filter = view === View.ALL_CLIENTS ? '' : `&client=${encodeURIComponent(view)}`;
   try {
     const entries = await getJson(`/api/ledger/recent?limit=50${filter}`);
-    if (number < mine.ledgerShown || view !== mine.view) return;
+    if (mine !== state || number < mine.ledgerShown || view !== mine.view) return;
     if (View.isClient(mine.viewer)
         && entries.some((entry) => entry.client !== mine.viewer.name)) {
       verifyViewer();
@@ -930,6 +941,7 @@ async function loadClients() {
   if (!View.isPrivileged(mine.viewer)) return;
   try {
     const { clients } = await getJson('/api/clients');
+    if (mine !== state) return;
     mine.clients = clients;
     mine.clientsFailed = false;
   } catch (error) {
@@ -956,7 +968,9 @@ function selectView(view) {
   state.viewBudget = null;
   state.viewOld = false;
   state.viewRequest += 1;
-  // Never one client's rows under another's heading.
+  // Never one client's rows under another's heading, nor rows asked for earlier.
+  state.ledgerRequest += 1;
+  state.ledgerShown = state.ledgerRequest;
   state.ledger = [];
   renderAccessBar();
   renderLedger();
@@ -1012,14 +1026,28 @@ async function signOut() {
   renderAccessBar();
   try {
     await getJson('/api/auth/logout', { method: 'POST' });
-    endSession(null);
+    if (mine === state) endSession(null);
+    return;
   } catch (error) {
     if (mine !== state) return;
     console.error('Sign-out failed:', error);
-    mine.signingOut = false;
-    showMessage(false, View.SIGN_OUT_FAILED, origin);
-    if (error.status === 403) verifyViewer();
   }
+  // It may have happened without its answer arriving: a 401 here closes the console.
+  let text = View.SIGN_OUT_FAILED;
+  try {
+    const viewer = await getJson('/api/auth/session');
+    if (mine !== state) return;
+    if (!View.sameViewer(viewer, mine.viewer)) {
+      endSession(null);
+      return;
+    }
+  } catch (error) {
+    if (mine !== state) return;
+    console.error('Sign-out not confirmed:', error);
+    text = View.SIGN_OUT_UNCONFIRMED;
+  }
+  mine.signingOut = false;
+  showMessage(false, text, origin);
 }
 
 /* ---------- Dialogs ---------- */
@@ -1125,7 +1153,9 @@ function showMcpConfig() {
 async function loadConfig() {
   const mine = state;
   try {
-    mine.config = await getJson('/api/config');
+    const config = await getJson('/api/config');
+    if (mine !== state) return;
+    mine.config = config;
   } catch (error) {
     if (mine !== state) return;
     console.error('Config load failed, retrying:', error);
@@ -1249,6 +1279,7 @@ function openConsole(viewer) {
   pollBudget();
   pollLedger();
   mine.timers.push(setInterval(async () => {
+    if (mine.verifying) return;
     await verifyViewer();
     if (mine !== state) return;
     pollBudget();

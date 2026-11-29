@@ -217,8 +217,8 @@ Settings come from `.env` in the project root; real environment variables overri
 | `CLIENT_BUDGET_CAP_GBP` | `0.10` | Spend cap for each client across its sessions, until an admin reset. |
 | `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
 | `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Anything else is an error. |
-| `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger. |
-| `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts. |
+| `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, and neither may be the other's `-wal`, `-shm` or `-journal` file. |
+| `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
 | `SANDBOX_PROVIDER` | `docker` | `docker` or `cloudrun`. |
 | `SANDBOX_DOCKER_IMAGE` | `agentguard-sandbox:latest` | Local image for the Docker provider. |
 | `CLOUDRUN_SANDBOX_URL` | empty | HTTPS URL of a deployed worker. Calls use a `gcloud` identity token. |

@@ -317,16 +317,34 @@ app.add_middleware(
 # Mount MCP streamable HTTP transport at /mcp
 app.mount("/mcp", _mcp_app)
 
+# No page may embed the console, which a same-site one could do with its cookie.
+FRAME_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
+
+class ConsoleFiles(StaticFiles):
+    """The console's files. index.html works from here too, so it is covered."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.update(FRAME_HEADERS)
+        return response
+
+
 if STATIC_DIR.is_dir():
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", ConsoleFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/", response_model=None)
 async def get_index() -> Any:
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file)
-    return HTMLResponse("<h1>AgentGuard Console</h1><p>UI loading...</p>")
+        return FileResponse(index_file, headers=FRAME_HEADERS)
+    return HTMLResponse(
+        "<h1>AgentGuard Console</h1><p>UI loading...</p>", headers=FRAME_HEADERS
+    )
 
 
 def _unavailable(request: Request, exc: Exception) -> HTTPException:
@@ -454,8 +472,9 @@ def _mcp_config(principal: auth.Principal, url: str, script_path: str) -> dict[s
 
 
 @app.get("/api/config")
-async def get_config(request: Request) -> dict[str, Any]:
+async def get_config(request: Request, response: Response) -> dict[str, Any]:
     principal = _principal(request)
+    response.headers["Cache-Control"] = "no-store"
     settings = get_settings()
     script_path = str(PROJECT_ROOT / "app" / "mcp_stdio.py")
     base_url = str(request.base_url).rstrip("/")
@@ -496,8 +515,11 @@ async def get_config(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/budget/{session_id}", response_model=BudgetStatus)
-async def get_budget(session_id: str, request: Request, client: str | None = None) -> BudgetStatus:
+async def get_budget(
+    session_id: str, request: Request, response: Response, client: str | None = None
+) -> BudgetStatus:
     target = _target_client(request, client)
+    response.headers["Cache-Control"] = "no-store"
     _reject_surrogates(session_id, "session_id")
     if not _is_session_id(session_id):
         raise HTTPException(status_code=422, detail="Invalid session_id.")
@@ -566,9 +588,10 @@ async def reset_client(name: str, request: Request) -> dict[str, str]:
 
 
 @app.get("/api/clients")
-async def get_clients(request: Request) -> dict[str, list[str]]:
+async def get_clients(request: Request, response: Response) -> dict[str, list[str]]:
     """The names an admin can view or reset. "local" can only be viewed."""
     principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
     try:
         keyed = await auth.key_names()
     except Exception as exc:
@@ -583,11 +606,13 @@ async def get_clients(request: Request) -> dict[str, list[str]]:
 @app.get("/api/ledger/recent")
 async def get_recent_ledger(
     request: Request,
+    response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     client: str | None = None,
 ) -> list[LedgerView]:
     """The newest entries: all of them for an admin, a client's own for a client."""
     principal = _principal(request)
+    response.headers["Cache-Control"] = "no-store"
     # An admin who names nobody sees everything. Anyone else is always filtered.
     everything = client is None and principal.is_admin
     target = _target_client(request, client)

@@ -111,7 +111,7 @@ function load(routes) {
       requests.push({ method, url, headers: options.headers ?? {}, body: options.body });
       const route = routes[`${method} ${url.split('?')[0]}`];
       if (route === undefined) return reply(503, {});
-      return typeof route === 'function' ? route() : route;
+      return typeof route === 'function' ? route(url) : route;
     },
   };
   context.globalThis = context;
@@ -288,6 +288,204 @@ for (const [name, change] of [
     assert.equal(app.open(), false);
   });
 }
+
+const deferred = () => {
+  const made = {};
+  made.promise = new Promise((resolve, reject) => Object.assign(made, { resolve, reject }));
+  return made;
+};
+const lost = () => { throw new TypeError('connection lost'); };
+
+async function signOutAnswered(logout, check) {
+  const routes = signedIn(viewer('client'), { 'POST /api/auth/logout': logout });
+  const app = load(routes);
+  await settle();
+  routes['GET /api/auth/session'] = check;
+  app.byId('btn-signout').fire('click');
+  await settle();
+  return { app, routes };
+}
+
+async function signsOut({ app, routes }) {
+  routes['POST /api/auth/logout'] = reply(200, {});
+  app.byId('btn-signout').fire('click');
+  await settle();
+  assert.equal(app.open(), false);
+  assert.equal(app.byId('signin-title').textContent, '');
+}
+
+for (const [name, logout] of [['refused', reply(503, {})], ['lost', lost]]) {
+  test(`sign-out ${name}, and the session is gone: the plain sign-in`, async () => {
+    const { app } = await signOutAnswered(logout, reply(401, {}));
+    assert.equal(app.open(), false);
+    assert.equal(app.byId('signin-title').textContent, '');
+  });
+
+  test(`sign-out ${name}, and the session is still there: says so, and can be retried`, async () => {
+    const made = await signOutAnswered(logout, reply(200, viewer('client')));
+    assert.equal(made.app.open(), true);
+    assert.match(made.app.byId('id-failure').textContent, /^✕ Sign-out failed\. Still signed in/);
+    assert.equal(made.app.page.focus, 'btn-signout');
+    await signsOut(made);
+  });
+
+  for (const [how, check] of [['lost', lost], ['503', reply(503, {})]]) {
+    test(`sign-out ${name}, and the check answered ${how}: not confirmed`, async () => {
+      const made = await signOutAnswered(logout, check);
+      assert.equal(made.app.open(), true);
+      assert.match(made.app.byId('id-failure').textContent, /^✕ Sign-out not confirmed/);
+      assert.doesNotMatch(made.app.byId('id-failure').textContent, /Still signed in/);
+      assert.equal(made.app.page.focus, 'btn-signout');
+      await signsOut(made);
+    });
+  }
+}
+
+test('sign-out failed, and another caller is behind the cookie: the console closes', async () => {
+  const { app } = await signOutAnswered(lost, reply(200, viewer('client', { csrf_token: 'x' })));
+  assert.equal(app.open(), false);
+});
+
+test('only one session check is in flight, and polling goes on after it', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  const slow = deferred();
+  let checks = 0;
+  routes['GET /api/auth/session'] = () => { checks += 1; return slow.promise; };
+  const budgets = () => app.requests.filter((r) => r.url.startsWith('/api/budget')).length;
+  const before = budgets();
+  const ticks = [];
+  for (let n = 0; n < 4; n += 1) {
+    for (const handler of [...app.intervals]) ticks.push(handler());
+  }
+  app.run('verifyViewer(); verifyViewer();');
+  await settle();
+  assert.equal(checks, 1);
+  assert.equal(budgets(), before);           // the figures wait for the check
+  slow.resolve(reply(200, viewer('client')));
+  await Promise.all(ticks);
+  await settle();
+  assert.equal(budgets(), before + 1);       // the skipped ticks add no burst
+  routes['GET /api/auth/session'] = () => { checks += 1; return reply(200, viewer('client')); };
+  await app.tick();
+  assert.equal(checks, 2);
+  assert.equal(budgets(), before + 2);
+});
+
+test('a failed session check does not stop the next one', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  let checks = 0;
+  routes['GET /api/auth/session'] = () => { checks += 1; return lost(); };
+  await app.tick();
+  await app.tick();
+  assert.equal(checks, 2);
+});
+
+test('closing the console cancels its check, and the next console makes its own', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  const slow = deferred();
+  routes['GET /api/auth/session'] = () => slow.promise;
+  const ticks = [...app.intervals].map((handler) => handler());
+  app.run("endSession('ended')");
+  assert.equal(app.intervals.size, 0);
+  routes['POST /api/auth/login'] = reply(200, viewer('client', { csrf_token: 'csrf-2' }));
+  app.byId('key-input').value = KEY;
+  app.byId('signin-form').fire('submit');
+  await settle();
+  let checks = 0;
+  routes['GET /api/auth/session'] = () => {
+    checks += 1;
+    return reply(200, viewer('client', { csrf_token: 'csrf-2' }));
+  };
+  await app.tick();
+  assert.equal(checks, 1);                   // not waiting for the old console's
+  slow.resolve(reply(401, {}));              // the old session's answer
+  await Promise.all(ticks);
+  await settle();
+  assert.equal(app.open(), true);
+});
+
+const row = (client, label) => ({
+  client, session_id: 'demo', source: 'mcp', label, outcome: 'OK', cost_gbp: 0 });
+const rows = (app) => app.run("$('ledger-rows').children.map((row) => row.textContent)").join();
+
+test('a ledger reply asked for before a view was selected is dropped', async () => {
+  const pending = [];
+  const routes = signedIn(viewer('admin'));
+  const app = load(routes);
+  await settle();
+  routes['GET /api/ledger/recent'] = (url) => {
+    const made = deferred();
+    pending.push({ url, ...made });
+    return made.promise;
+  };
+  // Away and back before the first reply: the same view, an older snapshot.
+  app.run("selectView('ops-bot'); selectView('alice'); selectView('ops-bot');");
+  assert.equal(pending.length, 3);
+  pending[0].resolve(reply(200, [row('ops-bot', 'old')]));
+  await settle();
+  assert.doesNotMatch(rows(app), /old/);
+  pending[2].resolve(reply(200, [row('ops-bot', 'new')]));
+  await settle();
+  assert.match(rows(app), /ops-bot\/demo new/);
+  pending[1].resolve(reply(200, [row('alice', 'other')]));
+  await settle();
+  assert.doesNotMatch(rows(app), /other/);
+});
+
+test('selecting a view again drops the replies already on their way', async () => {
+  const pending = [];
+  const routes = signedIn(viewer('admin'), {});
+  const app = load(routes);
+  await settle();
+  routes['GET /api/ledger/recent'] = () => {
+    const made = deferred();
+    pending.push(made);
+    return made.promise;
+  };
+  app.run("selectView('ops-bot'); selectView('ops-bot');");
+  pending[0].resolve(reply(200, [row('ops-bot', 'old')]));
+  await settle();
+  assert.doesNotMatch(rows(app), /old/);
+});
+
+test('a config reply is not used by a console that was replaced meanwhile', async () => {
+  // At every point between the reply's arrival and its use.
+  const mcp = { url: 'u', command: 'c', args: [], cwd: '/' };
+  let used = 0;
+  for (let depth = 0; depth < 10; depth += 1) {
+    const routes = signedIn(viewer('admin'));
+    const app = load(routes);
+    await settle();
+    app.run('globalThis.old = state;');
+    const replace = (left) => {
+      if (left > 0) Promise.resolve().then(() => replace(left - 1));
+      else app.run("closeConsole(); openConsole({ ...old.viewer, csrf_token: 'z' });");
+    };
+    const first = {
+      ok: true,
+      status: 200,
+      json: async () => {
+        replace(depth);
+        return { presets: [], providers: ['docker', 'cloudrun'], default_provider: 'x', mcp };
+      },
+    };
+    routes['GET /api/config'] = () => { routes['GET /api/config'] = reply(503, {}); return first; };
+    app.run('loadConfig()');
+    await settle();
+    await settle();
+    assert.equal(app.run('state.viewer.csrf_token'), 'z');
+    assert.equal(app.run('state.config'), null);
+    assert.equal(app.run('state.provider'), null);
+    if (app.run('old.config') !== null) used += 1;
+  }
+  assert.ok(used > 0 && used < 10);   // some replacements came after it was used, not all
+});
 
 /* ---------- Refusals (#38) ---------- */
 
