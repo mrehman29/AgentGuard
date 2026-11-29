@@ -64,7 +64,14 @@ def examine(
     names = set()
     ran = set()
     allowed = 0
-    for case in root.iter("testcase"):
+    # Counted by pytest itself, and present even where no test case carries the mark.
+    suites = list(root.iter("testsuite"))
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+    if not suites:
+        found.append("the report has no test suite")
+    if len(cases) != len(list(root.iter("testcase"))):
+        found.append("the report has test cases outside a test suite")
+    for case in cases:
         name = f"{case.get('classname')}::{case.get('name')}"
         names.add(name)
         skip = case.find("skipped")
@@ -77,8 +84,6 @@ def examine(
             tests.append(("skipped", name, describe(skip)))
         for kind, tag in (("error", "error"), ("failed", "failure")):
             tests += [(kind, name, describe(element)) for element in case.findall(tag)]
-    # Counted by pytest itself, and present even where no test case carries the mark.
-    suites = list(root.iter("testsuite"))
     for suite in suites:
         found += [f"the suite reports {suite.get(key)} {key}" for key in ("errors", "failures") if suite.get(key) != "0"]
     skipped = [suite.get("skipped") for suite in suites]
@@ -109,17 +114,27 @@ def problems(report: str, floor: int = FLOOR, required: tuple[str, ...] = REQUIR
     return [f"{kind}: {name}: {message}" for kind, name, message in tests] + found
 
 
+def printable(text: str) -> str:
+    return "".join(char for char in text if char.isprintable() or char in "\r\n")
+
+
+def apart(text: str) -> str:
+    """No two colons in a row: they mark a command."""
+    return re.sub(r":(?=:)", ": ", text)
+
+
 def clean(text: str, limit: int) -> str:
     """Text from a test, made fit to print where GitHub reads workflow commands.
 
-    Values of this process's environment are removed, then the markers of a command,
-    and the result is cut to `limit` characters. Line breaks remain.
+    Unprintable characters are removed first, so that none can split what follows: the
+    values of this process's environment, then the markers of a command. The result is
+    cut to `limit` characters. Line breaks remain.
     """
-    for value in sorted(set(os.environ.values()), key=len, reverse=True):
+    text = printable(text)
+    for value in sorted(set(map(printable, os.environ.values())), key=len, reverse=True):
         if len(value) >= MIN_REDACTED:
             text = text.replace(value, "***")
-    text = "".join(char for char in text if char.isprintable() or char in "\r\n")
-    text = re.sub(r":(?=:)", ": ", text).replace("##[", "## [")
+    text = apart(text).replace("##[", "## [")
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
@@ -137,7 +152,7 @@ def annotations(tests: list[tuple[str, str, str]], other: list[str]) -> list[str
     """Error annotations for the rejected tests, or for the other reasons if there are none."""
     if not tests:
         return [annotation(clean("\n".join(other), MAX_LIST))] if other else []
-    lines = [annotation(f"{title(kind, name)}: {clean(message, MAX_MESSAGE)}") for kind, name, message in tests]
+    lines = [annotation(apart(f"{title(kind, name)}: {clean(message, MAX_MESSAGE)}")) for kind, name, message in tests]
     if len(lines) <= MAX_SINGLE:
         return lines
     rest = tests[MAX_SINGLE:]

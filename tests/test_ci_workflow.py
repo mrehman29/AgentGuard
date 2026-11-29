@@ -704,6 +704,25 @@ def test_an_incomplete_report_is_rejected(tmp_path, cases, counts, floor, requir
     assert check_junit.problems(report(tmp_path, cases, counts), floor=floor, required=required)
 
 
+@pytest.mark.parametrize(
+    "body,said",
+    [
+        ("{cases}", "the report has no test suite"),
+        ("{cases}<testsuite {counts}/>", "the report has test cases outside a test suite"),
+        ("<testsuite {counts}><group>{cases}</group></testsuite>", "the report has test cases outside a test suite"),
+    ],
+    ids=["no-suite", "beside-a-suite", "not-directly-in-a-suite"],
+)
+def test_test_cases_must_belong_to_a_test_suite(tmp_path, body, said):
+    cases = "".join(CASE.format(*case) for case in PASSED)
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        "<testsuites>" + body.format(cases=cases, counts='skipped="0" errors="0" failures="0"') + "</testsuites>"
+    )
+    found = check_junit.problems(str(path), floor=2, required=NEEDED)
+    assert said in found and "no tests ran" in found
+
+
 GVISOR = "tests.test_sandboxes::test_the_guest_is_gvisor"
 GVISOR_REASON = check_junit.ALLOWED_SKIPS[GVISOR]
 
@@ -851,6 +870,21 @@ def test_annotations_cannot_carry_commands_or_environment_values(tmp_path, capsy
     assert "value-from-the-environment" not in line and "***" in line
     assert "100%25 %0D%0A: :set-output name=x: :y%0A: : :z ## [error]w" in line
     assert "\r" not in line
+
+
+@pytest.mark.parametrize("value", ["supersecretvalue", "super\u200bsecret\tvalue"])
+@pytest.mark.parametrize("printed", ["supersecretvalue", "super\u200bsecretvalue", "super\u200bsecret\tvalue"])
+def test_unprintable_characters_do_not_hide_an_environment_value(monkeypatch, value, printed):
+    monkeypatch.setenv("SAMPLE_VALUE", value)
+    assert check_junit.clean(f"a {printed} b", 100) == "a *** b"
+
+
+@pytest.mark.parametrize("count", [1, 12])
+def test_a_test_name_that_ends_with_a_colon_is_kept_apart(tmp_path, capsys, monkeypatch, count):
+    cases = [("tests.a", f"t{n}[x:]:", '<failure message=":m"/>') for n in range(count)]
+    path = report(tmp_path, complete(*cases), (0, 0, count))
+    status, lines = annotated(capsys, monkeypatch, path)
+    assert status == 1 and lines[0] == "::error::failed tests.a t0[x:]: : :m"
 
 
 def test_annotations_are_limited_in_number_and_length(tmp_path, capsys, monkeypatch):
