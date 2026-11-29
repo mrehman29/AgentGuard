@@ -512,18 +512,37 @@ async def test_docker_leaves_no_open_transport(monkeypatch, tmp_path, transports
 
 async def test_docker_closes_a_client_that_ended_before_it_was_awaited(monkeypatch, tmp_path, transports):
     """As on a busy machine: wait() then returns at once, with input still unwritten."""
-    script = 'case "$1" in run) exec 3<&0; /bin/sleep 3 <&3 >/dev/null 2>&1 & ;; esac'
+    # Something holds the input unread for longer than all of this takes. A shorter hold
+    # would empty the pipe before the cleanup, which would then have nothing to close.
+    script = 'case "$1" in run) exec 3<&0; /bin/sleep 10 <&3 >/dev/null 2>&1 & ;; esac'
     holding_client(tmp_path, monkeypatch, "docker", script)
     real = asyncio.subprocess.Process.wait
 
     async def late(process):
-        await asyncio.sleep(0.5)
+        while process.returncode is None:
+            await asyncio.sleep(0.01)
         return await real(process)
 
+    destroyed, unwritten = [], []
+    close, destroy = docker_provider.close_process, docker_provider._destroy
+
+    async def closing(process, wait_sec):
+        if process.stdin:  # the run, not the short commands around it
+            unwritten.append(process.stdin.transport.get_write_buffer_size())
+        await close(process, wait_sec)
+
+    async def destroying(name, *args):
+        destroyed.append(name)
+        await destroy(name, *args)
+
+    monkeypatch.setattr(docker_provider, "close_process", closing)
+    monkeypatch.setattr(docker_provider, "_destroy", destroying)
     monkeypatch.setattr(asyncio.subprocess.Process, "wait", late)
     monkeypatch.setattr(docker_provider, "KILL_WAIT_SEC", 0.1)
     result = await docker_run("#" + "\U0001f600" * 19_000, timeout_sec=1)
     assert result.exit_code == 125
+    # The cleanup of a run whose I/O had completed, with input left to discard.
+    assert destroyed == [] and len(unwritten) == 1 and unwritten[0] > 0
     assert transports and all(map(released, transports))
 
 
