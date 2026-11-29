@@ -6,6 +6,8 @@ Needs a git checkout.
 """
 
 import configparser
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -31,9 +33,32 @@ CHECKSUMS = {
     "gitleaks_8.30.1_linux_x64.tar.gz": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
     "actionlint_1.7.12_linux_amd64.tar.gz": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
 }
+# Of ci/gitleaks.toml as parsed.
+GITLEAKS_CONFIG_SHA256 = "ca4fc48b974d29c7f8d2d1d107574a80a029383b04b0e036b2bc01ca4f134207"
 SHELL = "bash --noprofile --norc -euo pipefail {0}"
 WORK_JOBS = ("test", "lint", "secrets", "audit")
 INSTALL_LOCKS = ["ci/bootstrap.lock", "ci/requirements.lock"]
+# The one conditional step: it reports the tests, also when they failed.
+REPORT_STEP = {
+    "name": "Check that every test ran and passed",
+    "if": "${{ !cancelled() }}",
+    "env": {"TEST_OUTCOME": "${{ steps.tests.outcome }}"},
+    "run": '.venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"',
+}
+TEST_RUN = '.venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"'
+# Commands that must be the whole of a step, so that nothing can stand around them.
+OWN_STEP = {
+    "test": ["docker build -t agentguard-sandbox:latest sandbox", TEST_RUN, REPORT_STEP["run"]],
+    "lint": [
+        ".venv/bin/ruff check --config ruff.toml --ignore-noqa .",
+        ".venv/bin/python ci/check_suppressions.py .venv/bin/ruff",
+        ".venv/bin/mypy --config-file mypy.ini",
+        '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=',
+        ".venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows",
+    ],
+    "secrets": ['bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"'],
+    "audit": ['bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"'],
+}
 
 # What each job must still run. Removing or loosening one of these fails the tests.
 COMMANDS = {
@@ -55,11 +80,11 @@ COMMANDS = {
     "audit": [
         'bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"',
         "for target in requirements tools bootstrap; do",
-        '.venv/bin/pip-audit --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"',
+        '.venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"',
         "docker build -t agentguard-sandbox:audit sandbox",
         'python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"',
         "ignores=$(.venv/bin/python ci/audit_ignores.py image)",
-        '.venv/bin/pip-audit --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"',
+        '.venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"',
     ],
 }
 
@@ -80,6 +105,8 @@ def workflow_problems(text: str) -> list[str]:
     triggers = workflow.get("on", workflow.get(True)) or {}
     if set(triggers) != {"pull_request", "push", "schedule", "workflow_dispatch"}:
         found.append(f"triggers: {sorted(map(str, triggers))}")
+    if triggers.get("push") != {"branches": ["main"]}:
+        found.append("push must run for main")
     if triggers.get("pull_request"):
         found.append("pull_request must not be filtered: a required check that never starts blocks merges")
     for word in ("pull_request_target", "workflow_run", "_API_KEY", "self-hosted"):
@@ -114,7 +141,8 @@ def workflow_problems(text: str) -> list[str]:
         if name != "ci-ok" and ("if" in job or "needs" in job):
             found.append(f"{name}: a work job must always run")
         for step in job.get("steps", []):
-            if "if" in step or "shell" in step or "working-directory" in step:
+            conditional = "if" in step and not (name == "test" and step == REPORT_STEP)
+            if conditional or "shell" in step or "working-directory" in step:
                 found.append(f"{name}: a step is conditional or changes its shell or directory")
             if "${{" in str(step.get("run", "")):
                 found.append(f"{name}: an expression inside run")
@@ -146,6 +174,9 @@ def workflow_problems(text: str) -> list[str]:
         # Whole lines, so that nothing can be put in front of a command or after it.
         lines = {line.strip() for line in run_text(jobs.get(name, {})).splitlines()}
         found += [f"{name}: missing command {command}" for command in commands if command not in lines]
+    for name, commands in OWN_STEP.items():
+        scripts = [str(step.get("run", "")).strip() for step in jobs.get(name, {}).get("steps", [])]
+        found += [f"{name}: no step runs only {command}" for command in commands if command not in scripts]
     for line in text.splitlines():
         if "pip install" in line and not ("--require-hashes" in line and "--only-binary :all:" in line):
             found.append(f"install without hashes or wheels only: {line.strip()}")
@@ -156,6 +187,11 @@ def workflow_problems(text: str) -> list[str]:
     test_steps = jobs.get("test", {}).get("steps", [])
     if not any((step.get("env") or {}).get("AGENTGUARD_CI_TIMING_SCALE") == "3" for step in test_steps):
         found.append("test: no timing scale")
+    ids = [step.get("id") for step in test_steps if str(step.get("run", "")).strip() == TEST_RUN]
+    if ids != ["tests"] or REPORT_STEP not in test_steps:
+        found.append("test: the report step must follow the outcome of the test step")
+    elif test_steps.index(REPORT_STEP) != [step.get("id") for step in test_steps].index("tests") + 1:
+        found.append("test: the report step must come right after the tests")
 
     gate = jobs.get("ci-ok", {})
     needs = gate.get("needs", [])
@@ -247,6 +283,20 @@ def test_workflow_keeps_every_rule():
         ("          persist-credentials: false\n", "          persist-credentials: true\n"),
         ("          fetch-depth: 0\n", ""),
         ("      - name: Lint\n", "      - name: Lint\n        if: false\n"),
+        ("      - name: Lint\n", "      - name: Lint\n        if: ${{ !cancelled() }}\n"),
+        ("    branches: [main]\n", "    branches: [release]\n"),
+        ("    branches: [main]\n", "    branches: [main]\n    paths: [app/**]\n"),
+        ("        if: ${{ !cancelled() }}\n", ""),
+        ("        if: ${{ !cancelled() }}\n", "        if: false\n"),
+        ("        if: ${{ !cancelled() }}\n", "        if: ${{ success() }}\n"),
+        ("        id: tests\n", ""),
+        ("          TEST_OUTCOME: ${{ steps.tests.outcome }}\n", "          TEST_OUTCOME: success\n"),
+        (
+            "run: .venv/bin/mypy --config-file mypy.ini",
+            "run: |\n          check() {\n            .venv/bin/mypy --config-file mypy.ini\n          }",
+        ),
+        (" --strict --require-hashes", " --require-hashes"),
+        (" --strict --no-deps", " --no-deps"),
         ("      - name: Lint\n", "      - name: Lint\n        continue-on-error: true\n"),
         ("  lint:\n", "  lint:\n    if: github.event_name == 'push'\n"),
         (" --ignore-noqa .", " ."),
@@ -311,7 +361,10 @@ def test_ci_ok_passes_only_when_every_job_succeeded(results, passes):
     assert (bash(gate_script(), RESULTS=results).returncode == 0) is passes
 
 
-@pytest.mark.parametrize("change,passes", [("none", True), ("drop", False), ("version", False), ("empty", False)])
+@pytest.mark.parametrize(
+    "change,passes",
+    [("none", True), ("comment", True), ("drop", False), ("version", False), ("empty", False), ("no-pins", False)],
+)
 def test_the_image_list_must_hold_every_pinned_package(tmp_path, change, passes):
     steps = yaml.safe_load(CI_YML)["jobs"]["audit"]["steps"]
     [script] = [s["run"] for s in steps if s.get("name") == "Check that the list holds the pinned packages"]
@@ -321,9 +374,14 @@ def test_the_image_list_must_hold_every_pinned_package(tmp_path, change, passes)
         "drop": pins[1:],
         "version": [pins[0] + "1", *pins[1:]],
         "empty": [],
+        "comment": pins,
+        "no-pins": pins,
     }[change]
+    source = {"comment": [f"{x}  # a reason" for x in pins], "no-pins": ["# nothing"]}.get(change, pins)
+    (tmp_path / "sandbox").mkdir()
+    (tmp_path / "sandbox" / "requirements.txt").write_text("".join(f"{x}\n" for x in source))
     (tmp_path / "image.txt").write_text("".join(f"{x}\n" for x in listed))
-    assert (bash(script, RUNNER_TEMP=str(tmp_path)).returncode == 0) is passes
+    assert (bash(script, cwd=tmp_path, RUNNER_TEMP=str(tmp_path)).returncode == 0) is passes
 
 
 # --- files that configure the checks ---
@@ -403,7 +461,15 @@ def test_mypy_settings():
 
 def test_secret_scan_settings():
     config = tomllib.loads((ROOT / "ci" / "gitleaks.toml").read_text(encoding="utf-8"))
-    assert config == {"title": "AgentGuard", "extend": {"useDefault": True}}
+    # The default rules of 8.30.1, copied: no extension, and no allowlist that names a path.
+    assert set(config) == {"title", "minVersion", "allowlist", "rules"}
+    assert set(config["allowlist"]) == {"description", "regexes", "stopwords"}
+    assert len({rule["id"] for rule in config["rules"]}) == 222
+    allowlists = [(rule["id"], entry) for rule in config["rules"] for entry in rule.get("allowlists", [])]
+    assert [rule for rule, entry in allowlists if "paths" in entry] == []
+    # Fails when anything in the file changes, an added allowlist included: review it.
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    assert digest == GITLEAKS_CONFIG_SHA256
     script = (ROOT / "ci" / "scan_secrets.sh").read_text(encoding="utf-8")
     assert '\nlog_opts="--full-history --diff-merges=remerge HEAD"\n' in script
     for flag in (
@@ -445,6 +511,50 @@ def test_the_secret_scan_fails_closed(tmp_path, output, status, passes):
     fake.chmod(0o755)
     done = bash('bash ci/scan_secrets.sh "$FAKE"', cwd=tmp_path, FAKE=str(fake))
     assert (done.returncode == 0) is passes, done.stderr
+
+
+# --- the lock check ---
+
+HASH = "    --hash=sha256:" + "{}" * 64
+ONE, TWO, THREE = (HASH.replace("{}" * 64, digit * 64) for digit in "123")
+
+
+def lock_text(*hash_lines: str, pin: str = "demo==1.0") -> str:
+    return " \\\n".join([pin, *hash_lines]) + "\n    # via -r requirements.txt\n"
+
+
+@pytest.mark.parametrize(
+    "committed,fresh,passes",
+    [
+        (lock_text(ONE, TWO), lock_text(ONE, TWO), True),
+        (lock_text(ONE), lock_text(ONE, TWO), True),  # a file added to the pinned release
+        (lock_text(THREE), lock_text(ONE, TWO), False),  # an edited hash
+        (lock_text(ONE, THREE), lock_text(ONE, TWO), False),  # a foreign hash beside a real one
+        (lock_text(ONE), lock_text(ONE, pin="demo==1.1"), False),
+        (lock_text(ONE), lock_text(ONE) + lock_text(TWO, pin="other==1.0"), False),
+        (lock_text(ONE) + lock_text(TWO, pin="other==1.0"), lock_text(ONE), False),
+        (lock_text(ONE) + lock_text(TWO, pin="other==1.0"), lock_text(TWO) + lock_text(ONE, pin="other==1.0"), False),
+        (lock_text(ONE + " --no-binary :all:"), lock_text(ONE), False),
+        ("--index-url https://example.invalid\n" + lock_text(ONE), lock_text(ONE), False),
+        (lock_text(), lock_text(), False),
+    ],
+    ids=[
+        "same", "added-upstream", "edited", "foreign", "version", "requirement-added",
+        "requirement-removed", "hashes-swapped", "option-on-a-hash-line", "option-line", "no-hashes",
+    ],
+)  # fmt: skip
+def test_the_lock_check(tmp_path, committed, fresh, passes):
+    (tmp_path / "ci").mkdir()
+    shutil.copy(ROOT / "ci" / "check_lock.sh", tmp_path / "ci")
+    for name in ("requirements", "tools", "bootstrap"):
+        (tmp_path / "ci" / f"{name}.lock").write_text(committed)
+    (tmp_path / "fresh").write_text(fresh)
+    # Stands in for uv: writes the fresh compilation to the output file, its last argument.
+    fake = tmp_path / "uv"
+    fake.write_text('#!/usr/bin/env bash\ncp "$FRESH" "${@: -1}"\n')
+    fake.chmod(0o755)
+    done = bash('bash ci/check_lock.sh "$UV"', cwd=tmp_path, UV=str(fake), FRESH=str(tmp_path / "fresh"))
+    assert (done.returncode == 0) is passes, done.stdout + done.stderr
 
 
 # --- the report check ---
@@ -493,8 +603,8 @@ GVISOR = "tests.test_sandboxes::test_the_guest_is_gvisor"
 GVISOR_REASON = check_junit.ALLOWED_SKIPS[GVISOR]
 
 
-def skipped(name: str, reason: str) -> tuple[str, str, str]:
-    return (*name.split("::"), f'<skipped message="{reason}"/>')
+def skipped(name: str, reason: str, kind: str = "pytest.skip") -> tuple[str, str, str]:
+    return (*name.split("::"), f'<skipped type="{kind}" message="{reason}"/>')
 
 
 def test_the_gvisor_test_may_be_skipped_for_its_own_reason(tmp_path):
@@ -522,13 +632,26 @@ def test_any_other_skip_fails_the_report(tmp_path, name, reason, count):
     assert check_junit.problems(path, floor=2, required=NEEDED)
 
 
+@pytest.mark.parametrize("kind", ["pytest.xfail", ""])
+def test_an_expected_failure_is_not_the_allowed_skip(tmp_path, kind):
+    path = report(tmp_path, [*PASSED, skipped(GVISOR, GVISOR_REASON, kind)], (1, 0, 0))
+    assert check_junit.problems(path, floor=2, required=NEEDED)
+
+
+def test_the_gvisor_test_must_be_in_the_report(tmp_path):
+    assert GVISOR in check_junit.REQUIRED
+    path = report(tmp_path, PASSED)
+    assert check_junit.problems(path, floor=2, required=(GVISOR,)) == [f"required test is missing: {GVISOR}"]
+
+
 def test_each_allowed_skip_names_a_test_and_its_reason():
     assert set(check_junit.ALLOWED_SKIPS) == {GVISOR}
     for name, reason in check_junit.ALLOWED_SKIPS.items():
         module, test = name.split("::")
         source = (ROOT / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8")
         assert f"def {test}(" in source and f'reason="{reason}"' in source
-    assert not set(check_junit.ALLOWED_SKIPS) & set(check_junit.REQUIRED)
+    # Required means present in the report; these may be present as skips.
+    assert set(check_junit.ALLOWED_SKIPS) <= set(check_junit.REQUIRED)
 
 
 @pytest.mark.parametrize("content", [None, "", "<testsuites>"])
@@ -549,13 +672,116 @@ def test_a_real_report_with_a_skip_is_rejected(tmp_path):
         cwd=tmp_path, check=True, capture_output=True, timeout=60,
     )  # fmt: skip
     found = check_junit.problems(str(tmp_path / "r.xml"), floor=2, required=())
-    assert "skipped: test_sample::test_b: no daemon" in found
+    assert any(line.startswith("skipped: test_sample::test_b: no daemon\nat ") for line in found), found
 
 
 def test_the_floor_and_required_tests_are_set():
     assert check_junit.FLOOR > 695
     for name in ("test_e2e_presets::test_provider_contract[docker]", "test_sandboxes::test_image_is_current"):
         assert f"tests.{name}" in check_junit.REQUIRED
+
+
+# --- annotations ---
+
+
+def annotated(capsys, monkeypatch, path: str, outcome: str | None = "failure") -> tuple[int, list[str]]:
+    if outcome is None:
+        monkeypatch.delenv("TEST_OUTCOME", raising=False)
+    else:
+        monkeypatch.setenv("TEST_OUTCOME", outcome)
+    monkeypatch.setattr(check_junit, "FLOOR", 0)
+    status = check_junit.main([path])
+    out, err = capsys.readouterr()
+    # Nothing printed anywhere may be read as another command.
+    for line in [*out.splitlines(), *err.splitlines()]:
+        assert not line.startswith("::") or line.startswith("::error::")
+        assert "::" not in line.removeprefix("::error::") and "##[" not in line
+    return status, [line for line in out.splitlines() if line.startswith("::error::")]
+
+
+def complete(*cases, counts=(0, 0, 0)) -> list:
+    """The cases, with every required test passing beside them."""
+    present = {f"{case[0]}::{case[1]}" for case in cases}
+    return [*cases, *((*name.split("::"), "") for name in check_junit.REQUIRED if name not in present)]
+
+
+@pytest.mark.parametrize(
+    "tag,kind,counts",
+    [
+        ('failure message="assert 5 == 3"', "failed", (0, 0, 1)),
+        ('error message="assert 5 == 3"', "error", (0, 1, 0)),
+        ('skipped type="pytest.skip" message="assert 5 == 3"', "skipped", (1, 0, 0)),
+    ],
+)
+def test_each_rejected_test_is_annotated(tmp_path, capsys, monkeypatch, tag, kind, counts):
+    element = f"<{tag}>long details\ntests/test_a.py:12: AssertionError</{tag.split()[0]}>"
+    path = report(tmp_path, complete(("tests.a", "one[x]", element)), counts)
+    status, lines = annotated(capsys, monkeypatch, path)
+    assert status == 1
+    assert lines == [f"::error::{kind} tests.a one[x]: assert 5 == 3%0Aat tests/test_a.py:12"]
+
+
+def test_the_allowed_skip_is_not_annotated(tmp_path, capsys, monkeypatch):
+    path = report(tmp_path, complete(skipped(GVISOR, GVISOR_REASON)), (1, 0, 0))
+    assert annotated(capsys, monkeypatch, path, "success") == (0, [])
+    assert annotated(capsys, monkeypatch, path, None) == (0, [])
+
+
+def test_annotations_cannot_carry_commands_or_environment_values(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("SAMPLE_VALUE", "value-from-the-environment")
+    hostile = "100% &#13;&#10;::set-output name=x::y&#10;:::z ##[error]w value-from-the-environment"
+    path = report(
+        tmp_path,
+        complete(("tests.a", "n[::add-mask::q&#10;::error::r]", f'<failure message="{hostile}"/>')),
+        (0, 0, 1),
+    )
+    status, [line] = annotated(capsys, monkeypatch, path)
+    assert status == 1
+    assert "value-from-the-environment" not in line and "***" in line
+    assert "100%25 %0D%0A: :set-output name=x: :y%0A: : :z ## [error]w" in line
+    assert "\r" not in line
+
+
+def test_annotations_are_limited_in_number_and_length(tmp_path, capsys, monkeypatch):
+    long = "x" * 5000
+    cases = [("tests.a", f"t{n}-{long if n == 0 else ''}", f'<failure message="{long}"/>') for n in range(500)]
+    path = report(tmp_path, complete(*cases), (0, 0, 500))
+    status, lines = annotated(capsys, monkeypatch, path)
+    assert status == 1 and len(lines) == check_junit.MAX_SINGLE + 1 <= 9
+    assert max(map(len, lines[:-1])) < check_junit.MAX_NAME + check_junit.MAX_MESSAGE + 30
+    assert lines[-1].startswith("::error::492 more:%0Afailed tests.a t8-") and "not listed" in lines[-1]
+    assert len(lines[-1].replace("%0A", "\n")) < check_junit.MAX_LIST + 50
+
+
+@pytest.mark.parametrize(
+    "content,outcome,said",
+    [
+        (None, "failure", "cannot read the report"),
+        ("<testsuites>", "failure", "cannot read the report"),
+        ("complete", "failure", "ended in failure, but the report shows nothing wrong"),
+        ("complete", "skipped", "ended in skipped"),
+        ("empty", "success", "no tests ran"),
+    ],
+)
+def test_other_reasons_are_annotated_and_fail(tmp_path, capsys, monkeypatch, content, outcome, said):
+    path = tmp_path / "junit.xml"
+    if content == "complete":
+        report(tmp_path, complete())
+    elif content == "empty":
+        report(tmp_path, [])
+    elif content is not None:
+        path.write_text(content)
+    status, [line] = annotated(capsys, monkeypatch, str(path), outcome)
+    assert status == 1 and said in line
+
+
+def test_the_report_step_fails_when_run_as_the_workflow_runs_it(tmp_path):
+    path = report(tmp_path, [("tests.a", "one", '<failure message="x"/>')], (0, 0, 1))
+    done = subprocess.run(
+        [sys.executable, "ci/check_junit.py", path],
+        cwd=ROOT, env={"TEST_OUTCOME": "failure"}, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert done.returncode == 1 and done.stdout.startswith("::error::failed tests.a one: x\n")
 
 
 # --- audit exceptions ---

@@ -51,11 +51,16 @@ jobs:
       - name: Build the sandbox image
         run: docker build -t agentguard-sandbox:latest sandbox
       - name: Run the tests
+        id: tests
         env:
           # Multiplies the speed bounds only; see timing_scale in tests/conftest.py.
           AGENTGUARD_CI_TIMING_SCALE: "3"
         run: .venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"
       - name: Check that every test ran and passed
+        # Also after failed tests, to report them as annotations. The job stays failed.
+        if: ${{ !cancelled() }}
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
         run: .venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"
 
   lint:
@@ -171,7 +176,7 @@ jobs:
           for target in requirements tools bootstrap; do
             ignores=$(.venv/bin/python ci/audit_ignores.py "$target")
             read -ra flags <<<"$ignores"
-            .venv/bin/pip-audit --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
+            .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
           done
       - name: List the packages in the sandbox image
         run: |
@@ -180,7 +185,9 @@ jobs:
             python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"
       - name: Check that the list holds the pinned packages
         run: |
-          pins=$(grep -E '^[A-Za-z0-9]' sandbox/requirements.txt)
+          # pip allows a comment after a pin; pip freeze does not repeat it.
+          pins=$(sed -nE 's/[[:space:]]+#.*$//; s/[[:space:]]+$//; /^[A-Za-z0-9]/p' sandbox/requirements.txt)
+          [ -n "$pins" ]
           while read -r pin; do
             grep -qxF -- "$pin" "$RUNNER_TEMP/image.txt" || { echo "missing from the image list: $pin" >&2; exit 1; }
           done <<<"$pins"
@@ -188,7 +195,7 @@ jobs:
         run: |
           ignores=$(.venv/bin/python ci/audit_ignores.py image)
           read -ra flags <<<"$ignores"
-          .venv/bin/pip-audit --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
+          .venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
 
   # The one check to require before merging. It must run even when a job above fails,
   # because a skipped required check counts as passed.
