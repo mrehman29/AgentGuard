@@ -130,7 +130,7 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3, `model_blocks`) with the columns its version needs, and have `user_version` 0, 1, 2 or 3. An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3, `model_blocks`) with the columns its version needs, and have `user_version` 0, 1, 2, 3 or 4. An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
@@ -216,3 +216,12 @@ Operator commands. They need a version 3 ledger and never upgrade one, take the 
 ```
 
 What they do, when to use them, and what to change before unblocking: [Spend accounting](../README.md#spend-accounting). A write-off is one write transaction: measured among 500,000 usage rows, 10,000 estimated rows took 0.04 s and 500,000 took 1.6 s. Calls wait up to 5 s for it.
+
+### Schema version 4 and the audit trail
+
+Schema version 4 adds audit trail columns (`request_id`, `stage`, `risk_score`, `owasp_tag`, `reason`, `model`, `input_sha256`, `screened_input`, `input_truncated`), the `retention_window` table, and append-only triggers (`entries_no_update`, `entries_no_replace`, `entries_no_delete`) on `entries`.
+
+- **Immutability**: Application code and SQLite triggers prevent `UPDATE`, `INSERT OR REPLACE`, and `DELETE` on `entries` outside retention pruning. This protects against application bugs and injected statements, not file-level tampering by someone with write access to the database file.
+- **Trigger checks**: Opening the ledger through the application checks the triggers against the canonical DDL; missing triggers are re-created with an error log, and altered triggers refuse startup. Pre-upgrade `.bak` files and restored copies need not carry triggers until opened by the application.
+- **Full input storage**: `AUDIT_STORE_INPUT=1` stores the screened input (up to 131,072 characters) in `screened_input`, which is also included in backups and `.bak` copies (mode `0600`). Note that `reason` (capped at 500 characters) can still quote a small amount of input even when `AUDIT_STORE_INPUT=0`.
+- **Export**: Admins can export filtered entries via `GET /api/audit/export` or `python -m core.storage audit-export`. Passing `include_input=1` / `--include-input` returns whatever `screened_input` was stored even if `AUDIT_STORE_INPUT` is now `0`.
