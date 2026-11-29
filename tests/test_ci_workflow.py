@@ -38,28 +38,28 @@ INSTALL_LOCKS = ["ci/bootstrap.lock", "ci/requirements.lock"]
 # What each job must still run. Removing or loosening one of these fails the tests.
 COMMANDS = {
     "test": [
-        "docker build -t agentguard-sandbox:latest sandbox\n",
-        '.venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"\n',
-        '.venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"\n',
+        "docker build -t agentguard-sandbox:latest sandbox",
+        '.venv/bin/python -m pytest -c pytest.ini -rs --junitxml="$RUNNER_TEMP/junit.xml"',
+        '.venv/bin/python ci/check_junit.py "$RUNNER_TEMP/junit.xml"',
     ],
     "lint": [
-        ".venv/bin/ruff check --config ruff.toml --ignore-noqa .\n",
-        ".venv/bin/python ci/check_suppressions.py .venv/bin/ruff\n",
-        ".venv/bin/mypy --config-file mypy.ini\n",
-        '[ "$(node -p \'process.versions.node.split(".")[0]\')" -ge 20 ]\n',
-        "node --check app/static/console.js\n",
-        '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=\n',
-        ".venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows\n",
+        ".venv/bin/ruff check --config ruff.toml --ignore-noqa .",
+        ".venv/bin/python ci/check_suppressions.py .venv/bin/ruff",
+        ".venv/bin/mypy --config-file mypy.ini",
+        '[ "$(node -p \'process.versions.node.split(".")[0]\')" -ge 20 ]',
+        "node --check app/static/console.js",
+        '"$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=',
+        ".venv/bin/zizmor --offline --no-config --no-ignores --collect=all .github/workflows",
     ],
-    "secrets": ['bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"\n'],
+    "secrets": ['bash ci/scan_secrets.sh "$RUNNER_TEMP/gitleaks/gitleaks"'],
     "audit": [
-        'bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"\n',
-        "for target in requirements tools bootstrap; do\n",
-        '.venv/bin/pip-audit --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"\n',
-        "docker build -t agentguard-sandbox:audit sandbox\n",
-        'python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"\n',
-        "ignores=$(.venv/bin/python ci/audit_ignores.py image)\n",
-        '.venv/bin/pip-audit --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"\n',
+        'bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"',
+        "for target in requirements tools bootstrap; do",
+        '.venv/bin/pip-audit --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"',
+        "docker build -t agentguard-sandbox:audit sandbox",
+        'python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"',
+        "ignores=$(.venv/bin/python ci/audit_ignores.py image)",
+        '.venv/bin/pip-audit --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"',
     ],
 }
 
@@ -143,8 +143,9 @@ def workflow_problems(text: str) -> list[str]:
                     found.append(f"{name}: download is not checked before unpacking")
 
     for name, commands in COMMANDS.items():
-        script = run_text(jobs.get(name, {}))
-        found += [f"{name}: missing command {command.strip()}" for command in commands if command not in script]
+        # Whole lines, so that nothing can be put in front of a command or after it.
+        lines = {line.strip() for line in run_text(jobs.get(name, {})).splitlines()}
+        found += [f"{name}: missing command {command}" for command in commands if command not in lines]
     for line in text.splitlines():
         if "pip install" in line and not ("--require-hashes" in line and "--only-binary :all:" in line):
             found.append(f"install without hashes or wheels only: {line.strip()}")
@@ -251,6 +252,7 @@ def test_workflow_keeps_every_rule():
         (" --ignore-noqa .", " ."),
         (" --ignore-noqa .", " --ignore-noqa . || true"),
         (".venv/bin/mypy --config-file mypy.ini", "echo skipped"),
+        (".venv/bin/mypy --config-file mypy.ini", "echo .venv/bin/mypy --config-file mypy.ini"),
         (" --no-ignores", ""),
         ("-m pytest -c pytest.ini", "-m pytest -c pytest.ini -k regex"),
         (' "$RUNNER_TEMP/junit.xml"\n', ' "$RUNNER_TEMP/junit.xml" || echo ignored\n'),

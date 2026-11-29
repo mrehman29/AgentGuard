@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ElementTree
 
 # Number of tests on the head that introduced or last changed this value. Raise it
 # when tests are added. Lowering it needs a reason that a reviewer accepts.
-FLOOR = 822
+FLOOR = 823
 
 # Docker tests that must be there, and the tests of the workflow itself.
 REQUIRED = (
