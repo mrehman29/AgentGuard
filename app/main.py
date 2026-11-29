@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -874,7 +874,7 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
         raise HTTPException(status_code=400, detail="Prompt is required.")
 
     try:
-        lease_id = await limits.run_limiter.aacquire(key)
+        lease_id = await limits.acquire_lease_cancellable(limits.run_limiter, key)
     except (sqlite3.Error, limits.LimitsStoreError) as exc:
         raise _unavailable(request, exc) from exc
     if lease_id is None:
@@ -885,6 +885,10 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
             headers={"Retry-After": "1"},
         )
 
+    ttl_sec = get_settings().run_lease_ttl_sec
+    heartbeat = asyncio.create_task(
+        limits.run_lease_heartbeat(limits.run_limiter, lease_id, ttl_sec)
+    )
     released = False
 
     async def release_once() -> None:
@@ -892,6 +896,10 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
         if released:
             return
         released = True
+        if not heartbeat.done():
+            heartbeat.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat
         try:
             await limits.run_limiter.arelease(lease_id)
         except Exception:

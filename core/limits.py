@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 import errno
 import fcntl
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ from uuid import uuid4
 
 from core import auth
 from core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -312,11 +315,89 @@ class RunConcurrencyLimiter:
                     db.execute("ROLLBACK")
                 raise
 
+    def renew_sync(
+        self,
+        lease_id: str,
+        ttl_sec: float | None = None,
+        *,
+        settings: Settings | None = None,
+    ) -> bool:
+        ttl = ttl_sec if ttl_sec is not None else (settings or get_settings()).run_lease_ttl_sec
+        expires_at = self._clock() + ttl
+        with _database(self._db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = db.execute(
+                    "UPDATE active_runs SET expires_at = ? WHERE lease_id = ?",
+                    (expires_at, lease_id),
+                )
+                db.execute("COMMIT")
+                return cur.rowcount > 0
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
     async def aacquire(self, key: str, *, settings: Settings | None = None) -> str | None:
         return await _run(partial(self.acquire_sync, key, settings=settings))
 
     async def arelease(self, lease_id: str) -> None:
         await _run(self.release_sync, lease_id)
+
+    async def arenew(
+        self,
+        lease_id: str,
+        ttl_sec: float | None = None,
+        *,
+        settings: Settings | None = None,
+    ) -> bool:
+        return await _run(partial(self.renew_sync, lease_id, ttl_sec, settings=settings))
+
+
+async def acquire_lease_cancellable(
+    limiter: RunConcurrencyLimiter,
+    key: str,
+    *,
+    settings: Settings | None = None,
+) -> str | None:
+    """Acquire a run lease without leaking it if cancelled while waiting on the executor."""
+    task = asyncio.create_task(limiter.aacquire(key, settings=settings))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            lease_id = await task
+        except BaseException:
+            lease_id = None
+        if lease_id is not None:
+            try:
+                await asyncio.shield(limiter.arelease(lease_id))
+            except Exception:
+                logger.exception("Failed to release cancelled run lease %s", lease_id)
+        raise
+
+
+def lease_heartbeat_interval(ttl_sec: float) -> float:
+    """Renewal cadence for an active run lease."""
+    return max(0.05, min(30.0, ttl_sec / 3.0))
+
+
+async def run_lease_heartbeat(
+    limiter: RunConcurrencyLimiter,
+    lease_id: str,
+    ttl_sec: float,
+) -> None:
+    """Periodically renew an active run lease until cancelled or the row is gone."""
+    interval = lease_heartbeat_interval(ttl_sec)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if not await limiter.arenew(lease_id, ttl_sec):
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Failed to renew run lease %s", lease_id)
 
 
 class SandboxSlotPool:

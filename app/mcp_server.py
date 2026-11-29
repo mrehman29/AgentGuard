@@ -4,6 +4,7 @@ Exposes FastMCP tools for policy checking, sandboxed execution, and budget statu
 """
 
 import asyncio
+from contextlib import suppress
 import json
 import logging
 import re
@@ -18,7 +19,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from core import audit, auth, budget_store, guard_core, limits
 from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
-from core.config import ConfigError
+from core.config import ConfigError, get_settings
 from core.schemas import GuardEvaluation, error_block
 
 logger = logging.getLogger(__name__)
@@ -321,7 +322,7 @@ async def guard_execute_sandbox(
 
     key = limits.client_key(principal)
     try:
-        lease_id = await limits.run_limiter.aacquire(key)
+        lease_id = await limits.acquire_lease_cancellable(limits.run_limiter, key)
     except (sqlite3.Error, limits.LimitsStoreError):
         logger.exception("MCP guard_execute_sandbox limits store unavailable")
         return _reply(error_block("Guard error. Failing closed."), request_id)
@@ -332,6 +333,10 @@ async def guard_execute_sandbox(
         )
         return _reply(error_block("Too many concurrent runs for this client."), request_id)
 
+    ttl_sec = get_settings().run_lease_ttl_sec
+    heartbeat = asyncio.create_task(
+        limits.run_lease_heartbeat(limits.run_limiter, lease_id, ttl_sec)
+    )
     try:
         result = await execute_guarded(
             intent="MCP sandbox execution",
@@ -348,6 +353,10 @@ async def guard_execute_sandbox(
         logger.exception("MCP guard_execute_sandbox failed")
         return _reply(error_block("Guard error. Failing closed."), request_id)
     finally:
+        if not heartbeat.done():
+            heartbeat.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat
         try:
             await asyncio.shield(limits.run_limiter.arelease(lease_id))
         except Exception:
