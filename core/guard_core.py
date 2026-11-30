@@ -21,6 +21,7 @@ from core.schemas import (
     MAX_CODE_CHARS,
     BudgetStatus,
     CommitCancelled,
+    CommitResult,
     Decision,
     GuardEvaluation,
     OwaspTag,
@@ -383,24 +384,22 @@ async def _attempt_classify(
     start: float,
     prior_cost: float,
     prior_estimated: bool,
-) -> tuple[GuardEvaluation | None, ModelError | None, float, bool]:
-    """Run one budgeted classifier attempt."""
+) -> tuple[GuardEvaluation | None, ModelError | None, CommitResult | None]:
+    """Run one budgeted classifier attempt. Returns what it was charged last, if anything."""
     reservation = None
-    attempt_cost = 0.0
-    attempt_estimated = False
+    charge: CommitResult | None = None
+
+    def spent() -> tuple[float, bool]:
+        if charge is None:
+            return prior_cost, prior_estimated
+        return prior_cost + charge.cost_gbp, prior_estimated or charge.estimated
 
     def fail(reason: str) -> GuardEvaluation:
-        return error_block(
-            reason,
-            list(passed),
-            _elapsed_ms(start),
-            prior_cost + attempt_cost,
-            prior_estimated or attempt_estimated,
-        )
+        return error_block(reason, list(passed), _elapsed_ms(start), *spent())
 
     try:
         if not model.api_key and not model.no_api_key:
-            return fail("Guard error: no model API key is configured."), None, 0.0, False
+            return fail("Guard error: no model API key is configured."), None, None
         provider = get_provider(model)
         input_tokens = provider.classify_input_bound(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
         estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
@@ -415,8 +414,7 @@ async def _attempt_classify(
                     found.message, [Stage.REGEX], start, prior_cost, prior_estimated
                 ),
                 None,
-                0.0,
-                False,
+                None,
             )
         reservation = found
         if on_event is not None:
@@ -437,51 +435,48 @@ async def _attempt_classify(
                 reserved_gbp=estimate, rates=rates,
             )
         except metering.SettlementFailed as exc:
-            attempt_cost, attempt_estimated = exc.result.cost_gbp, True
+            charge = exc.result  # always an estimate
             return (
                 fail("Guard error: the cost of the call could not be recorded."),
                 None,
-                attempt_cost,
-                attempt_estimated,
+                charge,
             )
-        if settled.charge is not None:
-            attempt_cost = settled.charge.cost_gbp
-            attempt_estimated = settled.charge.estimated
+        charge = settled.charge
         if settled.error is not None:
             if isinstance(settled.error, ModelError) and settled.error.code in (429, 503):
                 logger.warning("classifier failed: %s", settled.error)
-                return None, settled.error, attempt_cost, attempt_estimated
+                return None, settled.error, charge
             raise settled.error
         reply = settled.reply
         verdict = _parse_verdict(reply)
         verdict_passed = list(passed)
         if verdict.decision is Decision.ALLOW:
             verdict_passed.append(Stage.OWASP_LLM)
+        total, total_estimated = spent()
         return (
             GuardEvaluation(
                 **verdict.model_dump(),
                 stage=Stage.OWASP_LLM,
                 latency_ms=_elapsed_ms(start),
                 gates_passed=verdict_passed,
-                cost_gbp=prior_cost + attempt_cost,
-                cost_estimated=prior_estimated or attempt_estimated,
+                cost_gbp=total,
+                cost_estimated=total_estimated,
             ),
             None,
-            attempt_cost,
-            attempt_estimated,
+            charge,
         )
     except TimeoutError:
         logger.warning("classifier timed out")
-        return fail(_classify_failure_reason(TimeoutError())), None, attempt_cost, attempt_estimated
+        return fail(_classify_failure_reason(TimeoutError())), None, charge
     except ModelError as exc:
         logger.warning("classifier failed: %s", exc)
-        return fail(_classify_failure_reason(exc)), None, attempt_cost, attempt_estimated
+        return fail(_classify_failure_reason(exc)), None, charge
     except CommitCancelled:
         raise
     except Exception as exc:
         # The type only: messages can echo arguments or request details.
         logger.warning("classifier failed: %s", type(exc).__name__)
-        return fail(_classify_failure_reason(exc)), None, attempt_cost, attempt_estimated
+        return fail(_classify_failure_reason(exc)), None, charge
     finally:
         # Only for a call that never reached the provider.
         if reservation is not None:
@@ -505,6 +500,19 @@ async def _classify(
     passed = [Stage.BUDGET, Stage.REGEX]
     cost = 0.0
     estimated = False
+    last_charge: CommitResult | None = None
+
+    def add(charge: CommitResult | None) -> None:
+        nonlocal cost, estimated, last_charge
+        if charge is not None:
+            cost += charge.cost_gbp
+            estimated = estimated or charge.estimated
+            last_charge = charge
+
+    def cancelled_with(latest: CommitResult, exc: asyncio.CancelledError) -> CommitCancelled:
+        """The cancellation, carrying what every attempt cost. cost includes latest."""
+        result = latest.model_copy(update={"cost_gbp": cost, "estimated": estimated})
+        return CommitCancelled(result, *exc.args)
 
     def fail(reason: str) -> GuardEvaluation:
         return error_block(reason, list(passed), _elapsed_ms(start), cost, estimated)
@@ -516,7 +524,7 @@ async def _classify(
 
         last_error: ModelError | None = None
         for attempt in range(1 + settings.model_max_retries):
-            result, retryable_error, delta_cost, delta_est = await _attempt_classify(
+            result, retryable_error, charge = await _attempt_classify(
                 settings.classifier,
                 payload,
                 session_id,
@@ -529,8 +537,7 @@ async def _classify(
                 cost,
                 estimated,
             )
-            cost += delta_cost
-            estimated = estimated or delta_est
+            add(charge)
             if result is not None:
                 return result
             last_error = retryable_error
@@ -539,7 +546,7 @@ async def _classify(
 
         if last_error is not None and settings.classifier_fallback is not None:
             fb = settings.classifier_fallback
-            result, fb_error, delta_cost, delta_est = await _attempt_classify(
+            result, fb_error, charge = await _attempt_classify(
                 fb,
                 payload,
                 session_id,
@@ -552,8 +559,7 @@ async def _classify(
                 cost,
                 estimated,
             )
-            cost += delta_cost
-            estimated = estimated or delta_est
+            add(charge)
             if result is not None:
                 return result
             if fb_error is not None:
@@ -562,8 +568,13 @@ async def _classify(
         if last_error is None:
             return fail("Guard error: classifier failed (unknown).")
         return fail(_classify_failure_reason(last_error))
-    except CommitCancelled:
-        raise
+    except CommitCancelled as exc:
+        add(exc.result)
+        raise cancelled_with(exc.result, exc) from exc
+    except asyncio.CancelledError as exc:  # in a backoff, or before a later attempt's call
+        if last_charge is None:
+            raise
+        raise cancelled_with(last_charge, exc) from exc
     except Exception as exc:
         logger.warning("classifier failed: %s", type(exc).__name__)
         return fail(_classify_failure_reason(exc))

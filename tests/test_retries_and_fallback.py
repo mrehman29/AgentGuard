@@ -7,13 +7,18 @@ import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
-from app import agent_loop, mcp_server, mcp_stdio
+from app import agent_loop, mcp_server
 from app.main import app
-from core import budget_store, guard_core, providers
+from core import budget_store, guard_core, pipeline, providers
 from core.config import ConfigError, get_settings, token_cost_gbp
-from core.providers import ModelError, ModelReply, openai as openai_provider, transport
+from core.providers import (
+    ModelError,
+    ModelReply,
+    gemini as gemini_provider,
+    openai as openai_provider,
+)
 from core.providers.base import ModelProvider
-from core.schemas import Decision, OwaspTag, OwaspVerdict, Stage, TokenUsage
+from core.schemas import CommitCancelled, Decision, OwaspTag, OwaspVerdict, Stage, TokenUsage
 from core.storage import AuditQuery
 
 USAGE = TokenUsage(prompt_tokens=20, candidates_tokens=10)
@@ -138,6 +143,63 @@ async def test_classifier_stops_retrying_when_budget_exhausted(monkeypatch):
     assert ev.cost_estimated is True
     status = await budget_store.get_tracker().acheck_budget("r-cap")
     assert ev.cost_gbp == pytest.approx(status.spent_gbp)
+
+
+async def _run_screened(session_id):
+    await guard_core.evaluate_action("read_file", {"path": "README.md"}, session_id=session_id)
+
+
+async def _run_pipeline(session_id):
+    await pipeline.execute_guarded("Add.", "execute_python", {"code": "print(1)"}, session_id)
+
+
+@pytest.mark.parametrize("run", [_run_screened, _run_pipeline])
+@pytest.mark.parametrize("where", ["backoff", "second attempt"])
+@pytest.mark.asyncio
+async def test_cancellation_after_a_billable_503_records_every_attempts_cost(
+    monkeypatch, run, where
+):
+    waiting = asyncio.Event()
+    outcomes: list[Exception | ModelReply] = [
+        ModelError("HTTPStatus", 503, "UNAVAILABLE", billable=True)
+    ]
+
+    async def hang(*_):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    class _Provider(_StubProvider):
+        async def classify(self, system: str, payload: str, schema) -> ModelReply:
+            if not self._outcomes:
+                await hang()
+            return await super().classify(system, payload, schema)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(guard_core, "get_provider", lambda m: _Provider(m, outcomes, []))
+    monkeypatch.setattr(guard_core.asyncio, "sleep", hang if where == "backoff" else no_sleep)
+
+    task = asyncio.create_task(run("r-cancel"))
+    async with asyncio.timeout(10):
+        await waiting.wait()
+        task.cancel("stop")
+        with pytest.raises(CommitCancelled) as caught:
+            await task
+    assert caught.value.args == ("stop",)
+
+    settings = get_settings()
+    model = settings.classifier
+    attempt = token_cost_gbp(settings.rates_for(model), 100, model.max_output_tokens)
+    expected = attempt * (1 if where == "backoff" else 2)
+    tracker = budget_store.get_tracker()
+    status = await tracker.acheck_budget("r-cancel")
+    assert status.spent_gbp == pytest.approx(expected) and status.reserved_gbp == 0
+    page = await tracker.aaudit_page(AuditQuery(), limit=10)
+    assert len(page.rows) == 1
+    assert page.rows[0]["cost_gbp"] == pytest.approx(status.spent_gbp)
+    assert page.rows[0]["estimated"]
+    assert caught.value.result.cost_gbp == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(
@@ -346,32 +408,23 @@ async def test_client_reuse_and_clean_shutdown(monkeypatch):
 
 def test_lifespan_shutdown_closes_cached_clients():
     openai_provider._clients.clear()
+    gemini_provider._clients.clear()
+
+    async def make_clients():
+        openai_client = openai_provider._client("key-111", "http://127.0.0.1:11434/v1")
+        gemini_client = gemini_provider._client("key-111", "")
+        return [openai_client, *gemini_provider._http_clients[gemini_client]], gemini_client
+
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert client.get("/health").status_code == 200
-        # Simulate a cached client on the lifespan loop
-        loop = asyncio.new_event_loop()
-        try:
-            pass
-        finally:
-            loop.close()
+        # On the loop of the lifespan, as a request would.
+        http_clients, gemini_client = client.portal.call(make_clients)
+        # The HTTP clients that the SDK really uses.
+        api = gemini_client._api_client
+        assert http_clients[1:] == [api._async_httpx_client, api._httpx_client]
+        assert [http.is_closed for http in http_clients] == [False] * 3
+        assert len(openai_provider._clients) == len(gemini_provider._clients) == 1
 
-    # Verify aclose_cache closes clients belonging to the running loop
-    async def check_stdio_shutdown(monkeypatch_obj=None):
-        called = False
-
-        class _FakeStdioCtx:
-            async def __aenter__(self):
-                return (None, None)
-
-            async def __aexit__(self, *args):
-                return False
-
-        async def fake_run(*args, **kwargs):
-            nonlocal called
-            openai_provider._client("key-111", "http://127.0.0.1:11434/v1")
-            called = True
-
-        return called
-
-    assert callable(transport.aclose_cache)
-    assert callable(mcp_stdio.arun_stdio)
+    assert [http.is_closed for http in http_clients] == [True] * 3
+    assert openai_provider._clients == {} and gemini_provider._clients == {}
+    assert gemini_client not in gemini_provider._http_clients
