@@ -194,13 +194,13 @@ def _same_origin(origin: str, scheme: str, host: str) -> bool:
         return False
 
 
-def _origin_matches_configured(origin: str, allowed_origins: tuple[str, ...]) -> bool:
-    """Does origin match an explicitly configured ALLOWED_ORIGINS entry?"""
+def _matched_configured_origin(origin: str, allowed_origins: tuple[str, ...]) -> str | None:
+    """Return the normalized origin if it matches an explicit ALLOWED_ORIGINS entry."""
     try:
         sent = urlsplit(origin)
         _ = sent.port
     except ValueError:
-        return False
+        return None
     scheme = sent.scheme.lower()
     if (
         origin.lower() != f"{sent.scheme}://{sent.netloc}".lower()
@@ -208,14 +208,14 @@ def _origin_matches_configured(origin: str, allowed_origins: tuple[str, ...]) ->
         or scheme not in ("http", "https")
         or sent.hostname is None
     ):
-        return False
+        return None
     hostname = sent.hostname.lower()
     host_fmt = f"[{hostname}]" if ":" in hostname else hostname
     port = sent.port
     if port is not None and port == DEFAULT_PORTS.get(scheme):
         port = None
     normalized = f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
-    return normalized in allowed_origins
+    return normalized if normalized in allowed_origins else None
 
 
 class OriginMiddleware:
@@ -237,18 +237,28 @@ class OriginMiddleware:
                 origin = origins[0]
                 settings = get_settings()
                 same_origin = _same_origin(origin, scope.get("scheme", "http"), headers.get("host", ""))
-                explicit_ok = settings.origins_explicit and _origin_matches_configured(
-                    origin, settings.allowed_origins
+                matched = (
+                    _matched_configured_origin(origin, settings.allowed_origins)
+                    if settings.origins_explicit
+                    else None
                 )
+                explicit_ok = matched is not None
+                mcp_origin = matched if matched is not None else origin
                 allowed = (
                     len(origins) == 1
                     and (same_origin or explicit_ok)
-                    and (not mcp_path or allows_origin(origin))
+                    and (not mcp_path or allows_origin(mcp_origin))
                 )
                 if not allowed:
                     auth.log_refusal(scope, 403, "foreign origin")
                     response = Response("Forbidden: invalid origin header", status_code=403)
                     return await response(scope, receive, send)
+                if mcp_path and matched is not None and matched != origin:
+                    new_headers = [
+                        (b"origin", matched.encode("latin-1")) if k.lower() == b"origin" else (k, v)
+                        for k, v in scope.get("headers", [])
+                    ]
+                    scope = {**scope, "headers": new_headers}
         await self.app(scope, receive, send)
 
 

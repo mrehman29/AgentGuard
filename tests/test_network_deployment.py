@@ -558,4 +558,14 @@ def test_allowed_origins_normalizes_default_ports(monkeypatch: pytest.MonkeyPatc
             },
         )
         assert r_mcp.status_code == 200
+        r_mcp_port = client.post(
+            "/mcp",
+            json=MCP_INIT_BODY,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Origin": "https://GUARD.EXAMPLE.COM:443",
+                "Accept": MCP_ACCEPT,
+            },
+        )
+        assert r_mcp_port.status_code == 200
 
