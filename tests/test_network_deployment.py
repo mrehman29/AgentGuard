@@ -521,6 +521,16 @@ def test_explicit_default_port_accepts_omitted_port_for_scheme(
     with TestClient(app, base_url="https://guard.example.com") as https_client:
         r_ok = https_client.get("/health", headers={"Authorization": f"Bearer {secret}"})
         assert r_ok.status_code == 200
+        r_mcp = https_client.post(
+            "/mcp",
+            json=MCP_INIT_BODY,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Origin": "https://guard.example.com",
+                "Accept": MCP_ACCEPT,
+            },
+        )
+        assert r_mcp.status_code == 200
         r_bad_port = https_client.get(
             "/health",
             headers={"Host": "guard.example.com:8443", "Authorization": f"Bearer {secret}"},

@@ -326,7 +326,10 @@ class McpHostMiddleware:
         if (
             scope["type"] == "http"
             and auth.is_mcp_path(get_route_path(scope))
-            and not allows_host(Headers(scope=scope).get("host", ""))
+            and not allows_host(
+                Headers(scope=scope).get("host", ""),
+                scheme=scope.get("scheme", "http"),
+            )
         ):
             auth.log_refusal(scope, 421, "host not allowed for MCP")
             response = Response("Invalid Host header", status_code=421)
