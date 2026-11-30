@@ -72,6 +72,8 @@
       <span id="view-allowance" class="view-allowance" hidden></span>
       <button id="btn-retry-list" class="btn btn-secondary btn-small" type="button" hidden>Retry list</button>
       <button id="btn-reset-client" class="btn btn-secondary btn-small" type="button" disabled>Reset client…</button>
+      <button id="btn-model-settings" class="btn btn-secondary btn-small" type="button"
+              aria-haspopup="dialog" aria-expanded="false" aria-controls="model-settings-dialog">Model settings…</button>
       <div id="allowance-meter" class="allowance-meter unknown" role="meter" aria-label="Allowance left"
            aria-valuemin="0" aria-valuemax="0" aria-valuetext="—"><div></div></div>
       <button id="btn-signout" class="btn btn-secondary btn-small" type="button">Sign out</button>
@@ -221,6 +223,99 @@
         <button id="btn-reset-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
         <button id="btn-reset-confirm" class="btn btn-primary btn-small" type="button">Reset client</button>
       </div>
+    </div>
+  </div>
+
+  <div id="model-settings-dialog" class="scrim" hidden>
+    <div class="dialog dialog-wide ms-dialog" role="dialog" aria-modal="true" aria-labelledby="ms-title">
+      <h2 id="ms-title">Model settings</h2>
+      <p id="ms-status" class="ms-status" role="status" hidden></p>
+
+      <section class="ms-section" aria-label="Active role assignments">
+        <h3 class="caps">Active roles</h3>
+        <div class="ms-roles">
+          <label class="ms-field">
+            <span>Classifier</span>
+            <select id="ms-classifier-select"></select>
+          </label>
+          <label class="ms-field">
+            <span>Agent</span>
+            <select id="ms-agent-select"></select>
+          </label>
+          <button id="btn-ms-save-roles" class="btn btn-primary btn-small" type="button">Save roles</button>
+        </div>
+      </section>
+
+      <section class="ms-section" aria-label="Saved provider profiles">
+        <div class="ms-section-head">
+          <h3 class="caps">Provider profiles</h3>
+          <button id="btn-ms-new" class="btn btn-secondary btn-small" type="button">New profile</button>
+        </div>
+        <ul id="ms-profile-list" class="ms-profile-list"></ul>
+      </section>
+
+      <form id="ms-form" class="ms-form" novalidate>
+        <h3 id="ms-form-title" class="caps">Add provider profile</h3>
+        <div class="ms-grid">
+          <label class="ms-field">
+            <span>Name</span>
+            <input id="ms-name" type="text" maxlength="64" autocomplete="off" placeholder="Hosted OpenAI">
+          </label>
+          <label class="ms-field">
+            <span>Type</span>
+            <select id="ms-provider">
+              <option value="gemini">gemini</option>
+              <option value="openai">openai</option>
+            </select>
+          </label>
+          <label class="ms-field ms-span-2">
+            <span>Base URL</span>
+            <input id="ms-base-url" type="text" maxlength="512" autocomplete="off"
+                   placeholder="https://api.openai.com/v1 (optional for gemini)">
+          </label>
+          <label class="ms-field">
+            <span>Model</span>
+            <input id="ms-model" type="text" maxlength="128" autocomplete="off" placeholder="gpt-4o-mini">
+          </label>
+          <label class="ms-field">
+            <span>API key (write-only)</span>
+            <input id="ms-api-key" type="password" maxlength="512" autocomplete="off"
+                   autocapitalize="off" spellcheck="false" placeholder="Enter API key">
+          </label>
+          <label class="ms-field">
+            <span>Input USD / 1M</span>
+            <input id="ms-in-cost" type="number" step="any" min="0" value="0.30">
+          </label>
+          <label class="ms-field">
+            <span>Output USD / 1M</span>
+            <input id="ms-out-cost" type="number" step="any" min="0" value="2.50">
+          </label>
+          <label class="ms-field">
+            <span>Timeout (sec)</span>
+            <input id="ms-timeout" type="number" step="any" min="1" max="3600" value="30">
+          </label>
+          <label class="ms-field">
+            <span>Max output tokens</span>
+            <input id="ms-max-tokens" type="number" step="1" min="1" value="1024">
+          </label>
+        </div>
+        <div class="ms-checks">
+          <label class="ms-check">
+            <input id="ms-no-key" type="checkbox">
+            <span>No API key (loopback only)</span>
+          </label>
+          <label class="ms-check">
+            <input id="ms-free" type="checkbox">
+            <span>Free model (zero rates, loopback only)</span>
+          </label>
+        </div>
+        <p id="ms-key-note" class="ms-note" hidden></p>
+        <div class="dialog-actions">
+          <button id="btn-ms-close" class="btn btn-secondary btn-small" type="button">Close</button>
+          <button id="btn-ms-test" class="btn btn-secondary btn-small" type="button">Test connection</button>
+          <button id="btn-ms-save" class="btn btn-primary btn-small" type="button">Save profile</button>
+        </div>
+      </form>
     </div>
   </div>
   </template>

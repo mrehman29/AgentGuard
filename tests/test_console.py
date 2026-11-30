@@ -126,7 +126,7 @@ def page():
 def test_console_markup_exists_only_for_a_signed_in_caller(page):
     ids, _ = page
     for name in ("app", "idbar", "ledger-rows", "c1-code", "c3-stdout", "mcp-json", "mcp-dialog",
-                 "reset-dialog"):
+                 "reset-dialog", "btn-model-settings", "model-settings-dialog"):
         assert ids[name][2], f"{name} must be inside the console template"
     for name in ("signin", "signin-form", "key-input", "console-root"):
         assert not ids[name][2], name

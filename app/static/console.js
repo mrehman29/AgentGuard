@@ -1123,6 +1123,9 @@ function closeDialog() {
   open.element.hidden = true;
   $('app').inert = false;
   $('btn-show-config').setAttribute('aria-expanded', 'false');
+  $('btn-model-settings')?.setAttribute('aria-expanded', 'false');
+  const msKey = $('ms-api-key');
+  if (msKey) msKey.value = '';
   focusControl(open.origin);
 }
 
@@ -1236,6 +1239,192 @@ function showConfigDialog(origin) {
   openDialog($('mcp-dialog'), origin, $('btn-close-config'));
 }
 
+/* ---------- Model settings (#31) ---------- */
+
+let msState = null;
+let msEditingId = null;
+let msOrigEndpoint = null;
+
+function setMsStatus(text, ok) {
+  const el = $('ms-status');
+  if (!el) return;
+  el.textContent = text;
+  el.dataset.tone = ok ? 'ok' : 'bad';
+  el.hidden = !text;
+}
+
+function updateMsKeyNote() {
+  const note = $('ms-key-note');
+  const noKey = $('ms-no-key').checked;
+  const keyInput = $('ms-api-key');
+  keyInput.disabled = noKey;
+  if (noKey) keyInput.value = '';
+
+  const provider = $('ms-provider').value;
+  const baseUrl = $('ms-base-url').value.trim();
+  const changed = Boolean(
+    msEditingId && msOrigEndpoint
+    && (provider !== msOrigEndpoint.provider || baseUrl !== msOrigEndpoint.base_url),
+  );
+  if (changed && !noKey) {
+    note.textContent = 'Base URL or provider changed — re-enter API key to save or test.';
+    note.hidden = false;
+  } else {
+    note.textContent = '';
+    note.hidden = true;
+  }
+  keyInput.placeholder = msEditingId && !changed
+    ? 'Leave blank to keep stored key'
+    : 'Enter API key';
+}
+
+function fillMsForm(profile) {
+  msEditingId = profile ? profile.id : null;
+  msOrigEndpoint = profile ? { provider: profile.provider, base_url: profile.base_url } : null;
+  $('ms-form-title').textContent = profile ? `Edit profile · ${profile.name}` : 'Add provider profile';
+  $('ms-name').value = profile ? profile.name : '';
+  $('ms-provider').value = profile ? profile.provider : 'openai';
+  $('ms-base-url').value = profile ? profile.base_url : '';
+  $('ms-model').value = profile ? profile.model : '';
+  $('ms-api-key').value = '';
+  $('ms-no-key').checked = Boolean(profile?.no_api_key);
+  $('ms-free').checked = Boolean(profile?.free);
+  $('ms-in-cost').value = profile ? String(profile.input_cost_per_1m_usd) : '0.30';
+  $('ms-out-cost').value = profile ? String(profile.output_cost_per_1m_usd) : '2.50';
+  $('ms-timeout').value = profile ? String(profile.timeout_sec) : '30';
+  $('ms-max-tokens').value = profile ? String(profile.max_output_tokens) : '1024';
+  updateMsKeyNote();
+}
+
+function renderMsState(data) {
+  msState = data;
+  for (const [id, selected] of [
+    ['ms-classifier-select', data.classifier_provider_id],
+    ['ms-agent-select', data.agent_provider_id],
+  ]) {
+    const select = $(id);
+    const roleKey = id === 'ms-classifier-select' ? 'classifier' : 'agent';
+    const def = data.env_defaults?.[roleKey];
+    const defLabel = def ? `Default (.env · ${def.provider}/${def.model})` : 'Default (.env)';
+    const opts = [el('option', { value: '' }, defLabel)];
+    for (const p of data.providers) {
+      opts.push(el('option', { value: p.id }, `${p.name} (${p.provider}/${p.model})`));
+    }
+    select.replaceChildren(...opts);
+    select.value = selected || '';
+  }
+
+  const list = $('ms-profile-list');
+  if (!data.providers.length) {
+    list.replaceChildren(el('li', { className: 'ms-empty' }, 'No custom provider profiles yet.'));
+    return;
+  }
+  list.replaceChildren(...data.providers.map((p) => {
+    const keyBadge = p.no_api_key
+      ? 'No key (loopback)'
+      : (p.api_key_set ? 'Key: set' : 'Key: not set');
+    const meta = `${p.provider}/${p.model} · ${p.base_url || 'default endpoint'} · ${keyBadge}`;
+    const editBtn = el('button', { className: 'btn btn-secondary btn-small', type: 'button' }, 'Edit');
+    editBtn.addEventListener('click', () => {
+      setMsStatus('', true);
+      fillMsForm(p);
+    });
+    const delBtn = el('button', { className: 'btn btn-secondary btn-small', type: 'button' }, 'Delete');
+    delBtn.addEventListener('click', () => deleteMsProfile(p.id));
+    return el(
+      'li',
+      { className: 'ms-profile-item' },
+      el('div', { className: 'ms-profile-info' },
+        el('strong', null, p.name),
+        el('span', { className: 'ms-profile-meta' }, meta)),
+      el('div', { className: 'ms-profile-actions' }, editBtn, delBtn),
+    );
+  }));
+}
+
+function readMsFormPayload() {
+  return {
+    name: $('ms-name').value.trim(),
+    provider: $('ms-provider').value,
+    base_url: $('ms-base-url').value.trim(),
+    model: $('ms-model').value.trim(),
+    api_key: $('ms-no-key').checked ? '' : $('ms-api-key').value,
+    no_api_key: $('ms-no-key').checked,
+    free: $('ms-free').checked,
+    input_cost_per_1m_usd: Number($('ms-in-cost').value || 0),
+    output_cost_per_1m_usd: Number($('ms-out-cost').value || 0),
+    timeout_sec: Number($('ms-timeout').value || 30),
+    max_output_tokens: Number($('ms-max-tokens').value || 1024),
+  };
+}
+
+async function openModelSettingsDialog() {
+  if (!View.isPrivileged(state.viewer)) return;
+  setMsStatus('Loading model settings…', true);
+  fillMsForm(null);
+  $('btn-model-settings').setAttribute('aria-expanded', 'true');
+  openDialog($('model-settings-dialog'), $('btn-model-settings'), $('btn-ms-close'));
+  try {
+    const data = await getJson('/api/model-settings');
+    renderMsState(data);
+    setMsStatus('', true);
+  } catch (error) {
+    setMsStatus(error.message || 'Failed to load model settings.', false);
+  }
+}
+
+async function saveMsRoles() {
+  try {
+    const data = await request('PUT', '/api/model-settings/roles', {
+      classifier_provider_id: $('ms-classifier-select').value || null,
+      agent_provider_id: $('ms-agent-select').value || null,
+    });
+    renderMsState(data);
+    setMsStatus('Role assignments saved and active.', true);
+  } catch (error) {
+    setMsStatus(error.message || 'Could not save role assignments.', false);
+  }
+}
+
+async function saveMsProfile() {
+  const payload = readMsFormPayload();
+  const editing = msEditingId;
+  try {
+    const data = editing
+      ? await request('PUT', `/api/model-settings/providers/${encodeURIComponent(editing)}`, payload)
+      : await request('POST', '/api/model-settings/providers', payload);
+    $('ms-api-key').value = '';
+    renderMsState(data);
+    fillMsForm(null);
+    setMsStatus(editing ? 'Provider profile updated.' : 'Provider profile created.', true);
+  } catch (error) {
+    setMsStatus(error.message || 'Could not save provider profile.', false);
+  }
+}
+
+async function deleteMsProfile(id) {
+  try {
+    const data = await request('DELETE', `/api/model-settings/providers/${encodeURIComponent(id)}`);
+    if (msEditingId === id) fillMsForm(null);
+    renderMsState(data);
+    setMsStatus('Provider profile deleted.', true);
+  } catch (error) {
+    setMsStatus(error.message || 'Could not delete provider profile.', false);
+  }
+}
+
+async function testMsConnection() {
+  const payload = readMsFormPayload();
+  if (msEditingId) payload.provider_id = msEditingId;
+  setMsStatus('Testing connection…', true);
+  try {
+    const res = await request('POST', '/api/model-settings/test', payload);
+    setMsStatus(`${res.detail} (${res.latency_ms} ms)`, Boolean(res.ok));
+  } catch (error) {
+    setMsStatus(error.message || 'Connection test failed.', false);
+  }
+}
+
 async function copyConfig(button) {
   const mine = state;
   const stdio = button.id === 'btn-copy-stdio';
@@ -1297,13 +1486,39 @@ function bindConsole() {
     closeDialog();
     resetClient(name);
   });
+  $('btn-model-settings')?.addEventListener('click', openModelSettingsDialog);
+  $('btn-ms-close')?.addEventListener('click', closeDialog);
+  $('btn-ms-save-roles')?.addEventListener('click', saveMsRoles);
+  $('btn-ms-new')?.addEventListener('click', () => {
+    setMsStatus('', true);
+    fillMsForm(null);
+  });
+  $('btn-ms-save')?.addEventListener('click', saveMsProfile);
+  $('btn-ms-test')?.addEventListener('click', testMsConnection);
+  $('ms-provider')?.addEventListener('change', updateMsKeyNote);
+  $('ms-base-url')?.addEventListener('input', updateMsKeyNote);
+  $('ms-no-key')?.addEventListener('change', updateMsKeyNote);
+  $('ms-free')?.addEventListener('change', () => {
+    if ($('ms-free').checked) {
+      $('ms-in-cost').value = '0';
+      $('ms-out-cost').value = '0';
+    }
+  });
 }
 
 /* Controls a caller may not use are removed, not hidden. */
 function trimConsole(viewer) {
   const remove = (...ids) => ids.forEach((id) => $(id).remove());
   if (View.isClient(viewer)) {
-    remove('btn-reset', 'view-box', 'view-allowance', 'btn-retry-list', 'btn-reset-client');
+    remove(
+      'btn-reset',
+      'view-box',
+      'view-allowance',
+      'btn-retry-list',
+      'btn-reset-client',
+      'btn-model-settings',
+      'model-settings-dialog',
+    );
   } else {
     remove('allowance-meter');
   }
