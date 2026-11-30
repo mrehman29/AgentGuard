@@ -56,35 +56,18 @@ def _listed(value: str, allowed: list[str]) -> bool:
     )
 
 
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-
-
-def allows_host(host: str, scheme: str | None = None) -> bool:
+def allows_host(host: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
     settings = get_settings()
     sync_transport_security(settings)
-    allowed = list(settings.mcp_allowed_hosts)
-    if _listed(host, allowed):
-        return True
-    default_port = _DEFAULT_PORTS.get(scheme or "")
-    has_port = ":" in host and not (host.startswith("[") and host.endswith("]"))
-    if default_port is not None and host and not has_port:
-        if _listed(f"{host}:{default_port}", allowed):
-            if mcp.settings.transport_security is not None:
-                mcp.settings.transport_security.allowed_hosts.append(host)
-            _transport_security.allowed_hosts.append(host)
-            return True
-    return False
+    return _listed(host, list(settings.mcp_allowed_hosts))
 
 
 def allows_origin(origin: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
     settings = get_settings()
-    origins = list(settings.mcp_allowed_origins)
-    _transport_security.allowed_origins[:] = origins
-    if mcp.settings.transport_security is not None:
-        mcp.settings.transport_security.allowed_origins[:] = origins
-    return _listed(origin, origins)
+    sync_transport_security(settings)
+    return _listed(origin, list(settings.mcp_allowed_origins))
 
 
 class _WithholdSdkDetails(logging.Filter):

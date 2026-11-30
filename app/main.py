@@ -323,17 +323,23 @@ class McpHostMiddleware:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if (
-            scope["type"] == "http"
-            and auth.is_mcp_path(get_route_path(scope))
-            and not allows_host(
-                Headers(scope=scope).get("host", ""),
-                scheme=scope.get("scheme", "http"),
-            )
-        ):
-            auth.log_refusal(scope, 421, "host not allowed for MCP")
-            response = Response("Invalid Host header", status_code=421)
-            return await response(scope, receive, send)
+        if scope["type"] == "http" and auth.is_mcp_path(get_route_path(scope)):
+            host = Headers(scope=scope).get("host", "")
+            if not allows_host(host):
+                default_port = DEFAULT_PORTS.get(scope.get("scheme", "http"))
+                has_port = ":" in host and not (host.startswith("[") and host.endswith("]"))
+                canonical = f"{host}:{default_port}" if default_port is not None else ""
+                if not (host and not has_port and canonical and allows_host(canonical)):
+                    auth.log_refusal(scope, 421, "host not allowed for MCP")
+                    response = Response("Invalid Host header", status_code=421)
+                    return await response(scope, receive, send)
+                # Keep default-port expansion request-scoped for the MCP SDK without
+                # mutating shared TransportSecuritySettings across concurrent requests.
+                new_headers = [
+                    (b"host", canonical.encode("latin-1")) if k.lower() == b"host" else (k, v)
+                    for k, v in scope.get("headers", [])
+                ]
+                scope = {**scope, "headers": new_headers}
         await self.app(scope, receive, send)
 
 
