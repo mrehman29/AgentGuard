@@ -31,6 +31,30 @@ MAX_SESSION_HOURS = 720
 # What SQLite and the ledger keep beside a database, added to its name.
 SIDE_FILES = ("-wal", "-shm", "-journal", ".lock", ".prune.lock")
 
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "testserver", "*.localhost")
+DEFAULT_MCP_ALLOWED_HOSTS: tuple[str, ...] = (
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "localhost",
+    "localhost:*",
+    "testserver",
+    "testserver:*",
+)
+DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
+    "http://127.0.0.1",
+    "http://127.0.0.1:*",
+    "http://localhost",
+    "http://localhost:*",
+    "http://testserver",
+    "http://testserver:*",
+    "https://127.0.0.1",
+    "https://127.0.0.1:*",
+    "https://localhost",
+    "https://localhost:*",
+    "https://testserver",
+    "https://testserver:*",
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_NAMES = ("gemini", "openai")
 # Per role, for the openai provider only.
@@ -104,6 +128,12 @@ class Settings:
     sandbox_max_containers: int = 4
     sandbox_slot_wait_sec: float = 30.0
     max_request_body_bytes: int = 262_144
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
+    allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
+    mcp_allowed_hosts: tuple[str, ...] = DEFAULT_MCP_ALLOWED_HOSTS
+    mcp_allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
+    hosts_explicit: bool = False
+    origins_explicit: bool = False
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -124,6 +154,153 @@ def is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _is_loopback_host_entry(host: str) -> bool:
+    """True only for localhost, *.localhost, or a loopback IP (127.0.0.0/8, ::1)."""
+    h = host.strip("[]").lower()
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _format_host(hostname: str) -> str:
+    return f"[{hostname}]" if ":" in hostname else hostname
+
+
+def _parse_allowed_hosts(raw: str) -> tuple[tuple[str, ...], tuple[str, ...], list[tuple[str, int | None]]]:
+    """Parse explicit ALLOWED_HOSTS into web hosts, MCP hosts, and (hostname, port) pairs."""
+    tokens = [tok.strip() for tok in raw.split(",")]
+    if any(not tok for tok in tokens):
+        raise ConfigError("ALLOWED_HOSTS must not contain empty entries")
+
+    web_hosts: list[str] = []
+    mcp_hosts: list[str] = []
+    parsed: list[tuple[str, int | None]] = []
+    for tok in tokens:
+        if (
+            "://" in tok
+            or "/" in tok
+            or "?" in tok
+            or "#" in tok
+            or "@" in tok
+            or "\\" in tok
+            or "*" in tok
+            or any(c.isspace() for c in tok)
+            or not all("!" <= c <= "~" for c in tok)
+        ):
+            raise ConfigError(
+                "ALLOWED_HOSTS entries must be explicit hostnames or IPs (no wildcards, schemes, or paths)"
+            )
+        try:
+            parts = urlsplit(f"//{tok}")
+            port = parts.port
+        except ValueError:
+            raise ConfigError("ALLOWED_HOSTS contains an invalid host or port") from None
+        if (
+            not parts.hostname
+            or parts.path
+            or parts.query
+            or parts.fragment
+            or parts.username is not None
+            or parts.password is not None
+            or tok.endswith(":")
+            or (":" in tok and not tok.endswith("]") and port is None)
+            or (port is not None and not 1 <= port <= 65535)
+        ):
+            raise ConfigError("ALLOWED_HOSTS contains an invalid host or port")
+
+        hostname = parts.hostname.lower()
+        host_fmt = _format_host(hostname)
+        parsed.append((hostname, port))
+        if host_fmt not in web_hosts:
+            web_hosts.append(host_fmt)
+        if port is None:
+            for candidate in (host_fmt, f"{host_fmt}:*"):
+                if candidate not in mcp_hosts:
+                    mcp_hosts.append(candidate)
+        else:
+            candidate = f"{host_fmt}:{port}"
+            if candidate not in mcp_hosts:
+                mcp_hosts.append(candidate)
+
+    return tuple(web_hosts), tuple(mcp_hosts), parsed
+
+
+def _derive_origins_from_hosts(parsed_hosts: list[tuple[str, int | None]]) -> tuple[str, ...]:
+    """Auto-derive origins when ALLOWED_HOSTS is explicit and ALLOWED_ORIGINS is unset."""
+    derived: list[str] = []
+    for hostname, port in parsed_hosts:
+        host_fmt = _format_host(hostname)
+        schemes = ("https", "http") if _is_loopback_host_entry(hostname) else ("https",)
+        for scheme in schemes:
+            default_port = 80 if scheme == "http" else 443
+            candidates: tuple[str, ...]
+            if port is None:
+                candidates = (f"{scheme}://{host_fmt}", f"{scheme}://{host_fmt}:*")
+            elif port == default_port:
+                candidates = (f"{scheme}://{host_fmt}",)
+            else:
+                candidates = (f"{scheme}://{host_fmt}:{port}",)
+            for candidate in candidates:
+                if candidate not in derived:
+                    derived.append(candidate)
+    return tuple(derived)
+
+
+def _parse_allowed_origins(raw: str) -> tuple[tuple[str, ...], list[str]]:
+    """Parse explicit ALLOWED_ORIGINS into normalized origin strings and hostnames."""
+    tokens = [tok.strip() for tok in raw.split(",")]
+    if any(not tok for tok in tokens):
+        raise ConfigError("ALLOWED_ORIGINS must not contain empty entries")
+
+    origins: list[str] = []
+    hostnames: list[str] = []
+    for tok in tokens:
+        if (
+            "*" in tok
+            or "@" in tok
+            or "\\" in tok
+            or any(c.isspace() for c in tok)
+            or not all("!" <= c <= "~" for c in tok)
+        ):
+            raise ConfigError(
+                "ALLOWED_ORIGINS entries must be explicit http(s)://host[:port] origins without wildcards"
+            )
+        try:
+            parts = urlsplit(tok)
+            port = parts.port
+        except ValueError:
+            raise ConfigError("ALLOWED_ORIGINS contains an invalid origin URL") from None
+        scheme = parts.scheme.lower()
+        if (
+            scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.path
+            or parts.query
+            or parts.fragment
+            or parts.username is not None
+            or parts.password is not None
+            or tok.endswith(":")
+            or (port is not None and not 1 <= port <= 65535)
+        ):
+            raise ConfigError(
+                "ALLOWED_ORIGINS entries must be http(s)://host[:port] without paths, queries, or credentials"
+            )
+
+        hostname = parts.hostname.lower()
+        host_fmt = _format_host(hostname)
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        normalized = f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+        if normalized not in origins:
+            origins.append(normalized)
+        hostnames.append(hostname)
+
+    return tuple(origins), hostnames
 
 
 def _check_url(name: str, url: str) -> None:
@@ -437,6 +614,34 @@ def get_settings() -> Settings:
             f"CONSOLE_SESSION_HOURS must be from {MIN_SESSION_HOURS} to {MAX_SESSION_HOURS}"
         )
 
+    raw_hosts = _text("ALLOWED_HOSTS", "")
+    raw_origins = _text("ALLOWED_ORIGINS", "")
+    hosts_explicit = bool(raw_hosts)
+    origins_explicit = bool(raw_origins)
+
+    if hosts_explicit:
+        allowed_hosts, mcp_allowed_hosts, parsed_hosts = _parse_allowed_hosts(raw_hosts)
+        hostnames_to_check = [hostname for hostname, _ in parsed_hosts]
+    else:
+        allowed_hosts = DEFAULT_ALLOWED_HOSTS
+        mcp_allowed_hosts = DEFAULT_MCP_ALLOWED_HOSTS
+        parsed_hosts = []
+        hostnames_to_check = []
+
+    if origins_explicit:
+        allowed_origins, origin_hostnames = _parse_allowed_origins(raw_origins)
+        mcp_allowed_origins = allowed_origins
+        hostnames_to_check.extend(origin_hostnames)
+    elif hosts_explicit:
+        allowed_origins = _derive_origins_from_hosts(parsed_hosts)
+        mcp_allowed_origins = allowed_origins
+    else:
+        allowed_origins = DEFAULT_ALLOWED_ORIGINS
+        mcp_allowed_origins = DEFAULT_ALLOWED_ORIGINS
+
+    if auth_mode == "disabled" and any(not _is_loopback_host_entry(h) for h in hostnames_to_check):
+        raise ConfigError("Non-loopback ALLOWED_HOSTS/ALLOWED_ORIGINS require AUTH_MODE=required")
+
     def _cap(name: str, default: float) -> float:
         value = _number(name, default, allow_zero=True)
         if value <= MAX_AMOUNT_NANO / NANO_PER_GBP:
@@ -477,6 +682,12 @@ def get_settings() -> Settings:
         sandbox_max_containers=_number("SANDBOX_MAX_CONTAINERS", 4, int),
         sandbox_slot_wait_sec=_number("SANDBOX_SLOT_WAIT_SEC", 30.0),
         max_request_body_bytes=max_request_body_bytes,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+        mcp_allowed_hosts=mcp_allowed_hosts,
+        mcp_allowed_origins=mcp_allowed_origins,
+        hosts_explicit=hosts_explicit,
+        origins_explicit=origins_explicit,
     )
 
 

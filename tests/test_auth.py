@@ -2427,7 +2427,9 @@ def test_no_page_may_embed_the_console(web, keys):
         for headers in ({}, bearer(keys["root"])):
             response = web.get(path, headers=headers)
             assert response.status_code == 200 and "console-template" in response.text
-            assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+            csp = response.headers["content-security-policy"]
+            assert "frame-ancestors 'none'" in csp
+            assert "default-src 'self'" in csp
             assert response.headers["x-frame-options"] == "DENY"
 
 
