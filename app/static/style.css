@@ -852,3 +852,64 @@ ul { list-style: none; }
   .card-head { flex-wrap: wrap; }
   .metrics { flex-wrap: wrap; }
 }
+
+/* ---------- Model settings dialog (#31) ---------- */
+
+.ms-dialog {
+  max-height: 90vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--md);
+}
+.ms-status {
+  padding: var(--xs) var(--sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-code);
+  font-size: 14px;
+}
+.ms-status[data-tone="ok"] { border-color: var(--status-allow); color: var(--status-allow); }
+.ms-status[data-tone="bad"] { border-color: var(--status-block); color: var(--status-block); }
+.ms-section { display: flex; flex-direction: column; gap: var(--xs); }
+.ms-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sm); }
+.ms-roles { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sm); }
+.ms-roles .ms-field { flex: 1; min-width: 180px; }
+.ms-profile-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--xs);
+}
+.ms-profile-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sm);
+  padding: var(--xs) var(--sm);
+  background: var(--bg-code);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+}
+.ms-profile-info { display: flex; flex-direction: column; min-width: 0; }
+.ms-profile-meta { color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.ms-profile-actions { display: flex; gap: var(--xs); flex: none; }
+.ms-empty { color: var(--text-muted); font-size: 14px; }
+.ms-form { display: flex; flex-direction: column; gap: var(--sm); }
+.ms-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sm); }
+.ms-span-2 { grid-column: 1 / -1; }
+.ms-field { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.ms-field input,
+.ms-field select {
+  padding: 6px 10px;
+  background: var(--bg-code);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+.ms-checks { display: flex; flex-wrap: wrap; gap: var(--md); font-size: 14px; }
+.ms-check { display: flex; align-items: center; gap: 6px; }
+.ms-note { color: var(--status-flag); font-size: 14px; }

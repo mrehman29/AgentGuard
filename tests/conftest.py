@@ -92,3 +92,4 @@ def test_limits(monkeypatch, tmp_path):
     monkeypatch.setenv("RATE_LIMIT_RPM", "6000")
     monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "100")
     monkeypatch.setenv("LIMITS_DB_PATH", str(tmp_path / "limits.db"))
+    monkeypatch.setenv("MODEL_SETTINGS_PATH", str(tmp_path / "model_settings.json"))
