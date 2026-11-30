@@ -182,7 +182,7 @@ def _same_origin(origin: str, scheme: str, host: str) -> bool:
         default = DEFAULT_PORTS.get(scheme)
         return (
             # Exactly scheme://host[:port], which also refuses "null".
-            origin == f"{sent.scheme}://{sent.netloc}"
+            origin.lower() == f"{sent.scheme}://{sent.netloc}".lower()
             and "@" not in sent.netloc
             and sent.scheme == scheme
             and sent.hostname is not None
@@ -203,7 +203,7 @@ def _origin_matches_configured(origin: str, allowed_origins: tuple[str, ...]) ->
         return False
     scheme = sent.scheme.lower()
     if (
-        origin != f"{sent.scheme}://{sent.netloc}"
+        origin.lower() != f"{sent.scheme}://{sent.netloc}".lower()
         or "@" in sent.netloc
         or scheme not in ("http", "https")
         or sent.hostname is None
@@ -211,7 +211,10 @@ def _origin_matches_configured(origin: str, allowed_origins: tuple[str, ...]) ->
         return False
     hostname = sent.hostname.lower()
     host_fmt = f"[{hostname}]" if ":" in hostname else hostname
-    normalized = f"{scheme}://{host_fmt}:{sent.port}" if sent.port is not None else f"{scheme}://{host_fmt}"
+    port = sent.port
+    if port is not None and port == DEFAULT_PORTS.get(scheme):
+        port = None
+    normalized = f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
     return normalized in allowed_origins
 
 
@@ -277,12 +280,20 @@ class HostMiddleware:
 
         if explicit_hosts and scope["type"] == "http":
             host_header = Headers(scope=scope).get("host", "").lower()
-            if not (
-                host_header in mcp_hosts
+            default_port = DEFAULT_PORTS.get(scope.get("scheme", "http"))
+            has_port = ":" in host_header and not (
+                host_header.startswith("[") and host_header.endswith("]")
+            )
+            host_candidates = [host_header]
+            if not has_port and default_port is not None and host_header:
+                host_candidates.append(f"{host_header}:{default_port}")
+            if not any(
+                candidate in mcp_hosts
                 or any(
-                    entry.endswith(":*") and host_header.startswith(entry[:-1])
+                    entry.endswith(":*") and candidate.startswith(entry[:-1])
                     for entry in mcp_hosts
                 )
+                for candidate in host_candidates
             ):
                 auth.log_refusal(scope, 400, "host not allowed")
                 response = Response("Invalid host header", status_code=400)

@@ -237,9 +237,14 @@ def _derive_origins_from_hosts(parsed_hosts: list[tuple[str, int | None]]) -> tu
         host_fmt = _format_host(hostname)
         schemes = ("https", "http") if _is_loopback_host_entry(hostname) else ("https",)
         for scheme in schemes:
+            effective_port = (
+                None
+                if (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+                else port
+            )
             candidates: tuple[str, ...]
-            if port is not None:
-                candidates = (f"{scheme}://{host_fmt}:{port}",)
+            if effective_port is not None:
+                candidates = (f"{scheme}://{host_fmt}:{effective_port}",)
             else:
                 candidates = (f"{scheme}://{host_fmt}", f"{scheme}://{host_fmt}:*")
             for candidate in candidates:
@@ -290,6 +295,8 @@ def _parse_allowed_origins(raw: str) -> tuple[tuple[str, ...], list[str]]:
 
         hostname = parts.hostname.lower()
         host_fmt = _format_host(hostname)
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
         normalized = f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
         if normalized not in origins:
             origins.append(normalized)

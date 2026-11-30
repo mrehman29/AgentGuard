@@ -59,13 +59,13 @@ def _listed(value: str, allowed: list[str]) -> bool:
 def allows_host(host: str) -> bool:
     settings = get_settings()
     sync_transport_security(settings)
-    return _listed(host.lower(), list(settings.mcp_allowed_hosts))
+    return _listed(host, list(settings.mcp_allowed_hosts))
 
 
 def allows_origin(origin: str) -> bool:
     settings = get_settings()
     sync_transport_security(settings)
-    return _listed(origin.lower(), list(settings.mcp_allowed_origins))
+    return _listed(origin, list(settings.mcp_allowed_origins))
 
 
 class _WithholdSdkDetails(logging.Filter):

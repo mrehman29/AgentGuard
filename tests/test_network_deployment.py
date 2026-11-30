@@ -490,3 +490,62 @@ def test_security_headers_across_routes_and_errors(monkeypatch):
         r_ok = https_client.get("/health", headers={"Authorization": f"Bearer {secret}"})
         assert r_ok.status_code == 200
         _assert_security_headers(r_ok.headers, expect_hsts=True)
+
+
+def test_configured_ipv6_host_is_accepted_on_web_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("ALLOWED_HOSTS", "[2001:db8::1]")
+    secret = _create_admin_key()
+    with TestClient(app, base_url="https://[2001:db8::1]") as client:
+        r_health = client.get("/health", headers={"Authorization": f"Bearer {secret}"})
+        assert r_health.status_code == 200
+        r_mcp = client.post(
+            "/mcp",
+            json=MCP_INIT_BODY,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Origin": "https://[2001:db8::1]",
+                "Accept": MCP_ACCEPT,
+            },
+        )
+        assert r_mcp.status_code == 200
+        assert client.get("/health", headers={"Host": "[2001:db8::2]"}).status_code == 400
+
+
+def test_explicit_default_port_accepts_omitted_port_for_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("ALLOWED_HOSTS", "guard.example.com:443")
+    secret = _create_admin_key()
+    with TestClient(app, base_url="https://guard.example.com") as https_client:
+        r_ok = https_client.get("/health", headers={"Authorization": f"Bearer {secret}"})
+        assert r_ok.status_code == 200
+        r_bad_port = https_client.get(
+            "/health",
+            headers={"Host": "guard.example.com:8443", "Authorization": f"Bearer {secret}"},
+        )
+        assert r_bad_port.status_code == 400
+    with TestClient(app, base_url="http://guard.example.com") as http_client:
+        assert http_client.get("/health").status_code == 400
+
+
+def test_allowed_origins_normalizes_default_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTH_MODE", "required")
+    monkeypatch.setenv("ALLOWED_HOSTS", "guard.example.com")
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://guard.example.com:443")
+    settings = get_settings()
+    assert settings.allowed_origins == ("https://guard.example.com",)
+    secret = _create_admin_key()
+    with TestClient(app, base_url="https://guard.example.com") as client:
+        r_mcp = client.post(
+            "/mcp",
+            json=MCP_INIT_BODY,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Origin": "https://guard.example.com",
+                "Accept": MCP_ACCEPT,
+            },
+        )
+        assert r_mcp.status_code == 200
+
