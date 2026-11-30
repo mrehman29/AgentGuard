@@ -51,6 +51,18 @@ def _client(api_key: str, base_url: str) -> genai.Client:
     return transport.cached(_clients, api_key, url, lambda: _new_client(api_key, url))
 
 
+async def _close_gemini_client(client: genai.Client) -> None:
+    aio = getattr(client, "aio", None)
+    if aio is not None and hasattr(aio, "aclose"):
+        await aio.aclose()
+    if hasattr(client, "close"):
+        client.close()
+
+
+async def aclose_clients() -> None:
+    await transport.aclose_cache(_clients, _close_gemini_client)
+
+
 def _count(value: Any) -> int:
     if type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT:
         raise ModelError("InvalidUsage")
@@ -113,8 +125,10 @@ def _error(exc: Exception) -> ModelError:
     if isinstance(exc, errors.APIError):
         # The status of the response itself: the body's code is the server's text.
         status = getattr(exc.response, "status_code", None)
+        raw_code = exc.code
+        code = raw_code if isinstance(raw_code, int) else (status if isinstance(status, int) else None)
         return ModelError(
-            type(exc).__name__, exc.code, exc.status,
+            type(exc).__name__, code, exc.status,
             billable=transport.status_may_be_billed(status),
         )
     return ModelError(type(exc).__name__, billable=transport.may_be_billed(exc))

@@ -465,6 +465,16 @@ function setAllChips(chipState) {
   Object.keys(CHIP_NAMES).forEach((name) => setChip(name, chipState));
 }
 
+function guardHeadline(guard) {
+  if (guard.owasp_tag && guard.owasp_tag !== 'N/A') return guard.owasp_tag;
+  if (guard.stage === 'BUDGET') return 'Budget limit';
+  const reason = guard.reason ?? '';
+  if (/rate limited/i.test(reason)) return 'Rate limited';
+  if (/model unavailable/i.test(reason)) return 'Model unavailable';
+  if (/timed out/i.test(reason)) return 'Classifier timed out';
+  return 'Guard error';
+}
+
 function showGuard(guard, sandbox, sandboxPending, budget) {
   const decision = guard.decision;
   const latency = `${count(guard.latency_ms)} ms · ${guard.stage}`;
@@ -474,7 +484,7 @@ function showGuard(guard, sandbox, sandboxPending, budget) {
   const kind = decision === 'ALLOW' ? 'allow' : decision === 'FLAG' ? 'flag' : 'block';
   const refused = decision !== 'ALLOW' && guard.stage === 'BUDGET';
   const reason = refused ? View.refusalReason(guard.reason, budget) : guard.reason;
-  setVerdict(kind, decision, guard.owasp_tag, risk, reason);
+  setVerdict(kind, decision, guardHeadline(guard), risk, reason);
   state.refused = refused;
 
   const passed = guard.gates_passed ?? [];

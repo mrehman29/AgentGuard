@@ -45,6 +45,10 @@ def _client(api_key: str, base_url: str) -> httpx2.AsyncClient:
     )
 
 
+async def aclose_clients() -> None:
+    await transport.aclose_cache(_clients, lambda c: c.aclose())
+
+
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 

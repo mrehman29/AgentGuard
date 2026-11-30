@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.mcp_server import mcp
 from core import audit, auth, budget_store, limits
 from core.config import get_settings
+from core.providers import aclose_clients
 
 logger = logging.getLogger(__name__)
 
@@ -58,12 +59,15 @@ async def arun_stdio(
     """Run the MCP stdio server with a bounded stdin line reader."""
     settings = get_settings()
     bounded_stdin: Any = BoundedStdin(stdin_stream or sys.stdin.buffer, settings.max_request_body_bytes)
-    async with stdio_server(stdin=bounded_stdin, stdout=stdout) as (read_stream, write_stream):
-        await mcp._mcp_server.run(
-            read_stream,
-            write_stream,
-            mcp._mcp_server.create_initialization_options(),
-        )
+    try:
+        async with stdio_server(stdin=bounded_stdin, stdout=stdout) as (read_stream, write_stream):
+            await mcp._mcp_server.run(
+                read_stream,
+                write_stream,
+                mcp._mcp_server.create_initialization_options(),
+            )
+    finally:
+        await aclose_clients()
 
 
 if __name__ == "__main__":

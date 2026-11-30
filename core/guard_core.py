@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import time
 import unicodedata
 from collections.abc import Callable
@@ -345,42 +346,68 @@ async def _arecord(
     )
 
 
-async def _classify(
-    tool_name: str,
-    args: dict,
+def _retry_delay(backoff_sec: float, attempt: int) -> float:
+    jitter = 0.75 + 0.5 * (secrets.randbelow(1001) / 1000.0)
+    return min(backoff_sec * (2**attempt), 10.0) * jitter
+
+
+def _classify_failure_reason(exc: Exception) -> str:
+    if isinstance(exc, TimeoutError):
+        return "Guard error: the classifier timed out."
+    if isinstance(exc, ModelError):
+        if exc.code == 429:
+            return "Guard error: classifier rate limited (429)."
+        if exc.code == 503:
+            return "Guard error: classifier model unavailable (503)."
+        return f"Guard error: classifier failed ({exc.kind})."
+    return f"Guard error: classifier failed ({type(exc).__name__})."
+
+
+async def _attempt_classify(
+    model: Any,
+    payload: str,
     session_id: str,
+    rates: Any,
+    tracker: budget_store.SessionBudgetTracker,
     on_event: Callable[[str, Any], None] | None,
-    trace: DecisionTrace | None = None,
-) -> GuardEvaluation:
-    """Reserve cost, call the model, record actual usage."""
-    start = time.perf_counter()
-    passed = [Stage.BUDGET, Stage.REGEX]
+    trace: DecisionTrace | None,
+    passed: list[Stage],
+    start: float,
+    prior_cost: float,
+    prior_estimated: bool,
+) -> tuple[GuardEvaluation | None, ModelError | None, float, bool]:
+    """Run one budgeted classifier attempt."""
     reservation = None
-    tracker = None
-    cost = 0.0
-    estimated = False
+    attempt_cost = 0.0
+    attempt_estimated = False
 
     def fail(reason: str) -> GuardEvaluation:
-        return error_block(reason, list(passed), _elapsed_ms(start), cost, estimated)
+        return error_block(
+            reason,
+            list(passed),
+            _elapsed_ms(start),
+            prior_cost + attempt_cost,
+            prior_estimated or attempt_estimated,
+        )
 
     try:
-        settings = get_settings()
-        model = settings.classifier
         if not model.api_key and not model.no_api_key:
-            return fail("Guard error: no model API key is configured.")
-        rates = settings.rates_for(model)
-        payload = classifier_payload(tool_name, args)
+            return fail("Guard error: no model API key is configured."), None, 0.0, False
         provider = get_provider(model)
         input_tokens = provider.classify_input_bound(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
         estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
-        tracker = budget_store.get_tracker()
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * model.timeout_sec
         found = await tracker.atry_reserve(
             session_id, estimate, rates=rates, ttl_sec=ttl_sec,
             input_tokens=input_tokens, output_tokens=model.max_output_tokens,
         )
         if isinstance(found, budget_store.Refusal):
-            return _budget_block(found.message, [Stage.REGEX], start)
+            return (
+                _budget_block(found.message, [Stage.REGEX], start),
+                None,
+                0.0,
+                False,
+            )
         reservation = found
         if on_event is not None:
             on_event("budget_reserved", await tracker.acheck_budget(session_id))
@@ -400,47 +427,136 @@ async def _classify(
                 reserved_gbp=estimate, rates=rates,
             )
         except metering.SettlementFailed as exc:
-            cost, estimated = exc.result.cost_gbp, True
-            return fail("Guard error: the cost of the call could not be recorded.")
-        # Charged before its output is judged: bad output still costs.
+            attempt_cost, attempt_estimated = exc.result.cost_gbp, True
+            return (
+                fail("Guard error: the cost of the call could not be recorded."),
+                None,
+                attempt_cost,
+                attempt_estimated,
+            )
         if settled.charge is not None:
-            cost, estimated = settled.charge.cost_gbp, settled.charge.estimated
+            attempt_cost = settled.charge.cost_gbp
+            attempt_estimated = settled.charge.estimated
         if settled.error is not None:
+            if isinstance(settled.error, ModelError) and settled.error.code in (429, 503):
+                logger.warning("classifier failed: %s", settled.error)
+                return None, settled.error, attempt_cost, attempt_estimated
             raise settled.error
         reply = settled.reply
-
         verdict = _parse_verdict(reply)
+        verdict_passed = list(passed)
         if verdict.decision is Decision.ALLOW:
-            passed.append(Stage.OWASP_LLM)
-        return GuardEvaluation(
-            **verdict.model_dump(),
-            stage=Stage.OWASP_LLM,
-            latency_ms=_elapsed_ms(start),
-            gates_passed=passed,
-            cost_gbp=cost,
-            cost_estimated=estimated,
+            verdict_passed.append(Stage.OWASP_LLM)
+        return (
+            GuardEvaluation(
+                **verdict.model_dump(),
+                stage=Stage.OWASP_LLM,
+                latency_ms=_elapsed_ms(start),
+                gates_passed=verdict_passed,
+                cost_gbp=prior_cost + attempt_cost,
+                cost_estimated=prior_estimated or attempt_estimated,
+            ),
+            None,
+            attempt_cost,
+            attempt_estimated,
         )
     except TimeoutError:
         logger.warning("classifier timed out")
-        return fail("Guard error: the classifier timed out.")
+        return fail(_classify_failure_reason(TimeoutError())), None, attempt_cost, attempt_estimated
     except ModelError as exc:
         logger.warning("classifier failed: %s", exc)
-        return fail(f"Guard error: classifier failed ({exc.kind}).")
+        return fail(_classify_failure_reason(exc)), None, attempt_cost, attempt_estimated
     except CommitCancelled:
         raise
     except Exception as exc:
         # The type only: messages can echo arguments or request details.
         logger.warning("classifier failed: %s", type(exc).__name__)
-        return fail(f"Guard error: classifier failed ({type(exc).__name__}).")
+        return fail(_classify_failure_reason(exc)), None, attempt_cost, attempt_estimated
     finally:
         # Only for a call that never reached the provider.
-        if reservation is not None and tracker is not None:
+        if reservation is not None:
             try:
                 await tracker.arelease(reservation)
             except Exception:
                 logger.exception(
                     "could not release a reservation; it will count as estimated spend"
                 )
+
+
+async def _classify(
+    tool_name: str,
+    args: dict,
+    session_id: str,
+    on_event: Callable[[str, Any], None] | None,
+    trace: DecisionTrace | None = None,
+) -> GuardEvaluation:
+    """Reserve cost, call the model with bounded retries/fallback, record actual usage."""
+    start = time.perf_counter()
+    passed = [Stage.BUDGET, Stage.REGEX]
+    cost = 0.0
+    estimated = False
+
+    def fail(reason: str) -> GuardEvaluation:
+        return error_block(reason, list(passed), _elapsed_ms(start), cost, estimated)
+
+    try:
+        settings = get_settings()
+        payload = classifier_payload(tool_name, args)
+        tracker = budget_store.get_tracker()
+
+        last_error: ModelError | None = None
+        for attempt in range(1 + settings.model_max_retries):
+            result, retryable_error, delta_cost, delta_est = await _attempt_classify(
+                settings.classifier,
+                payload,
+                session_id,
+                settings.rates_for(settings.classifier),
+                tracker,
+                on_event,
+                trace,
+                passed,
+                start,
+                cost,
+                estimated,
+            )
+            cost += delta_cost
+            estimated = estimated or delta_est
+            if result is not None:
+                return result
+            last_error = retryable_error
+            if attempt < settings.model_max_retries:
+                await asyncio.sleep(_retry_delay(settings.model_retry_backoff_sec, attempt))
+
+        if last_error is not None and settings.classifier_fallback is not None:
+            fb = settings.classifier_fallback
+            result, fb_error, delta_cost, delta_est = await _attempt_classify(
+                fb,
+                payload,
+                session_id,
+                settings.rates_for(fb),
+                tracker,
+                on_event,
+                trace,
+                passed,
+                start,
+                cost,
+                estimated,
+            )
+            cost += delta_cost
+            estimated = estimated or delta_est
+            if result is not None:
+                return result
+            if fb_error is not None:
+                last_error = fb_error
+
+        if last_error is None:
+            return fail("Guard error: classifier failed (unknown).")
+        return fail(_classify_failure_reason(last_error))
+    except CommitCancelled:
+        raise
+    except Exception as exc:
+        logger.warning("classifier failed: %s", type(exc).__name__)
+        return fail(_classify_failure_reason(exc))
 
 
 async def evaluate_owasp_policy(tool_name: str, args: dict, session_id: str) -> GuardEvaluation:
