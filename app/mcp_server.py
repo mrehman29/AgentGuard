@@ -19,7 +19,13 @@ from mcp.server.transport_security import TransportSecuritySettings
 from core import audit, auth, budget_store, guard_core, limits
 from core.budget_store import only_dots, session_key
 from core.pipeline import execute_guarded
-from core.config import ConfigError, get_settings
+from core.config import (
+    DEFAULT_ALLOWED_ORIGINS,
+    DEFAULT_MCP_ALLOWED_HOSTS,
+    ConfigError,
+    Settings,
+    get_settings,
+)
 from core.schemas import GuardEvaluation, error_block
 
 logger = logging.getLogger(__name__)
@@ -27,29 +33,20 @@ logger = logging.getLogger(__name__)
 # DNS rebinding protection enabled with loopback allowed hosts & origins (C-02)
 _transport_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
-    allowed_hosts=[
-        "127.0.0.1",
-        "127.0.0.1:*",
-        "localhost",
-        "localhost:*",
-        "testserver",
-        "testserver:*",
-    ],
-    allowed_origins=[
-        "http://127.0.0.1",
-        "http://127.0.0.1:*",
-        "http://localhost",
-        "http://localhost:*",
-        "http://testserver",
-        "http://testserver:*",
-        "https://127.0.0.1",
-        "https://127.0.0.1:*",
-        "https://localhost",
-        "https://localhost:*",
-        "https://testserver",
-        "https://testserver:*",
-    ],
+    allowed_hosts=list(DEFAULT_MCP_ALLOWED_HOSTS),
+    allowed_origins=list(DEFAULT_ALLOWED_ORIGINS),
 )
+
+
+def sync_transport_security(settings: Settings) -> None:
+    """Keep both _transport_security and mcp.settings.transport_security in sync."""
+    hosts = list(settings.mcp_allowed_hosts)
+    origins = list(settings.mcp_allowed_origins)
+    _transport_security.allowed_hosts[:] = hosts
+    _transport_security.allowed_origins[:] = origins
+    if mcp.settings.transport_security is not None:
+        mcp.settings.transport_security.allowed_hosts[:] = hosts
+        mcp.settings.transport_security.allowed_origins[:] = origins
 
 
 def _listed(value: str, allowed: list[str]) -> bool:
@@ -60,11 +57,15 @@ def _listed(value: str, allowed: list[str]) -> bool:
 
 
 def allows_host(host: str) -> bool:
-    return _listed(host, _transport_security.allowed_hosts)
+    settings = get_settings()
+    sync_transport_security(settings)
+    return _listed(host.lower(), list(settings.mcp_allowed_hosts))
 
 
 def allows_origin(origin: str) -> bool:
-    return _listed(origin, _transport_security.allowed_origins)
+    settings = get_settings()
+    sync_transport_security(settings)
+    return _listed(origin.lower(), list(settings.mcp_allowed_origins))
 
 
 class _WithholdSdkDetails(logging.Filter):

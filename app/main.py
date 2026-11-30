@@ -22,10 +22,10 @@ from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
-from app.mcp_server import allows_host, allows_origin, mcp
+from app.mcp_server import allows_host, allows_origin, mcp, sync_transport_security
 from core import audit, auth, budget_store, limits
 from core.budget_store import only_dots, session_key, split_session_key
-from core.config import PROJECT_ROOT, get_settings
+from core.config import PROJECT_ROOT, ConfigError, get_settings
 from core.schemas import (
     BudgetStatus, LedgerEntry, LedgerView, Outcome, OwaspTag, RunEvent, Source, Stage,
     error_block,
@@ -142,6 +142,7 @@ _mcp_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()  # a bad setting stops the server here, with its name
+    sync_transport_security(settings)
     audit.warn_if_unbounded_input(settings)
     if warning := preset3_warning(settings):
         logger.warning("%s", warning)
@@ -181,7 +182,7 @@ def _same_origin(origin: str, scheme: str, host: str) -> bool:
         default = DEFAULT_PORTS.get(scheme)
         return (
             # Exactly scheme://host[:port], which also refuses "null".
-            origin.lower() == f"{sent.scheme}://{sent.netloc}".lower()
+            origin == f"{sent.scheme}://{sent.netloc}"
             and "@" not in sent.netloc
             and sent.scheme == scheme
             and sent.hostname is not None
@@ -191,6 +192,27 @@ def _same_origin(origin: str, scheme: str, host: str) -> bool:
         )
     except ValueError:  # not a URL, or not a port number
         return False
+
+
+def _origin_matches_configured(origin: str, allowed_origins: tuple[str, ...]) -> bool:
+    """Does origin match an explicitly configured ALLOWED_ORIGINS entry?"""
+    try:
+        sent = urlsplit(origin)
+        _ = sent.port
+    except ValueError:
+        return False
+    scheme = sent.scheme.lower()
+    if (
+        origin != f"{sent.scheme}://{sent.netloc}"
+        or "@" in sent.netloc
+        or scheme not in ("http", "https")
+        or sent.hostname is None
+    ):
+        return False
+    hostname = sent.hostname.lower()
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    normalized = f"{scheme}://{host_fmt}:{sent.port}" if sent.port is not None else f"{scheme}://{host_fmt}"
+    return normalized in allowed_origins
 
 
 class OriginMiddleware:
@@ -208,25 +230,64 @@ class OriginMiddleware:
         if mcp_path or (scope["type"] == "http" and scope["method"] not in auth.SAFE_METHODS):
             headers = Headers(scope=scope)
             origins = headers.getlist("origin")
-            if origins and not (
-                len(origins) == 1
-                and _same_origin(origins[0], scope.get("scheme", "http"), headers.get("host", ""))
-                and (not mcp_path or allows_origin(origins[0]))
-            ):
-                auth.log_refusal(scope, 403, "foreign origin")
-                response = Response("Forbidden: invalid origin header", status_code=403)
-                return await response(scope, receive, send)
+            if origins:
+                origin = origins[0]
+                settings = get_settings()
+                same_origin = _same_origin(origin, scope.get("scheme", "http"), headers.get("host", ""))
+                explicit_ok = settings.origins_explicit and _origin_matches_configured(
+                    origin, settings.allowed_origins
+                )
+                allowed = (
+                    len(origins) == 1
+                    and (same_origin or explicit_ok)
+                    and (not mcp_path or allows_origin(origin))
+                )
+                if not allowed:
+                    auth.log_refusal(scope, 403, "foreign origin")
+                    response = Response("Forbidden: invalid origin header", status_code=403)
+                    return await response(scope, receive, send)
         await self.app(scope, receive, send)
 
 
 class HostMiddleware:
     """DNS rebinding protection: Starlette's Host check, with refusals logged (C-02)."""
 
-    def __init__(self, app: Any, allowed_hosts: list[str]) -> None:
+    def __init__(self, app: Any, allowed_hosts: list[str] | None = None) -> None:
         self.app = app
         self.allowed_hosts = allowed_hosts
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        if self.allowed_hosts is not None:
+            hosts = self.allowed_hosts
+            explicit_hosts = False
+            mcp_hosts: tuple[str, ...] = ()
+        else:
+            try:
+                settings = get_settings()
+            except ConfigError:
+                auth.log_refusal(scope, 503, "invalid configuration")
+                response = Response("Service unavailable.", status_code=503)
+                return await response(scope, receive, send)
+            hosts = list(settings.allowed_hosts)
+            explicit_hosts = settings.hosts_explicit
+            mcp_hosts = settings.mcp_allowed_hosts
+
+        if explicit_hosts and scope["type"] == "http":
+            host_header = Headers(scope=scope).get("host", "").lower()
+            if not (
+                host_header in mcp_hosts
+                or any(
+                    entry.endswith(":*") and host_header.startswith(entry[:-1])
+                    for entry in mcp_hosts
+                )
+            ):
+                auth.log_refusal(scope, 400, "host not allowed")
+                response = Response("Invalid host header", status_code=400)
+                return await response(scope, receive, send)
+
         passed = False
 
         async def accept(scope: Any, receive: Any, send: Any) -> None:
@@ -234,7 +295,9 @@ class HostMiddleware:
             passed = True
             await self.app(scope, receive, send)
 
-        await TrustedHostMiddleware(accept, allowed_hosts=self.allowed_hosts)(scope, receive, send)
+        await TrustedHostMiddleware(
+            accept, allowed_hosts=hosts, www_redirect=False
+        )(scope, receive, send)
         if not passed and scope["type"] != "lifespan":
             auth.log_refusal(scope, 400, "host not allowed")
 
@@ -424,8 +487,58 @@ class McpLimitMiddleware:
         await self.app(scope, receive, send)
 
 
-# The last added runs first: Host checks, Origin check, RewriteMcp, Auth,
-# BodySizeLimit, McpLimit, McpRequest, route.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self'; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"content-security-policy", CONTENT_SECURITY_POLICY.encode("ascii")),
+    (b"x-frame-options", b"DENY"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    (b"cross-origin-opener-policy", b"same-origin"),
+)
+_HSTS_HEADER = (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+
+
+class SecurityHeadersMiddleware:
+    """Attach CSP and standard security headers to every HTTP response."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        is_https = scope.get("scheme") == "https"
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in headers}
+                for name, value in _SECURITY_HEADERS:
+                    if name not in existing:
+                        headers.append((name, value))
+                if is_https and _HSTS_HEADER[0] not in existing:
+                    headers.append(_HSTS_HEADER)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+# The last added runs first: SecurityHeaders, Host checks, Origin check, RewriteMcp,
+# Auth, BodySizeLimit, McpLimit, McpRequest, route.
 app.add_middleware(McpRequestMiddleware)
 app.add_middleware(McpLimitMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
@@ -433,42 +546,22 @@ app.add_middleware(auth.AuthMiddleware)
 app.add_middleware(RewriteMcpMiddleware)
 app.add_middleware(OriginMiddleware)
 app.add_middleware(McpHostMiddleware)
-app.add_middleware(
-    HostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "testserver", "*.localhost"],
-)
+app.add_middleware(HostMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Mount MCP streamable HTTP transport at /mcp
 app.mount("/mcp", _mcp_app)
 
-# No page may embed the console, which a same-site one could do with its cookie.
-FRAME_HEADERS = {
-    "Content-Security-Policy": "frame-ancestors 'none'",
-    "X-Frame-Options": "DENY",
-}
-
-
-class ConsoleFiles(StaticFiles):
-    """The console's files. index.html works from here too, so it is covered."""
-
-    async def get_response(self, path: str, scope: Any) -> Response:
-        response = await super().get_response(path, scope)
-        response.headers.update(FRAME_HEADERS)
-        return response
-
-
 if STATIC_DIR.is_dir():
-    app.mount("/static", ConsoleFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/", response_model=None)
 async def get_index() -> Any:
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file, headers=FRAME_HEADERS)
-    return HTMLResponse(
-        "<h1>AgentGuard Console</h1><p>UI loading...</p>", headers=FRAME_HEADERS
-    )
+        return FileResponse(index_file)
+    return HTMLResponse("<h1>AgentGuard Console</h1><p>UI loading...</p>")
 
 
 def _unavailable(request: Request, exc: Exception) -> HTTPException:
@@ -832,7 +925,6 @@ async def export_audit(
     body = "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in page.rows)
     headers = {
         "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
         "Content-Disposition": 'attachment; filename="audit-export.ndjson"',
     }
     if page.next_after is not None:

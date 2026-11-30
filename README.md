@@ -103,7 +103,7 @@ Earlier ledger rows belong to no client: admins and local callers see them, and 
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-The console is at <http://127.0.0.1:8000>. Keep the server bound to `127.0.0.1`: it has no TLS and accepts only loopback host names.
+The console is at <http://127.0.0.1:8000>. By default it binds to `127.0.0.1` and accepts only loopback host names. To deploy behind a TLS-terminating reverse proxy on a custom hostname, see [TLS reverse-proxy deployment](docs/tls_reverse_proxy.md).
 
 ### Sign in to the console
 
@@ -220,6 +220,8 @@ Settings come from `.env` in the project root; real environment variables overri
 | `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
 | `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, also by a link, and neither may be the other's `-wal`, `-shm`, `-journal`, `.lock` or `.prune.lock` file. |
 | `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
+| `ALLOWED_HOSTS` | loopback only | Comma-separated explicit hostnames or IPs (optionally `:port`, no wildcards). Non-loopback entries require `AUTH_MODE=required`. See [TLS reverse-proxy deployment](docs/tls_reverse_proxy.md). |
+| `ALLOWED_ORIGINS` | loopback / derived | Comma-separated explicit `http(s)://host[:port]` origins. When unset with explicit `ALLOWED_HOSTS`, `https://<host>` is auto-derived. Non-loopback entries require `AUTH_MODE=required`. |
 | `SANDBOX_PROVIDER` | `docker` | `docker` or `cloudrun`. |
 | `SANDBOX_DOCKER_IMAGE` | `agentguard-sandbox:latest` | Local image for the Docker provider. |
 | `CLOUDRUN_SANDBOX_URL` | empty | HTTPS URL of a deployed worker. Calls use a `gcloud` identity token. |
@@ -544,7 +546,7 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 See [Sandbox hardening](docs/sandbox_hardening.md).
 
 **Access**
-- **Do not expose the server to a network.** There is no TLS, no rate limiting (including of sign-in attempts) and no key expiry.
+- **Do not expose Uvicorn directly to a network.** Bind Uvicorn to `127.0.0.1` and place a TLS-terminating reverse proxy in front of it for non-loopback access (see [TLS reverse-proxy deployment](docs/tls_reverse_proxy.md)). There is no built-in TLS or key expiry.
 - The console notices another sign-in in the same browser at its next check, within about 2 seconds.
 - Wrong secrets sent for a real key id can delay that key's first check after a start, and four such ids at once can delay every first check (503). Keys already checked are not affected.
 - stdio MCP, the key tool and anyone who can read or write `data/` are trusted.
