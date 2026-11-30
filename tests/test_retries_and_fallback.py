@@ -10,10 +10,10 @@ from fastapi.testclient import TestClient
 from app import agent_loop, mcp_server, mcp_stdio
 from app.main import app
 from core import budget_store, guard_core, providers
-from core.config import ConfigError, get_settings
+from core.config import ConfigError, get_settings, token_cost_gbp
 from core.providers import ModelError, ModelReply, openai as openai_provider, transport
 from core.providers.base import ModelProvider
-from core.schemas import Decision, OwaspTag, OwaspVerdict, TokenUsage
+from core.schemas import Decision, OwaspTag, OwaspVerdict, Stage, TokenUsage
 from core.storage import AuditQuery
 
 USAGE = TokenUsage(prompt_tokens=20, candidates_tokens=10)
@@ -127,7 +127,17 @@ async def test_classifier_stops_retrying_when_budget_exhausted(monkeypatch):
 
     ev = await guard_core.evaluate_action("read_file", {"path": "README.md"}, session_id="r-cap")
     assert ev.decision is Decision.BLOCK
+    assert ev.stage is Stage.BUDGET
     assert len(seen) == 1
+    # The refused retry keeps the cost the first attempt settled at: its full estimate.
+    settings = get_settings()
+    model = settings.classifier
+    settled = token_cost_gbp(settings.rates_for(model), 100, model.max_output_tokens)
+    assert settled > 0
+    assert ev.cost_gbp == pytest.approx(settled)
+    assert ev.cost_estimated is True
+    status = await budget_store.get_tracker().acheck_budget("r-cap")
+    assert ev.cost_gbp == pytest.approx(status.spent_gbp)
 
 
 @pytest.mark.parametrize(

@@ -326,7 +326,13 @@ def _parse_verdict(reply: ModelReply) -> OwaspVerdict:
     return verdict
 
 
-def _budget_block(reason: str, gates_passed: list[Stage], start: float) -> GuardEvaluation:
+def _budget_block(
+    reason: str,
+    gates_passed: list[Stage],
+    start: float,
+    cost_gbp: float = 0.0,
+    cost_estimated: bool = False,
+) -> GuardEvaluation:
     return GuardEvaluation(
         decision=Decision.BLOCK,
         risk_score=100,
@@ -335,6 +341,8 @@ def _budget_block(reason: str, gates_passed: list[Stage], start: float) -> Guard
         stage=Stage.BUDGET,
         latency_ms=_elapsed_ms(start),
         gates_passed=gates_passed,
+        cost_gbp=cost_gbp,
+        cost_estimated=cost_estimated,
     )
 
 
@@ -403,7 +411,9 @@ async def _attempt_classify(
         )
         if isinstance(found, budget_store.Refusal):
             return (
-                _budget_block(found.message, [Stage.REGEX], start),
+                _budget_block(
+                    found.message, [Stage.REGEX], start, prior_cost, prior_estimated
+                ),
                 None,
                 0.0,
                 False,
