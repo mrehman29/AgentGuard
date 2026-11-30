@@ -57,6 +57,10 @@ def pin_default_preset3_cap(monkeypatch):
     monkeypatch.delenv("PRESET3_SESSION_CAP_GBP", raising=False)
     for name in ROLE_SETTINGS:
         monkeypatch.delenv(name, raising=False)
+        for role in ("CLASSIFIER_FALLBACK", "AGENT_FALLBACK"):
+            monkeypatch.delenv(f"{role}_{name.split('_', 1)[1]}", raising=False)
+    monkeypatch.setenv("MODEL_MAX_RETRIES", "0")
+    monkeypatch.delenv("MODEL_RETRY_BACKOFF_SEC", raising=False)
     monkeypatch.setattr(core.config, "dotenv_values", lambda *args, **kwargs: {})
 
 

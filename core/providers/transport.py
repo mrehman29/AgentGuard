@@ -4,7 +4,8 @@ import asyncio
 import logging
 import os
 import ssl
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import TypeVar
 from urllib.parse import urlsplit
 
@@ -100,3 +101,19 @@ def cached(
             del cache[next(iter(cache))]
         cache[key] = client
     return client
+
+
+async def aclose_cache(
+    cache: dict[tuple[str, str, asyncio.AbstractEventLoop], Client],
+    closer: Callable[[Client], Awaitable[None]],
+) -> None:
+    """Close and remove all cached clients for the current loop (and any closed loops)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    for key in [k for k in cache if k[2].is_closed() or k[2] is loop]:
+        client = cache.pop(key, None)
+        if client is not None and loop is not None and key[2] is loop:
+            with suppress(Exception):
+                await closer(client)

@@ -232,6 +232,9 @@ Settings come from `.env` in the project root; real environment variables overri
 | `SANDBOX_RUNTIME_LIMITS_VERIFIED` | `0` | `1`: you have [verified](docs/sandbox_hardening.md#verifying-a-runtime-or-a-rootless-daemon) that a runtime other than `runc` enforces the limits. |
 | `SQLITE_DB_PATH` | `data/guard_state.db` | Ledger database. Relative paths start at the project root. |
 | `CLASSIFIER_TIMEOUT_SEC` | `5` | Time limit for model calls (`AGENT_TIMEOUT_SEC` overrides it for the agent). |
+| `MODEL_MAX_RETRIES` | `2` | Bounded retries (`0`–`5`) for `429` and `503` model responses only; each attempt is budgeted. |
+| `MODEL_RETRY_BACKOFF_SEC` | `0.5` | Initial exponential backoff in seconds (`> 0` and `<= 10.0`, jittered). |
+| `CLASSIFIER_FALLBACK_*` / `AGENT_FALLBACK_*` | unset | Optional fallback model per role (off by default), tried once after `429`/`503` retries are exhausted. |
 | `BUDGET_RESERVE_INPUT_TOKENS` | `610` | Input tokens reserved **on top of** the bound on the text sent, for what the service adds around it. |
 | `BUDGET_RESERVE_OUTPUT_TOKENS` | `512` | Output tokens reserved, and the model's output limit, unless a role sets its own. |
 | `PRESET3_SESSION_CAP_GBP` | `0.0022` | Session cap for the runaway loop preset ([how to set it](#the-loop-presets-cap)). An older `.env` may still set `0.0017` or `0.002`, which are now too low. |

@@ -136,6 +136,10 @@ class Settings:
     hosts_explicit: bool = False
     origins_explicit: bool = False
     model_settings_path: Path = field(default_factory=lambda: _default_model_settings_path())
+    model_max_retries: int = 2
+    model_retry_backoff_sec: float = 0.5
+    classifier_fallback: ModelSettings | None = None
+    agent_fallback: ModelSettings | None = None
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -393,7 +397,9 @@ def get_env_model_defaults() -> tuple[ModelSettings, ModelSettings]:
     return _build_env_models(_read_env_values())[0:2]
 
 
-def _build_env_models(values: dict[str, str]) -> tuple[ModelSettings, ModelSettings, int]:
+def _build_env_models(
+    values: dict[str, str],
+) -> tuple[ModelSettings, ModelSettings, ModelSettings | None, ModelSettings | None, int]:
     """Parse env/.env model settings and return (classifier, agent, reserve_input_tokens)."""
 
     def _text(name: str, default: str) -> str:
@@ -502,8 +508,8 @@ def _build_env_models(values: dict[str, str]) -> tuple[ModelSettings, ModelSetti
             for name in OPENAI_SETTINGS:
                 if _text(f"{role}_{name}", ""):
                     raise ConfigError(f"{role}_{name} applies to the openai provider only")
-        if role == "AGENT" and _text("AGENT_STRUCTURED_OUTPUT", ""):
-            raise ConfigError("AGENT_STRUCTURED_OUTPUT is not used: remove it")
+        if role in ("AGENT", "AGENT_FALLBACK") and _text(f"{role}_STRUCTURED_OUTPUT", ""):
+            raise ConfigError(f"{role}_STRUCTURED_OUTPUT is not used: remove it")
 
         same_endpoint = same_provider and base_url == fallback.base_url
         same_model = same_endpoint and model == fallback.model
@@ -596,9 +602,27 @@ def _build_env_models(values: dict[str, str]) -> tuple[ModelSettings, ModelSetti
         max_output_tokens=_number("BUDGET_RESERVE_OUTPUT_TOKENS", 512, int),
         reserve_input_tokens=reserve_input_tokens,
     )
+    def _fallback_model(role: str, primary: ModelSettings) -> ModelSettings | None:
+        prefix = f"{role}_FALLBACK"
+        fields = (
+            "PROVIDER", "BASE_URL", "MODEL", "API_KEY",
+            "INPUT_COST_PER_1M_USD", "OUTPUT_COST_PER_1M_USD",
+            "TIMEOUT_SEC", "MAX_OUTPUT_TOKENS", "RESERVE_INPUT_TOKENS",
+            *OPENAI_SETTINGS,
+        )
+        if not any(_text(f"{prefix}_{name}", "") for name in fields):
+            return None
+        if not _text(f"{prefix}_PROVIDER", "") or not _text(f"{prefix}_MODEL", ""):
+            raise ConfigError(
+                f"{prefix}_PROVIDER and {prefix}_MODEL must be set when configuring fallback"
+            )
+        return _model(prefix, primary)
+
     classifier = _model("CLASSIFIER", gemini)
     agent = _model("AGENT", classifier)
-    return classifier, agent, reserve_input_tokens
+    classifier_fallback = _fallback_model("CLASSIFIER", classifier)
+    agent_fallback = _fallback_model("AGENT", agent)
+    return classifier, agent, classifier_fallback, agent_fallback, reserve_input_tokens
 
 
 def get_settings() -> Settings:
@@ -642,7 +666,14 @@ def get_settings() -> Settings:
             raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
         return runtime
 
-    classifier, agent, reserve_input_tokens = _build_env_models(values)
+    classifier, agent, classifier_fallback, agent_fallback, reserve_input_tokens = _build_env_models(values)
+
+    model_max_retries = _number("MODEL_MAX_RETRIES", 2, int, allow_zero=True)
+    if not 0 <= model_max_retries <= 5:
+        raise ConfigError("MODEL_MAX_RETRIES must be from 0 to 5")
+    model_retry_backoff_sec = _number("MODEL_RETRY_BACKOFF_SEC", 0.5)
+    if model_retry_backoff_sec > 10.0:
+        raise ConfigError("MODEL_RETRY_BACKOFF_SEC must be at most 10.0")
 
     model_settings_path = _resolve_model_settings_path(_text("MODEL_SETTINGS_PATH", ""))
 
@@ -820,6 +851,10 @@ def get_settings() -> Settings:
         hosts_explicit=hosts_explicit,
         origins_explicit=origins_explicit,
         model_settings_path=model_settings_path,
+        model_max_retries=model_max_retries,
+        model_retry_backoff_sec=model_retry_backoff_sec,
+        classifier_fallback=classifier_fallback,
+        agent_fallback=agent_fallback,
     )
 
 

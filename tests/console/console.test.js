@@ -854,3 +854,53 @@ test('model settings: loads, saves roles, creates/deletes profile, and tests con
   await settle();
   assert.equal(app.byId('ms-status').textContent, 'Provider profile deleted.');
 });
+
+test('card 2 headline maps N/A errors to clear labels instead of N/A', async () => {
+  const routes = signedIn(viewer('client'));
+  const app = load(routes);
+  await settle();
+  const cases = [
+    ['OWASP_LLM', 'Guard error: classifier rate limited (429).', 'Rate limited'],
+    ['OWASP_LLM', 'Guard error: classifier model unavailable (503).', 'Model unavailable'],
+    ['BUDGET', 'Budget cap: the call was not made.', 'Budget limit'],
+    ['OWASP_LLM', 'Guard error: the classifier timed out.', 'Classifier timed out'],
+    ['OWASP_LLM', 'Guard error: classifier failed (HTTPStatus).', 'Guard error'],
+  ];
+  for (const [stage, reason, expectedTag] of cases) {
+    app.run(`handlers.step_finished(${JSON.stringify({
+      index: 0,
+      result: {
+        intent: 'i',
+        tool_name: 't',
+        tool_args: {},
+        guard: {
+          decision: 'BLOCK',
+          risk_score: 100,
+          owasp_tag: 'N/A',
+          reason,
+          stage,
+          latency_ms: 5,
+          gates_passed: ['BUDGET', 'REGEX'],
+          cost_gbp: 0,
+        },
+        sandbox: null,
+        budget: {
+          session_id: 'demo',
+          spent_gbp: 0,
+          reserved_gbp: 0,
+          remaining_gbp: 0.05,
+          cap_gbp: 0.05,
+          is_exceeded: false,
+          prompt_tokens: 0,
+          candidates_tokens: 0,
+          thoughts_tokens: 0,
+          total_tokens: 0,
+          global_spent_gbp: 0,
+          global_cap_gbp: 0.5,
+        },
+      },
+    })});`);
+    assert.equal(app.byId('c2-tag').textContent, expectedTag);
+    assert.notEqual(app.byId('c2-tag').textContent, 'N/A');
+  }
+});

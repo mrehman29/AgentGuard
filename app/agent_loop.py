@@ -5,8 +5,10 @@ and executes all proposed tools through core.pipeline.execute_guarded.
 """
 
 import asyncio
+from dataclasses import replace
 import json
 import logging
+import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -107,6 +109,26 @@ def _turn_entry(
         request_id, session_id=session_id, source="web", label="agent turn",
         outcome=outcome, cost_gbp=cost_gbp, estimated=estimated, model=model,
     )
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    return isinstance(exc, ModelError) and exc.code in (429, 503)
+
+
+def _retry_delay(backoff_sec: float, attempt: int) -> float:
+    jitter = 0.75 + 0.5 * (secrets.randbelow(1001) / 1000.0)
+    return min(backoff_sec * (2**attempt), 10.0) * jitter
+
+
+def _agent_error_message(exc: Exception | None) -> str:
+    if isinstance(exc, ModelError):
+        if exc.code == 429:
+            return "Agent model rate limited. Nothing ran."
+        if exc.code == 503:
+            return "Agent model unavailable. Nothing ran."
+    if isinstance(exc, TimeoutError):
+        return "Agent model timed out. Nothing ran."
+    return "Agent model call failed. Nothing ran."
 
 
 async def _record_turn(
@@ -372,110 +394,127 @@ async def _run_standard_workflow(
         )
         return
 
-    # Agent model turn
-    try:
-        budget_before = await tracker.acheck_budget(active_session)
-        rates = settings.rates_for(settings.agent)
-        input_bound = get_provider(settings.agent).agent_input_bound(
-            SYSTEM_INSTRUCTION, prompt, [EXECUTE_PYTHON]
-        )
-        reserve_cost = token_cost_gbp(rates, input_bound, settings.agent.max_output_tokens)
-        ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * settings.agent.timeout_sec
-        found = await tracker.atry_reserve(
-            active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec,
-            input_tokens=input_bound, output_tokens=settings.agent.max_output_tokens,
-        )
-    except BaseException:  # a ledger error or a cancellation: nothing was reserved
-        await _record_turn(tracker, request_id, active_session, "ERROR", 0.0)
-        raise
+    # Agent model turn (with bounded retries on 429/503 and optional fallback)
+    attempt_plan: list[tuple[Any, bool]] = [
+        (settings.agent, idx < settings.model_max_retries)
+        for idx in range(1 + settings.model_max_retries)
+    ]
+    if settings.agent_fallback is not None:
+        attempt_plan.append((settings.agent_fallback, False))
 
-    if isinstance(found, budget_store.Refusal):
-        # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
-        gates_passed = [] if budget_before.is_exceeded else [Stage.REGEX]
-        reason = found.message
+    failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
+    settled = None
+    charge = None
+    turn_model = f"{settings.agent.provider}/{settings.agent.model}"
 
-        refused_guard = GuardEvaluation(
-            decision=Decision.BLOCK,
-            risk_score=100,
-            owasp_tag=OwaspTag.NA,
-            reason=reason,
-            stage=Stage.BUDGET,
-            latency_ms=0,
-            gates_passed=gates_passed,
-            cost_gbp=0.0,
+    for idx, (attempt_model, sleep_after) in enumerate(attempt_plan):
+        attempt_settings = (
+            settings if attempt_model is settings.agent else replace(settings, agent=attempt_model)
         )
-        # A decision: the model was not called, so none is recorded.
-        refused_trace = audit.trace(request_id, "agent_prompt", prompt_args)
+        turn_model = f"{attempt_model.provider}/{attempt_model.model}"
         try:
-            await tracker.arecord(
-                audit.decision_entry(
-                    refused_trace, refused_guard,
-                    session_id=active_session, source="web", label="agent turn",
+            budget_before = await tracker.acheck_budget(active_session)
+            rates = attempt_settings.rates_for(attempt_model)
+            input_bound = get_provider(attempt_model).agent_input_bound(
+                SYSTEM_INSTRUCTION, prompt, [EXECUTE_PYTHON]
+            )
+            reserve_cost = token_cost_gbp(rates, input_bound, attempt_model.max_output_tokens)
+            ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * attempt_model.timeout_sec
+            found = await tracker.atry_reserve(
+                active_session, reserve_cost, rates=rates, ttl_sec=ttl_sec,
+                input_tokens=input_bound, output_tokens=attempt_model.max_output_tokens,
+            )
+        except BaseException:  # a ledger error or a cancellation: nothing was reserved
+            await _record_turn(tracker, request_id, active_session, "ERROR", 0.0)
+            raise
+
+        if isinstance(found, budget_store.Refusal):
+            # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
+            gates_passed = [] if budget_before.is_exceeded else [Stage.REGEX]
+            reason = found.message
+
+            refused_guard = GuardEvaluation(
+                decision=Decision.BLOCK,
+                risk_score=100,
+                owasp_tag=OwaspTag.NA,
+                reason=reason,
+                stage=Stage.BUDGET,
+                latency_ms=0,
+                gates_passed=gates_passed,
+                cost_gbp=0.0,
+            )
+            # A decision: the model was not called, so none is recorded.
+            refused_trace = audit.trace(request_id, "agent_prompt", prompt_args)
+            try:
+                await tracker.arecord(
+                    audit.decision_entry(
+                        refused_trace, refused_guard,
+                        session_id=active_session, source="web", label="agent turn",
+                    )
                 )
-            )
-        except Exception:
-            logger.exception("ledger update failed")
-        refused_result = PipelineStepResult(
-            intent="Evaluate agent model turn.",
-            tool_name="agent_turn",
-            tool_args={},
-            guard=refused_guard,
-            sandbox=None,
-            budget=await tracker.acheck_budget(active_session),
-        )
-        await queue.put(
-            RunEvent(
-                type="step_finished",
-                run_id=run_id,
-                index=0,
-                result=refused_result,
-            )
-        )
-        await queue.put(
-            RunEvent(
-                type="run_finished",
-                run_id=run_id,
+            except Exception:
+                logger.exception("ledger update failed")
+            refused_result = PipelineStepResult(
+                intent="Evaluate agent model turn.",
+                tool_name="agent_turn",
+                tool_args={},
+                guard=refused_guard,
+                sandbox=None,
                 budget=await tracker.acheck_budget(active_session),
             )
-        )
-        return
+            await queue.put(
+                RunEvent(
+                    type="step_finished",
+                    run_id=run_id,
+                    index=0,
+                    result=refused_result,
+                )
+            )
+            await queue.put(
+                RunEvent(
+                    type="run_finished",
+                    run_id=run_id,
+                    budget=await tracker.acheck_budget(active_session),
+                )
+            )
+            return
 
-    reservation_id = found
-    turn_model = f"{settings.agent.provider}/{settings.agent.model}"
-    failed = RunEvent(type="run_error", run_id=run_id, message="Agent model call failed. Nothing ran.")
-    # No await since the reservation: settle() takes it over at once.
-    try:
-        settled = await metering.settle(
-            tracker,
-            active_session,
-            reservation_id,
-            lambda: model_caller(prompt, settings),
-            lambda reply: reply[0],
-            reserved_gbp=reserve_cost,
-            rates=rates,
-        )
-    except CommitCancelled as exc:
-        await _record_turn(
-            tracker, request_id, active_session, "ERROR", exc.result.cost_gbp,
-            exc.result.estimated, turn_model,
-        )
-        # The queue is unbounded, so this never waits.
-        queue.put_nowait(
-            RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
-        )
-        raise
-    except asyncio.CancelledError:  # while releasing a call with nothing to bill
-        await _record_turn(tracker, request_id, active_session, "ERROR", 0.0, False, turn_model)
-        raise
-    except metering.SettlementFailed as exc:
-        await _record_turn(
-            tracker, request_id, active_session, "ERROR", exc.result.cost_gbp, True, turn_model
-        )
-        await queue.put(failed)
-        return
+        reservation_id = found
+        # No await since the reservation: settle() takes it over at once.
+        try:
+            settled = await metering.settle(
+                tracker,
+                active_session,
+                reservation_id,
+                lambda s=attempt_settings: model_caller(prompt, s),
+                lambda reply: reply[0],
+                reserved_gbp=reserve_cost,
+                rates=rates,
+            )
+        except CommitCancelled as exc:
+            await _record_turn(
+                tracker, request_id, active_session, "ERROR", exc.result.cost_gbp,
+                exc.result.estimated, turn_model,
+            )
+            # The queue is unbounded, so this never waits.
+            queue.put_nowait(
+                RunEvent(type="run_error", run_id=run_id, message="Agent model call cancelled.")
+            )
+            raise
+        except asyncio.CancelledError:  # while releasing a call with nothing to bill
+            await _record_turn(tracker, request_id, active_session, "ERROR", 0.0, False, turn_model)
+            raise
+        except metering.SettlementFailed as exc:
+            await _record_turn(
+                tracker, request_id, active_session, "ERROR", exc.result.cost_gbp, True, turn_model
+            )
+            await queue.put(failed)
+            return
 
-    charge = settled.charge
-    if settled.error is not None:
+        charge = settled.charge
+        if settled.error is None:
+            break
+
         # Safe to log: a ModelError holds no message, and only types otherwise.
         if isinstance(settled.error, ModelError):
             logger.warning("agent model call failed: %s", settled.error)
@@ -483,6 +522,23 @@ async def _run_standard_workflow(
             logger.warning("agent model call timed out")
         else:
             logger.warning("agent turn failed: %s", type(settled.error).__name__)
+
+        has_more = idx + 1 < len(attempt_plan)
+        if _is_retryable_model_error(settled.error) and has_more:
+            if charge is not None and charge.cost_gbp > 0:
+                await _record_turn(
+                    tracker,
+                    request_id,
+                    active_session,
+                    "ERROR",
+                    charge.cost_gbp,
+                    charge.estimated,
+                    turn_model,
+                )
+            if sleep_after:
+                await asyncio.sleep(_retry_delay(settings.model_retry_backoff_sec, idx))
+            continue
+
         await _record_turn(
             tracker,
             request_id,
@@ -492,6 +548,16 @@ async def _run_standard_workflow(
             charge.estimated if charge else False,
             turn_model,
         )
+        await queue.put(
+            RunEvent(
+                type="run_error",
+                run_id=run_id,
+                message=_agent_error_message(settled.error),
+            )
+        )
+        return
+
+    if settled is None or charge is None:
         await queue.put(failed)
         return
 

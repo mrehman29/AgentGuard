@@ -44,7 +44,7 @@ from core.model_settings import (
     slugify_profile_id,
     validate_profile,
 )
-from core.providers import ModelError, get_provider
+from core.providers import ModelError, aclose_clients, get_provider
 from core.schemas import (
     BudgetStatus, LedgerEntry, LedgerView, Outcome, OwaspTag, RunEvent, Source, Stage,
     error_block,
@@ -213,6 +213,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with mcp.session_manager.run():
             yield
     finally:
+        await aclose_clients()
         mcp.session_manager._has_started = False
 
 

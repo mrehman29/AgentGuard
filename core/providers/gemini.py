@@ -5,6 +5,7 @@ import json
 import os
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx2
 from google import genai
@@ -26,6 +27,10 @@ from core.schemas import TokenUsage
 _SCHEMA_KEYWORDS = {"type", "description", "properties", "required"}
 
 _clients: dict[tuple[str, str, asyncio.AbstractEventLoop], genai.Client] = {}
+# The SDK does not close HTTP clients it was given, so they are kept to be closed here.
+_http_clients: WeakKeyDictionary[genai.Client, tuple[httpx2.AsyncClient, httpx2.Client]] = (
+    WeakKeyDictionary()
+)
 
 
 def _new_client(api_key: str, base_url: str) -> genai.Client:
@@ -33,15 +38,18 @@ def _new_client(api_key: str, base_url: str) -> genai.Client:
     # redirects. Plain http is only allowed to this machine, so no proxy variable
     # may affect it.
     local = urlsplit(base_url).scheme == "http"
-    options: dict[str, Any] = {
-        "httpx_async_client": transport.new_client(base_url, use_env_proxy=not local),
-        # Not used for model calls. Passed so that the SDK builds none of its own.
-        "httpx_client": httpx2.Client(follow_redirects=False, timeout=None, trust_env=False),
-    }
+    async_http = transport.new_client(base_url, use_env_proxy=not local)
+    # Not used for model calls. Passed so that the SDK builds none of its own.
+    sync_http = httpx2.Client(follow_redirects=False, timeout=None, trust_env=False)
+    options: dict[str, Any] = {"httpx_async_client": async_http, "httpx_client": sync_http}
     if base_url:
         options["base_url"] = base_url
     # vertexai=False: the environment must not send the key to another service.
-    return genai.Client(api_key=api_key, vertexai=False, http_options=types.HttpOptions(**options))
+    client = genai.Client(
+        api_key=api_key, vertexai=False, http_options=types.HttpOptions(**options)
+    )
+    _http_clients[client] = (async_http, sync_http)
+    return client
 
 
 def _client(api_key: str, base_url: str) -> genai.Client:
@@ -49,6 +57,22 @@ def _client(api_key: str, base_url: str) -> genai.Client:
     # The variable the SDK would read itself; config has checked it.
     url = base_url or os.environ.get("GOOGLE_GEMINI_BASE_URL", "")
     return transport.cached(_clients, api_key, url, lambda: _new_client(api_key, url))
+
+
+async def _close_gemini_client(client: genai.Client) -> None:
+    async_http, sync_http = _http_clients.pop(client)
+    try:
+        await async_http.aclose()
+    finally:
+        sync_http.close()
+        try:
+            await client.aio.aclose()
+        finally:
+            client.close()
+
+
+async def aclose_clients() -> None:
+    await transport.aclose_cache(_clients, _close_gemini_client)
 
 
 def _count(value: Any) -> int:
@@ -113,8 +137,10 @@ def _error(exc: Exception) -> ModelError:
     if isinstance(exc, errors.APIError):
         # The status of the response itself: the body's code is the server's text.
         status = getattr(exc.response, "status_code", None)
+        raw_code = exc.code
+        code = raw_code if isinstance(raw_code, int) else (status if isinstance(status, int) else None)
         return ModelError(
-            type(exc).__name__, exc.code, exc.status,
+            type(exc).__name__, code, exc.status,
             billable=transport.status_may_be_billed(status),
         )
     return ModelError(type(exc).__name__, billable=transport.may_be_billed(exc))
