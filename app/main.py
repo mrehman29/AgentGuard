@@ -1,6 +1,7 @@
 """AgentGuard web application and API (PLAN.md sections 2, 5, 9, C.1, C.2)."""
 
 import asyncio
+from dataclasses import replace
 import json
 import logging
 from datetime import datetime
@@ -25,7 +26,25 @@ from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import allows_host, allows_origin, mcp, sync_transport_security
 from core import audit, auth, budget_store, limits
 from core.budget_store import only_dots, session_key, split_session_key
-from core.config import PROJECT_ROOT, ConfigError, get_settings
+from core.config import (
+    PROJECT_ROOT,
+    ConfigError,
+    ModelSettings,
+    get_env_model_defaults,
+    get_settings,
+    profile_to_model_settings,
+)
+from core.model_settings import (
+    ModelProfile,
+    ModelSettingsStore,
+    ModelSettingsStoreError,
+    ModelSettingsValidationError,
+    load_store,
+    save_store,
+    slugify_profile_id,
+    validate_profile,
+)
+from core.providers import ModelError, get_provider
 from core.schemas import (
     BudgetStatus, LedgerEntry, LedgerView, Outcome, OwaspTag, RunEvent, Source, Stage,
     error_block,
@@ -101,6 +120,45 @@ def _reject_surrogates(val: str | None, name: str) -> str | None:
 
 class LoginRequest(BaseModel):
     key: str = Field(max_length=128)
+
+
+class ModelProfileRequest(BaseModel):
+    id: str | None = Field(default=None, max_length=32)
+    name: str = Field(max_length=64)
+    provider: str = Field(max_length=16)
+    base_url: str = Field(default="", max_length=512)
+    model: str = Field(max_length=128)
+    api_key: str = Field(default="", max_length=512)
+    clear_api_key: bool = False
+    no_api_key: bool = False
+    free: bool = False
+    input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    timeout_sec: float = Field(default=30.0, gt=0.0, le=3600.0, allow_inf_nan=False)
+    max_output_tokens: int = Field(default=1024, ge=1, le=1_000_000)
+
+
+class ModelRolesRequest(BaseModel):
+    classifier_provider_id: str | None = Field(default=None, max_length=32)
+    agent_provider_id: str | None = Field(default=None, max_length=32)
+
+
+class ModelTestRequest(BaseModel):
+    provider_id: str | None = Field(default=None, max_length=32)
+    provider: str | None = Field(default=None, max_length=16)
+    base_url: str | None = Field(default=None, max_length=512)
+    model: str | None = Field(default=None, max_length=128)
+    api_key: str | None = Field(default=None, max_length=512)
+    no_api_key: bool | None = None
+    free: bool | None = None
+    input_cost_per_1m_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    output_cost_per_1m_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    timeout_sec: float | None = Field(default=None, gt=0.0, le=3600.0, allow_inf_nan=False)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+
+
+class _ProbeSchema(BaseModel):
+    ok: bool
 
 
 class RunRequest(BaseModel):
@@ -762,6 +820,427 @@ async def get_config(request: Request, response: Response) -> dict[str, Any]:
         "default_provider": settings.sandbox_provider,
         "mcp": _mcp_config(principal, f"{base_url}/mcp", script_path),
     }
+
+
+def _env_model_summary(model: ModelSettings) -> dict[str, Any]:
+    return {
+        "provider": model.provider,
+        "base_url": model.base_url,
+        "model": model.model,
+        "api_key_set": bool(model.api_key),
+        "no_api_key": model.no_api_key,
+        "free": model.free,
+        "input_cost_per_1m_usd": model.input_cost_per_1m_usd,
+        "output_cost_per_1m_usd": model.output_cost_per_1m_usd,
+    }
+
+
+def _model_settings_state(store: ModelSettingsStore) -> dict[str, Any]:
+    env_classifier, env_agent = get_env_model_defaults()
+    return {
+        "classifier_provider_id": store.classifier_provider_id,
+        "agent_provider_id": store.agent_provider_id,
+        "providers": [p.to_view().model_dump() for p in store.providers.values()],
+        "env_defaults": {
+            "classifier": _env_model_summary(env_classifier),
+            "agent": _env_model_summary(env_agent),
+        },
+    }
+
+
+def _load_model_store() -> tuple[Path, ModelSettingsStore]:
+    path = get_settings().model_settings_path
+    try:
+        return path, load_store(path)
+    except ModelSettingsStoreError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+
+
+def _save_model_store(path: Path, store: ModelSettingsStore) -> None:
+    try:
+        save_store(path, store)
+    except (ModelSettingsStoreError, ModelSettingsValidationError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+
+
+async def _record_model_settings_audit(
+    principal: auth.Principal,
+    *,
+    label: str,
+    outcome: Outcome,
+    model: str | None,
+    action: str,
+    profile_id: str | None,
+) -> None:
+    request_id = audit.new_request_id()
+    entry = audit.plain_entry(
+        request_id,
+        session_id=session_key(principal.namespace, "settings"),
+        source="web",
+        label=label,
+        outcome=outcome,
+        model=model,
+    )
+    await budget_store.get_tracker().arecord(entry)
+    logger.info(
+        "model settings %s: admin=%s profile=%s model=%s outcome=%s request_id=%s",
+        action,
+        principal.name,
+        profile_id or "-",
+        model or "-",
+        outcome,
+        request_id,
+    )
+
+
+_MODEL_SETTINGS_LOCK = asyncio.Lock()
+
+
+async def _commit_model_store(
+    path: Path,
+    prev_store: ModelSettingsStore,
+    new_store: ModelSettingsStore,
+    principal: auth.Principal,
+    *,
+    model: str | None,
+    action: str,
+    profile_id: str | None,
+) -> None:
+    _save_model_store(path, new_store)
+    audit_recorded = False
+    try:
+        await _record_model_settings_audit(
+            principal,
+            label="model settings",
+            outcome="OK",
+            model=model,
+            action=action,
+            profile_id=profile_id,
+        )
+        audit_recorded = True
+    except BaseException:
+        if not audit_recorded:
+            save_store(path, prev_store)
+        raise
+
+
+def _snapshot_store(store: ModelSettingsStore) -> ModelSettingsStore:
+    return ModelSettingsStore(
+        schema_version=store.schema_version,
+        classifier_provider_id=store.classifier_provider_id,
+        agent_provider_id=store.agent_provider_id,
+        providers=dict(store.providers),
+    )
+
+
+@app.get("/api/model-settings")
+async def get_model_settings(request: Request, response: Response) -> dict[str, Any]:
+    _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    _, store = _load_model_store()
+    return _model_settings_state(store)
+
+
+@app.post("/api/model-settings/providers", status_code=201)
+async def create_model_provider(
+    req: ModelProfileRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    async with _MODEL_SETTINGS_LOCK:
+        path, store = _load_model_store()
+        pid = req.id.strip() if req.id is not None else slugify_profile_id(req.name, set(store.providers))
+        if pid in store.providers:
+            raise HTTPException(status_code=409, detail="Provider profile already exists.")
+        try:
+            profile = validate_profile(
+                ModelProfile(
+                    id=pid,
+                    name=req.name,
+                    provider=req.provider,
+                    base_url=req.base_url,
+                    model=req.model,
+                    api_key="" if req.no_api_key else req.api_key,
+                    no_api_key=req.no_api_key,
+                    free=req.free,
+                    input_cost_per_1m_usd=req.input_cost_per_1m_usd,
+                    output_cost_per_1m_usd=req.output_cost_per_1m_usd,
+                    timeout_sec=req.timeout_sec,
+                    max_output_tokens=req.max_output_tokens,
+                )
+            )
+        except ModelSettingsValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        prev_store = _snapshot_store(store)
+        store.providers[profile.id] = profile
+        await _commit_model_store(
+            path,
+            prev_store,
+            store,
+            principal,
+            model=f"{profile.provider}/{profile.model}",
+            action="create",
+            profile_id=profile.id,
+        )
+        return _model_settings_state(store)
+
+
+@app.put("/api/model-settings/providers/{provider_id}")
+async def update_model_provider(
+    provider_id: str, req: ModelProfileRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    async with _MODEL_SETTINGS_LOCK:
+        path, store = _load_model_store()
+        existing = store.providers.get(provider_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Provider profile not found.")
+
+        new_provider = req.provider.strip().lower()
+        new_base_url = req.base_url.strip()
+        endpoint_changed = (new_provider, new_base_url) != (existing.provider, existing.base_url)
+        if endpoint_changed:
+            if req.no_api_key:
+                effective_key = ""
+            elif req.api_key:
+                effective_key = req.api_key
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Changing provider or base_url requires re-entering the API key.",
+                )
+        else:
+            if req.no_api_key or req.clear_api_key:
+                effective_key = ""
+            elif req.api_key:
+                effective_key = req.api_key
+            else:
+                effective_key = existing.api_key
+
+        try:
+            profile = validate_profile(
+                ModelProfile(
+                    id=provider_id,
+                    name=req.name,
+                    provider=new_provider,
+                    base_url=new_base_url,
+                    model=req.model,
+                    api_key=effective_key,
+                    no_api_key=req.no_api_key,
+                    free=req.free,
+                    input_cost_per_1m_usd=req.input_cost_per_1m_usd,
+                    output_cost_per_1m_usd=req.output_cost_per_1m_usd,
+                    timeout_sec=req.timeout_sec,
+                    max_output_tokens=req.max_output_tokens,
+                )
+            )
+        except ModelSettingsValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        prev_store = _snapshot_store(store)
+        store.providers[provider_id] = profile
+        await _commit_model_store(
+            path,
+            prev_store,
+            store,
+            principal,
+            model=f"{profile.provider}/{profile.model}",
+            action="update",
+            profile_id=provider_id,
+        )
+        return _model_settings_state(store)
+
+
+@app.delete("/api/model-settings/providers/{provider_id}")
+async def delete_model_provider(
+    provider_id: str, request: Request, response: Response
+) -> dict[str, Any]:
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    async with _MODEL_SETTINGS_LOCK:
+        path, store = _load_model_store()
+        existing = store.providers.get(provider_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Provider profile not found.")
+        if provider_id in (store.classifier_provider_id, store.agent_provider_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Provider profile is currently assigned to a role. Unassign it before deleting.",
+            )
+        prev_store = _snapshot_store(store)
+        del store.providers[provider_id]
+        await _commit_model_store(
+            path,
+            prev_store,
+            store,
+            principal,
+            model=f"{existing.provider}/{existing.model}",
+            action="delete",
+            profile_id=provider_id,
+        )
+        return _model_settings_state(store)
+
+
+@app.put("/api/model-settings/roles")
+async def update_model_roles(
+    req: ModelRolesRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    async with _MODEL_SETTINGS_LOCK:
+        path, store = _load_model_store()
+        classifier_id = (
+            req.classifier_provider_id
+            if "classifier_provider_id" in req.model_fields_set
+            else store.classifier_provider_id
+        )
+        agent_id = (
+            req.agent_provider_id
+            if "agent_provider_id" in req.model_fields_set
+            else store.agent_provider_id
+        )
+        for role_name, pid in (
+            ("classifier_provider_id", classifier_id),
+            ("agent_provider_id", agent_id),
+        ):
+            if pid is not None and pid not in store.providers:
+                raise HTTPException(status_code=422, detail=f"Unknown {role_name}.")
+        env_classifier, _ = get_env_model_defaults()
+        audit_classifier = (
+            store.providers[classifier_id] if classifier_id is not None else env_classifier
+        )
+        audit_model = f"{audit_classifier.provider}/{audit_classifier.model}"
+        prev_store = _snapshot_store(store)
+        store.classifier_provider_id = classifier_id
+        store.agent_provider_id = agent_id
+        await _commit_model_store(
+            path,
+            prev_store,
+            store,
+            principal,
+            model=audit_model,
+            action="roles",
+            profile_id=f"{classifier_id or 'default'}/{agent_id or 'default'}",
+        )
+        return _model_settings_state(store)
+
+
+@app.post("/api/model-settings/test")
+async def test_model_provider(
+    req: ModelTestRequest, request: Request, response: Response
+) -> dict[str, Any]:
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    _, store = _load_model_store()
+    existing = store.providers.get(req.provider_id) if req.provider_id else None
+    if req.provider_id and existing is None:
+        raise HTTPException(status_code=404, detail="Provider profile not found.")
+
+    if existing is not None:
+        new_provider = (req.provider if req.provider is not None else existing.provider).strip().lower()
+        new_base_url = (req.base_url if req.base_url is not None else existing.base_url).strip()
+        new_no_api_key = req.no_api_key if req.no_api_key is not None else existing.no_api_key
+        if (new_provider, new_base_url) != (existing.provider, existing.base_url):
+            if new_no_api_key:
+                effective_key = ""
+            elif req.api_key:
+                effective_key = req.api_key
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Changing provider or base_url requires re-entering the API key.",
+                )
+        else:
+            effective_key = (
+                "" if new_no_api_key else (req.api_key if req.api_key else existing.api_key)
+            )
+        candidate = ModelProfile(
+            id=existing.id,
+            name=existing.name,
+            provider=new_provider,
+            base_url=new_base_url,
+            model=req.model if req.model is not None else existing.model,
+            api_key=effective_key,
+            no_api_key=new_no_api_key,
+            free=req.free if req.free is not None else existing.free,
+            input_cost_per_1m_usd=(
+                req.input_cost_per_1m_usd
+                if req.input_cost_per_1m_usd is not None
+                else existing.input_cost_per_1m_usd
+            ),
+            output_cost_per_1m_usd=(
+                req.output_cost_per_1m_usd
+                if req.output_cost_per_1m_usd is not None
+                else existing.output_cost_per_1m_usd
+            ),
+            timeout_sec=req.timeout_sec if req.timeout_sec is not None else existing.timeout_sec,
+            max_output_tokens=(
+                req.max_output_tokens
+                if req.max_output_tokens is not None
+                else existing.max_output_tokens
+            ),
+        )
+    else:
+        if req.provider is None or req.model is None:
+            raise HTTPException(status_code=422, detail="provider and model are required.")
+        no_key = bool(req.no_api_key)
+        candidate = ModelProfile(
+            id="probe",
+            name="Probe",
+            provider=req.provider,
+            base_url=req.base_url or "",
+            model=req.model,
+            api_key="" if no_key else (req.api_key or ""),
+            no_api_key=no_key,
+            free=bool(req.free),
+            input_cost_per_1m_usd=req.input_cost_per_1m_usd or 0.0,
+            output_cost_per_1m_usd=req.output_cost_per_1m_usd or 0.0,
+            timeout_sec=req.timeout_sec if req.timeout_sec is not None else 10.0,
+            max_output_tokens=req.max_output_tokens if req.max_output_tokens is not None else 16,
+        )
+
+    try:
+        profile = validate_profile(candidate)
+    except ModelSettingsValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    env_classifier, _ = get_env_model_defaults()
+    probe_timeout = min(profile.timeout_sec, 10.0)
+    temp_settings = replace(
+        profile_to_model_settings(profile, env_classifier),
+        timeout_sec=probe_timeout,
+        max_output_tokens=min(profile.max_output_tokens, 16),
+    )
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    ok = False
+    detail = ""
+    try:
+        async with asyncio.timeout(probe_timeout):
+            reply = await get_provider(temp_settings).classify(
+                'Reply with {"ok": true}.', "ping", _ProbeSchema
+            )
+        if reply.finished:
+            ok = True
+            detail = "Connection succeeded."
+        else:
+            detail = "Incomplete model response."
+    except ModelError as exc:
+        detail = str(exc)
+    except TimeoutError:
+        detail = "TimeoutError"
+    latency_ms = max(0, int(round((loop.time() - started) * 1000)))
+
+    await _record_model_settings_audit(
+        principal,
+        label="model settings test",
+        outcome="OK" if ok else "ERROR",
+        model=f"{profile.provider}/{profile.model}",
+        action="test",
+        profile_id=req.provider_id or "draft",
+    )
+    return {"ok": ok, "latency_ms": latency_ms, "detail": detail}
 
 
 @app.get("/api/budget/{session_id}", response_model=BudgetStatus)
