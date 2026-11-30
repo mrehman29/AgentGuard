@@ -26,7 +26,7 @@ def _node_version() -> int:
 needs_node = pytest.mark.skipif(_node_version() < 20, reason="needs Node 20 or later")
 
 # Tests that must pass in each file. Raise a number when tests are added.
-SCRIPT_TESTS = {"access.test.js": 17, "console.test.js": 49}
+SCRIPT_TESTS = {"access.test.js": 17, "console.test.js": 50}
 
 
 def _run_node_tests(path: Path) -> subprocess.CompletedProcess:
@@ -126,7 +126,7 @@ def page():
 def test_console_markup_exists_only_for_a_signed_in_caller(page):
     ids, _ = page
     for name in ("app", "idbar", "ledger-rows", "c1-code", "c3-stdout", "mcp-json", "mcp-dialog",
-                 "reset-dialog"):
+                 "reset-dialog", "btn-model-settings", "model-settings-dialog"):
         assert ids[name][2], f"{name} must be inside the console template"
     for name in ("signin", "signin-form", "key-input", "console-root"):
         assert not ids[name][2], name

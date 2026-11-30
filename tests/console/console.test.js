@@ -780,3 +780,77 @@ test('sign-out: success gives the plain sign-in, failure stays signed in', async
   assert.equal(app.open(), false);
   assert.equal(app.byId('signin-title').textContent, '');
 });
+
+test('model settings: loads, saves roles, creates/deletes profile, and tests connection', async () => {
+  const initial = {
+    classifier_provider_id: null,
+    agent_provider_id: null,
+    providers: [],
+    env_defaults: {
+      classifier: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+      agent: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+    },
+  };
+  const created = {
+    classifier_provider_id: null,
+    agent_provider_id: null,
+    providers: [{
+      id: 'local-openai',
+      name: 'Local OpenAI',
+      provider: 'openai',
+      base_url: 'http://127.0.0.1:11434/v1',
+      model: 'llama3',
+      api_key_set: false,
+      no_api_key: true,
+      free: true,
+      input_cost_per_1m_usd: 0,
+      output_cost_per_1m_usd: 0,
+      timeout_sec: 30,
+      max_output_tokens: 1024,
+    }],
+    env_defaults: initial.env_defaults,
+  };
+  const routes = signedIn(viewer('admin'), {
+    'GET /api/model-settings': reply(200, initial),
+    'POST /api/model-settings/providers': reply(201, created),
+    'PUT /api/model-settings/roles': reply(200, { ...created, classifier_provider_id: 'local-openai' }),
+    'POST /api/model-settings/test': reply(200, { ok: true, latency_ms: 12, detail: 'Connection succeeded.' }),
+    'DELETE /api/model-settings/providers/local-openai': reply(200, initial),
+  });
+  const app = load(routes);
+  await settle();
+
+  app.byId('btn-model-settings').fire('click');
+  await settle();
+  assert.equal(app.byId('model-settings-dialog').hidden, false);
+  assert.equal(app.byId('ms-profile-list').children[0].children[0], 'No custom provider profiles yet.');
+
+  app.byId('ms-name').value = 'Local OpenAI';
+  app.byId('ms-provider').value = 'openai';
+  app.byId('ms-base-url').value = 'http://127.0.0.1:11434/v1';
+  app.byId('ms-model').value = 'llama3';
+  app.byId('ms-no-key').checked = true;
+  app.byId('ms-free').checked = true;
+  app.byId('ms-in-cost').value = '0';
+  app.byId('ms-out-cost').value = '0';
+  app.byId('btn-ms-save').fire('click');
+  await settle();
+  assert.equal(app.byId('ms-status').textContent, 'Provider profile created.');
+  assert.equal(app.byId('ms-profile-list').children.length, 1);
+
+  app.byId('ms-classifier-select').value = 'local-openai';
+  app.byId('btn-ms-save-roles').fire('click');
+  await settle();
+  assert.equal(app.byId('ms-status').textContent, 'Role assignments saved and active.');
+
+  app.byId('btn-ms-test').fire('click');
+  await settle();
+  assert.equal(app.byId('ms-status').textContent, 'Connection succeeded. (12 ms)');
+
+  // Delete button inside rendered profile item
+  const actions = app.byId('ms-profile-list').children[0].children[1];
+  const delBtn = actions.children[1];
+  delBtn.fire('click');
+  await settle();
+  assert.equal(app.byId('ms-status').textContent, 'Provider profile deleted.');
+});

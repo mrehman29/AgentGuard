@@ -972,6 +972,12 @@ def test_the_route_list_is_known_and_none_changes_settings():
         ("/api/budget/{session_id}", "GET"), ("/api/budget/{session_id}/reset", "POST"),
         ("/api/clients", "GET"), ("/api/clients/{name}/reset", "POST"),
         ("/api/ledger/recent", "GET"), ("/api/audit/export", "GET"), ("/api/run", "POST"),
+        ("/api/model-settings", "GET"),
+        ("/api/model-settings/providers", "POST"),
+        ("/api/model-settings/providers/{provider_id}", "PUT"),
+        ("/api/model-settings/providers/{provider_id}", "DELETE"),
+        ("/api/model-settings/roles", "PUT"),
+        ("/api/model-settings/test", "POST"),
     }
     assert auth.PUBLIC_PATHS == {"/", "/health"} and auth.PUBLIC_PREFIX == "/static/"
 

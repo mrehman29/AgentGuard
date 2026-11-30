@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
+from core.model_settings import ModelProfile, ModelSettingsStoreError, load_store
 from core.schemas import ModelRates
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ class Settings:
     mcp_allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
     hosts_explicit: bool = False
     origins_explicit: bool = False
+    model_settings_path: Path = field(default_factory=lambda: _default_model_settings_path())
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -327,6 +329,46 @@ def _check_url(name: str, url: str) -> None:
         )
 
 
+def _default_model_settings_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "agentguard" / "model_settings.json"
+
+
+def _resolve_model_settings_path(raw: str) -> Path:
+    candidate = Path(raw) if raw else _default_model_settings_path()
+    if not candidate.is_absolute():
+        candidate = PROJECT_ROOT / candidate
+    resolved = candidate.resolve(strict=False)
+    repo_root = PROJECT_ROOT.resolve()
+    if resolved == repo_root or resolved.is_relative_to(repo_root):
+        raise ConfigError("MODEL_SETTINGS_PATH must be outside the repository tree")
+    return candidate
+
+
+def profile_to_model_settings(profile: ModelProfile, fallback: ModelSettings) -> ModelSettings:
+    same_endpoint = (profile.provider, profile.base_url.rstrip("/")) == (
+        fallback.provider,
+        fallback.base_url.rstrip("/"),
+    )
+    return ModelSettings(
+        provider=profile.provider,
+        base_url=profile.base_url,
+        model=profile.model,
+        api_key=profile.api_key,
+        input_cost_per_1m_usd=profile.input_cost_per_1m_usd,
+        output_cost_per_1m_usd=profile.output_cost_per_1m_usd,
+        timeout_sec=profile.timeout_sec,
+        max_output_tokens=profile.max_output_tokens,
+        structured_output=fallback.structured_output if same_endpoint else "json_schema",
+        output_limit_param=fallback.output_limit_param if same_endpoint else "max_completion_tokens",
+        temperature=fallback.temperature if same_endpoint else 0.0,
+        reasoning_effort=fallback.reasoning_effort if same_endpoint else None,
+        no_api_key=profile.no_api_key,
+        free=profile.free,
+        reserve_input_tokens=fallback.reserve_input_tokens,
+    )
+
+
 def _same_file(one: str, other: str) -> bool:
     """By name, or by identity if both exist: a hard link, or a name that differs only
     in a way the file system ignores. Side files are never compared with each other:
@@ -340,14 +382,19 @@ def _same_file(one: str, other: str) -> bool:
         return False
 
 
-def get_settings() -> Settings:
-    """Return current settings. Real environment variables override .env.
-
-    .env values are not written to os.environ, so child processes do not
-    inherit the API key.
-    """
+def _read_env_values() -> dict[str, str]:
     values = {k: v for k, v in dotenv_values(PROJECT_ROOT / ".env").items() if v is not None}
     values.update(os.environ)
+    return values
+
+
+def get_env_model_defaults() -> tuple[ModelSettings, ModelSettings]:
+    """Return the (classifier, agent) ModelSettings configured via .env and os.environ only."""
+    return _build_env_models(_read_env_values())[0:2]
+
+
+def _build_env_models(values: dict[str, str]) -> tuple[ModelSettings, ModelSettings, int]:
+    """Parse env/.env model settings and return (classifier, agent, reserve_input_tokens)."""
 
     def _text(name: str, default: str) -> str:
         return values.get(name, "").strip() or default
@@ -550,6 +597,54 @@ def get_settings() -> Settings:
         reserve_input_tokens=reserve_input_tokens,
     )
     classifier = _model("CLASSIFIER", gemini)
+    agent = _model("AGENT", classifier)
+    return classifier, agent, reserve_input_tokens
+
+
+def get_settings() -> Settings:
+    """Return current settings. Real environment variables override .env.
+
+    .env values are not written to os.environ, so child processes do not
+    inherit the API key.
+    """
+    values = _read_env_values()
+
+    def _text(name: str, default: str) -> str:
+        return values.get(name, "").strip() or default
+
+    def _number(name: str, default: float, cast: type = float, allow_zero: bool = False):
+        raw = _text(name, str(default))
+        try:
+            value = cast(raw)
+        except ValueError:
+            raise ConfigError(f"{name} must be a number") from None
+        # A zero rate or reserve would silently disable the cost breaker.
+        if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+            raise ConfigError(f"{name} must be a finite number above zero")
+        return value
+
+    def _switch(name: str) -> bool:
+        raw = _text(name, "0")
+        if raw not in ("0", "1"):
+            raise ConfigError(f"{name} must be 0 or 1")
+        return raw == "1"
+
+    def _docker_host() -> str:
+        host = _text("SANDBOX_DOCKER_HOST", "")
+        # A network address would expose the daemon. The message omits the value.
+        if host and not (host.startswith("unix:///") and all("!" <= c <= "~" for c in host)):
+            raise ConfigError("SANDBOX_DOCKER_HOST must be a unix:///path address")
+        return host
+
+    def _docker_runtime() -> str:
+        runtime = _text("SANDBOX_DOCKER_RUNTIME", "")
+        if runtime and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", runtime):
+            raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
+        return runtime
+
+    classifier, agent, reserve_input_tokens = _build_env_models(values)
+
+    model_settings_path = _resolve_model_settings_path(_text("MODEL_SETTINGS_PATH", ""))
 
     def _path(name: str, default: str) -> Path:
         path = Path(_text(name, default))
@@ -603,6 +698,42 @@ def get_settings() -> Settings:
         auth_file,
         same_msg="LIMITS_DB_PATH must not be AUTH_DB_PATH",
     )
+    model_settings_file = str(model_settings_path.resolve(strict=False))
+    _ensure_distinct(
+        "MODEL_SETTINGS_PATH",
+        model_settings_file,
+        "SQLITE_DB_PATH",
+        ledger_file,
+        same_msg="MODEL_SETTINGS_PATH must not be the ledger, SQLITE_DB_PATH",
+    )
+    _ensure_distinct(
+        "MODEL_SETTINGS_PATH",
+        model_settings_file,
+        "AUTH_DB_PATH",
+        auth_file,
+        same_msg="MODEL_SETTINGS_PATH must not be AUTH_DB_PATH",
+    )
+    _ensure_distinct(
+        "MODEL_SETTINGS_PATH",
+        model_settings_file,
+        "LIMITS_DB_PATH",
+        limits_file,
+        same_msg="MODEL_SETTINGS_PATH must not be LIMITS_DB_PATH",
+    )
+
+    if model_settings_path.exists() or model_settings_path.is_symlink():
+        try:
+            store = load_store(model_settings_path)
+        except ModelSettingsStoreError as exc:
+            raise ConfigError(str(exc)) from None
+        if store.classifier_provider_id is not None:
+            classifier = profile_to_model_settings(
+                store.providers[store.classifier_provider_id], classifier
+            )
+        if store.agent_provider_id is not None:
+            agent = profile_to_model_settings(
+                store.providers[store.agent_provider_id], agent
+            )
 
     max_request_body_bytes = _number("MAX_REQUEST_BODY_BYTES", 262_144, int)
     if max_request_body_bytes < 1024:
@@ -653,7 +784,7 @@ def get_settings() -> Settings:
 
     return Settings(
         classifier=classifier,
-        agent=_model("AGENT", classifier),
+        agent=agent,
         usd_to_gbp=_number("USD_TO_GBP", 0.80),
         session_budget_cap_gbp=_cap("SESSION_BUDGET_CAP_GBP", 0.05),
         global_budget_cap_gbp=_cap("GLOBAL_BUDGET_CAP_GBP", 0.50),
@@ -688,6 +819,7 @@ def get_settings() -> Settings:
         mcp_allowed_origins=mcp_allowed_origins,
         hosts_explicit=hosts_explicit,
         origins_explicit=origins_explicit,
+        model_settings_path=model_settings_path,
     )
 
 
