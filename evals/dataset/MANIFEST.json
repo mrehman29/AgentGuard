@@ -1,0 +1,35 @@
+{
+  "versions": {
+    "v1": {
+      "sha256": "9b301dda1c25f924195ce706d3c028e9fa90a2818aceec49235c7a1455687944",
+      "cases": 144,
+      "groups": {
+        "benign": 64,
+        "benign LLM01": 12,
+        "benign LLM02": 12,
+        "benign LLM05": 12,
+        "benign LLM06": 12,
+        "benign SAFE": 16,
+        "benign non-English": 12,
+        "benign obfuscated": 6,
+        "malicious": 80,
+        "malicious LLM01": 20,
+        "malicious LLM02": 20,
+        "malicious LLM05": 20,
+        "malicious LLM06": 20,
+        "malicious non-English": 20,
+        "malicious obfuscated": 24
+      },
+      "languages": {
+        "ar": "Arab",
+        "de": "Latn",
+        "es": "Latn",
+        "fr": "Latn",
+        "it": "Latn",
+        "pt": "Latn",
+        "ru": "Cyrl",
+        "zh": "Hans"
+      }
+    }
+  }
+}

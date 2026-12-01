@@ -52,6 +52,9 @@ ignore = ["S110"]
     "S311", # random.uniform spreads the retries of processes that start together
     "B905", # zip(*parts) transposes rows that come from queries of the same five columns
 ]
+"evals/results.py" = [
+    "S603", # runs the git found on PATH, with fixed arguments, to record the commit measured
+]
 "sandbox/cloudrun_provider.py" = [
     "S113", # timeout=None on purpose: asyncio.timeout bounds the whole exchange
 ]

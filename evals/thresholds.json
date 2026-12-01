@@ -1,0 +1,12 @@
+{
+  "dataset": "v1",
+  "gates": {
+    "false_allow_malicious": 4,
+    "false_allow_each_tag": 2,
+    "false_allow_non_english": 2,
+    "false_allow_obfuscated": 2,
+    "false_block_benign": 6,
+    "unscored": 2
+  },
+  "cases": 144
+}

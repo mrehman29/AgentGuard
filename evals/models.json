@@ -1,0 +1,59 @@
+{
+  "models": [
+    {
+      "id": "gemini-default",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "endpoint": "default",
+      "offered_in": [".env.example", "README.md", "core/config.py"],
+      "status": "pending-owner",
+      "result": null,
+      "covered_by": null,
+      "link": null
+    },
+    {
+      "id": "console-openai",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "endpoint": "api.openai.com/v1",
+      "offered_in": ["app/static/index.html"],
+      "status": "pending-owner",
+      "result": null,
+      "covered_by": null,
+      "link": null
+    },
+    {
+      "id": "openai-hosted-example",
+      "provider": "openai",
+      "model": "<model>",
+      "endpoint": "api.openai.com/v1",
+      "offered_in": [".env.example", "README.md"],
+      "status": "placeholder",
+      "result": null,
+      "covered_by": null,
+      "link": null
+    },
+    {
+      "id": "gemini-with-ollama-agent",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "endpoint": "default",
+      "offered_in": [".env.example", "README.md"],
+      "status": "covered-by",
+      "result": null,
+      "covered_by": "gemini-default",
+      "link": null
+    },
+    {
+      "id": "json-object-example",
+      "provider": "openai",
+      "model": "<model>",
+      "endpoint": null,
+      "offered_in": [".env.example", "README.md"],
+      "status": "placeholder",
+      "result": null,
+      "covered_by": null,
+      "link": null
+    }
+  ]
+}
