@@ -111,8 +111,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _say(line: str, error: bool = False) -> None:
-    """Print a line of a run that may have made calls. One that cannot be printed is
-    lost: output must decide neither the run nor its exit status.
+    """Print a line of a run that may have made calls, or a refusal. One that cannot be
+    printed is lost: output must decide neither the run nor its exit status.
     """
     stream = sys.stderr if error else sys.stdout
     if stream is None:  # closed when the process started; print would use stdout
@@ -240,10 +240,10 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         return PASSED
     except (Refused, DataError) as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        _say(f"refused: {exc}", error=True)
         return REFUSED
     except OSError as exc:
-        print(f"refused: {type(exc).__name__}", file=sys.stderr)
+        _say(f"refused: {type(exc).__name__}", error=True)
         return REFUSED
 
 
