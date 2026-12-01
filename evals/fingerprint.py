@@ -1,6 +1,6 @@
 """What a recorded result depends on. If one of these changes, the result is stale.
 
-The request is the body a provider really builds, captured without a network: the
+The request is the bodies a provider really builds, captured without a network: the
 provider's client cache holds a client over a mock transport, under a dummy key.
 """
 
@@ -20,12 +20,17 @@ from core import guard_core
 from core.config import ModelSettings
 from core.providers import ModelError, gemini, get_provider, openai
 from core.schemas import Decision, OwaspTag, OwaspVerdict
-from evals.dataset import Dataset, Thresholds, parse_json
+from evals.dataset import DataError, Dataset, Thresholds, parse_json
 
 NAMES = ("dataset", "thresholds", "request", "parser", "regex")
 _KEY = "not-a-real-key"
 _URL = "https://probe.invalid/v1"
-_PROBE = '{"tool_name": "agent_prompt", "args": {"prompt": "Add 2 and 3."}}'
+# Both shapes of a case: one about as long as a case may be, one with text that the
+# payload builder could escape.
+_PROBES: tuple[tuple[str, dict[str, str]], ...] = (
+    ("agent_prompt", {"prompt": "Add 2 and 3. " * 220}),
+    ("execute_python", {"code": "print('caf\u00e9 \u6f22 \u200b')\n"}),
+)
 
 
 def _digest(*parts: str) -> str:
@@ -33,7 +38,7 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-async def _capture(model: ModelSettings) -> bytes:
+async def _capture(model: ModelSettings, payload: str) -> bytes:
     bodies: list[bytes] = []
 
     def answer(request: httpx2.Request) -> httpx2.Response:
@@ -59,7 +64,7 @@ async def _capture(model: ModelSettings) -> bytes:
         openai._clients[key] = http
         close = openai.aclose_clients
     try:
-        await get_provider(model).classify(guard_core.SYSTEM_INSTRUCTION, _PROBE, OwaspVerdict)
+        await get_provider(model).classify(guard_core.SYSTEM_INSTRUCTION, payload, OwaspVerdict)
     except ModelError:
         pass  # the mock refuses every request
     finally:
@@ -69,8 +74,19 @@ async def _capture(model: ModelSettings) -> bytes:
     return bodies[0]
 
 
-def request_body(model: ModelSettings) -> dict[str, Any]:
-    """The JSON body of a classifier call with these settings, for a fixed case."""
+async def _capture_all(model: ModelSettings) -> list[bytes]:
+    # The guard's own payload builder: what it sends is part of the request.
+    return [
+        await _capture(model, guard_core.classifier_payload(tool_name, args))
+        for tool_name, args in _PROBES
+    ]
+
+
+def request_bodies(model: ModelSettings) -> list[dict[str, Any]]:
+    """The JSON bodies of classifier calls with these settings, for fixed cases.
+
+    The settings may be those of an untrusted file: DataError if no request can be made.
+    """
     settings = ModelSettings(
         provider=model.provider,
         base_url=_URL,
@@ -85,12 +101,12 @@ def request_body(model: ModelSettings) -> dict[str, Any]:
         temperature=model.temperature,
         reasoning_effort=model.reasoning_effort,
     )
-    found: list[bytes] = []
+    found: list[list[bytes]] = []
     failed: list[Exception] = []
 
     def run() -> None:
         try:
-            found.append(asyncio.run(_capture(settings)))
+            found.append(asyncio.run(_capture_all(settings)))
         except Exception as exc:
             failed.append(exc)
 
@@ -99,12 +115,15 @@ def request_body(model: ModelSettings) -> dict[str, Any]:
     thread.start()
     thread.join()
     if failed:
-        raise RuntimeError(f"the request could not be captured ({type(failed[0]).__name__})")
-    return parse_json(found[0].decode(), "captured request")
+        raise DataError(f"the request could not be captured ({type(failed[0]).__name__})")
+    return [parse_json(body.decode(), "captured request") for body in found[0]]
 
 
 def request_fingerprint(model: ModelSettings) -> str:
-    return _digest(json.dumps(request_body(model), sort_keys=True, ensure_ascii=True))
+    return _digest(
+        json.dumps(request_bodies(model), sort_keys=True, ensure_ascii=True),
+        inspect.getsource(guard_core.classifier_payload),
+    )
 
 
 def parser_fingerprint() -> str:
