@@ -834,7 +834,7 @@ async def test_large_arguments_reserve_more(model, tracker):
 
 def classifier_reservation() -> float:
     """What the classifier reserves for SAFE_CALL."""
-    model = guard_core.get_settings().classifier
+    model = get_settings().classifier
     bound = guard_core.get_provider(model).classify_input_bound(
         guard_core.SYSTEM_INSTRUCTION,
         guard_core.classifier_payload(*SAFE_CALL),
