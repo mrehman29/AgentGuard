@@ -262,7 +262,7 @@ def forbidden(paths: list[str]) -> list[str]:
 
 
 MYPY_SUPPRESSIONS = (r"#\s*mypy\s*:", r"#\s*type\s*:\s*ignore", r"\bno_type_check")
-TYPE_CHECKED = ("app/", "core/", "sandbox/", "ci/")
+TYPE_CHECKED = ("app/", "core/", "sandbox/", "ci/", "evals/")
 
 
 def suppresses_mypy(source: str) -> bool:
@@ -493,7 +493,7 @@ def test_mypy_settings():
     config = configparser.ConfigParser()
     config.read(ROOT / "mypy.ini", encoding="utf-8")
     assert dict(config["mypy"]) == {
-        "python_version": "3.11", "files": "app, core, sandbox", "check_untyped_defs": "True",
+        "python_version": "3.11", "files": "app, core, sandbox, evals", "check_untyped_defs": "True",
     }  # fmt: skip
     # The baseline: single modules, named error codes, nothing else.
     for section in set(config.sections()) - {"mypy"}:
@@ -886,8 +886,8 @@ def test_annotations_cannot_carry_commands_or_environment_values(tmp_path, capsy
     assert "\r" not in line
 
 
-@pytest.mark.parametrize("value", ["supersecretvalue", "super\u200bsecret\tvalue"])
-@pytest.mark.parametrize("printed", ["supersecretvalue", "super\u200bsecretvalue", "super\u200bsecret\tvalue"])
+@pytest.mark.parametrize("value", ["supersecretvalue", "super​secret\tvalue"])
+@pytest.mark.parametrize("printed", ["supersecretvalue", "super​secretvalue", "super​secret\tvalue"])
 def test_unprintable_characters_do_not_hide_an_environment_value(monkeypatch, value, printed):
     monkeypatch.setenv("SAMPLE_VALUE", value)
     assert check_junit.clean(f"a {printed} b", 100) == "a *** b"
