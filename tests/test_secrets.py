@@ -712,6 +712,7 @@ def test_a_service_account_grant_is_sent_over_https_only(
     ("http://tokens.example/id", "https://sts.example/t", 0),
     ("http://169.254.169.254.tokens.example/id", "https://sts.example/t", 0),
     ("http://169.254.169.254@tokens.example/id", "https://sts.example/t", 0),
+    ("http://user:pass@169.254.169.254/id", "https://sts.example/t", 0),
 ])
 def test_workload_identity_uses_plain_http_for_local_metadata_only(
     recorders, manager, google_requests, source, token_url, count

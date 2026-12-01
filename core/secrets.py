@@ -362,6 +362,8 @@ def _may_request(url: str, method: str, body: Any, headers: Any) -> bool:
     host = parts.hostname or ""
     if parts.scheme != "http" or method not in ("GET", "PUT") or body:
         return False
+    if "@" in parts.netloc:  # requests makes an Authorization header of it
+        return False
     if any(name.lower() == "authorization" for name in headers or {}):
         return False
     if host in METADATA_HOSTS:
