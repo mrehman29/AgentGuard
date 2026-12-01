@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -57,6 +58,9 @@ STOPS = (
 SOURCES = (".env.example", "README.md", "core/config.py", "app/static/index.html")
 GIT_TIMEOUT_SEC = 10
 
+# What stands for an endpoint that is not named. No real endpoint may have such a form.
+RESERVED_ENDPOINTS = ("default", "custom", "loopback")
+
 _ENDPOINT = re.compile(r"[A-Za-z0-9._:/-]{1,200}")
 _RUN_ID = re.compile(r"[0-9a-f]{12}")
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
@@ -81,7 +85,10 @@ _SUMMARY_KEYS = ("kind", "stop", "attempts", "billable", "charged_nano", "metric
 
 
 def effective_endpoint(model: ModelSettings, environ: Mapping[str, str] = os.environ) -> str:
-    """Where calls really go: "default", or host, port and path. Never credentials."""
+    """Where calls really go: "default", or host, port and path. Never credentials.
+
+    "default" means only that no URL is set: DataError for a URL of a reserved form.
+    """
     url = model.base_url
     if model.provider == "gemini" and not url:
         url = environ.get("GOOGLE_GEMINI_BASE_URL", "")
@@ -94,7 +101,10 @@ def effective_endpoint(model: ModelSettings, environ: Mapping[str, str] = os.env
     port = parts.port
     if port is not None and port != (80 if parts.scheme == "http" else 443):
         host += f":{port}"
-    return host + parts.path.rstrip("/")
+    endpoint = host + parts.path.rstrip("/")
+    if endpoint in RESERVED_ENDPOINTS:
+        raise DataError("the configured endpoint's host is a reserved word")
+    return endpoint
 
 
 def endpoint_label(provider: str, endpoint: str, rows: "list[Row]") -> str:
@@ -271,7 +281,11 @@ def _header(value: Any) -> dict[str, Any]:
         raise DataError(f"{what}: must come first")
     whole(found["format"], f"{what}: format", FORMAT, FORMAT)
     matching(found["run_id"], _RUN_ID, f"{what}: run_id")
-    matching(found["time_utc"], _TIME, f"{what}: time_utc")
+    time_utc = matching(found["time_utc"], _TIME, f"{what}: time_utc")
+    try:
+        datetime.strptime(time_utc, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise DataError(f"{what}: time_utc is not a date and time") from None
     if found["git_commit"] is not None:
         matching(found["git_commit"], _COMMIT, f"{what}: git_commit")
     if type(found["git_dirty"]) is not (type(None) if found["git_commit"] is None else bool):
@@ -340,6 +354,8 @@ def _case_line(value: Any, number: int, retries: int) -> CaseResult:
     whole(found["billable"], f"{what}: billable", 0, found["attempts"])
     if found["billable"] == 0 and (found["cost_nano"] or found["estimated"]):
         raise DataError(f"{what}: a cost without a charge")
+    if kind is None and found["billable"] == 0:
+        raise DataError(f"{what}: a verdict without a charge")
     return CaseResult(**{name: found[name] for name in _CASE_KEYS if name != "kind"})
 
 
@@ -353,6 +369,28 @@ def _summary(value: Any) -> Summary:
     if not isinstance(found["metrics"], dict) or not isinstance(found["gate"], dict):
         raise DataError(f"{what}: metrics and gate must be objects")
     return Summary(**{name: found[name] for name in _SUMMARY_KEYS if name != "kind"})
+
+
+def _check_limits(
+    limits: dict[str, Any], cases: tuple[CaseResult, ...], summary: Summary | None
+) -> None:
+    """A run cannot have passed its own limits, but for one call's spend."""
+    totals = {
+        "attempts": sum(case.attempts for case in cases),
+        "billable": sum(case.billable for case in cases),
+    }
+    costs = [case.cost_nano for case in cases]
+    if summary is not None:
+        # At least those of the cases: what is over is a case that was interrupted.
+        totals = {"attempts": summary.attempts, "billable": summary.billable}
+        costs.append(summary.charged_nano - sum(costs))
+    for name, total in totals.items():
+        if total > limits[f"max_{name}"]:
+            raise DataError(f"result: more {name} than its limit")
+    # Only a call above its reservation passes the spend limit, and no charge follows it.
+    charged = [cost for cost in costs if cost]
+    if sum(charged[:-1]) > limits["limit_nano"]:
+        raise DataError("result: more spend than its limit")
 
 
 def load_result(path: Path, dataset: Dataset) -> Result:
@@ -391,6 +429,7 @@ def load_result(path: Path, dataset: Dataset) -> Result:
             stated = getattr(summary, name)
             if stated < total or (complete and stated != total):
                 raise DataError(f"result summary: {name} is not that of its cases")
+    _check_limits(header["limits"], cases, summary)
     return Result(header, cases, summary, complete)
 
 
@@ -398,7 +437,9 @@ def load_result(path: Path, dataset: Dataset) -> Result:
 class Checked:
     result: Result
     metrics: dict[str, Any]
-    gate: dict[str, Any]
+    # None if the current thresholds or dataset are not those of the run: a verdict of
+    # theirs would not be the run's.
+    gate: dict[str, Any] | None
     mismatches: tuple[str, ...]  # fingerprints that differ from the current code
 
 
@@ -407,9 +448,14 @@ def check(path: Path, dataset: Dataset, thresholds: Thresholds) -> Checked:
     result = load_result(path, dataset)
     current = fingerprint.fingerprints(dataset, thresholds, result.model)
     recorded = result.header["fingerprints"]
-    mismatches = tuple(name for name in fingerprint.NAMES if recorded[name] != current[name])
+    changed = {name for name in fingerprint.NAMES if recorded[name] != current[name]}
+    if thresholds.dataset != dataset.version:  # no run can have been gated by these
+        changed.add("thresholds")
+    mismatches = tuple(name for name in fingerprint.NAMES if name in changed)
     scored = metrics.score(dataset, result.cases)
-    gated = metrics.gate(dataset, thresholds, result.cases)
+    gated = None
+    if not {"dataset", "thresholds"} & changed:
+        gated = metrics.gate(dataset, thresholds, result.cases)
     if "regex" not in mismatches and "dataset" not in mismatches:
         expected = {case.id: case for case in dataset.cases}
         if any(metrics.regex_tag(expected[c.id]) != c.regex for c in result.cases):
@@ -417,7 +463,7 @@ def check(path: Path, dataset: Dataset, thresholds: Thresholds) -> Checked:
     if result.summary is not None:
         if result.summary.metrics != scored and "dataset" not in mismatches:
             raise DataError("result summary: the metrics are not those of its cases")
-        if result.summary.gate != gated and not {"dataset", "thresholds"} & set(mismatches):
+        if gated is not None and result.summary.gate != gated:
             raise DataError("result summary: the gate is not that of its cases")
     return Checked(result, scored, gated, mismatches)
 
@@ -446,8 +492,11 @@ def result_path(value: Any, directory: Path = RESULTS_DIR) -> Path:
     relative = PurePosixPath(value)
     if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".jsonl":
         raise DataError(f"{what}: must be a relative .jsonl path")
-    root = directory.resolve()
-    found = (root / relative).resolve()
+    try:
+        root = directory.resolve()
+        found = (root / relative).resolve()
+    except (OSError, RuntimeError):  # RuntimeError: a loop of links
+        raise DataError(f"{what}: cannot be resolved") from None
     if not found.is_relative_to(root) or not found.is_file():
         raise DataError(f"{what}: not a regular file under the results directory")
     return found
@@ -521,7 +570,7 @@ def check_row(
         raise DataError(f"{row.id}: its result is not of a clean commit")
     if (header["provider"], header["model"]) != (row.provider, row.model):
         raise DataError(f"{row.id}: its result is of another model")
-    if header["endpoint"] in ("custom", "loopback") or header["endpoint"] != row.endpoint:
+    if header["endpoint"] in RESERVED_ENDPOINTS[1:] or header["endpoint"] != row.endpoint:
         # A local model must not fill a hosted row. No loopback model is offered.
         raise DataError(f"{row.id}: its result is of another endpoint")
     if row.status == "recorded" and checked.mismatches:
@@ -571,7 +620,7 @@ def table(rows: list[Row], dataset: Dataset, thresholds: Thresholds, directory: 
                 str(len(checked.result.cases) - checked.metrics["scored"]),
                 "n/a" if p95 is None else f"{p95} ms",
                 metrics.pounds(checked.metrics["cost_nano"]),
-                "pass" if checked.gate["passed"] else "FAIL",
+                "n/a" if checked.gate is None else "pass" if checked.gate["passed"] else "FAIL",
             ]
         cells = [
             f"`{row.id}`", f"`{row.model}`", f"`{row.endpoint}`" if row.endpoint else "unset",

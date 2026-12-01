@@ -77,7 +77,11 @@ def parse_json(text: str, what: str) -> Any:
 
 
 def read_text(path: Path, what: str) -> tuple[str, str]:
-    """The text of a regular file of limited size, and its SHA-256."""
+    """The text of a regular file of limited size, and its SHA-256.
+
+    Both with CRLF read as LF, so that a checkout that converts line breaks holds the
+    same release.
+    """
     try:
         if not path.is_file():
             raise DataError(f"{what}: not a regular file")
@@ -87,6 +91,7 @@ def read_text(path: Path, what: str) -> tuple[str, str]:
         raise DataError(f"{what}: cannot be read ({type(exc).__name__})") from None
     if len(raw) > MAX_FILE_BYTES:
         raise DataError(f"{what}: larger than {MAX_FILE_BYTES} bytes")
+    raw = raw.replace(b"\r\n", b"\n")
     try:
         return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
     except UnicodeDecodeError:
@@ -227,6 +232,12 @@ def load_dataset(version: str = "v1", directory: Path = DATASET_DIR) -> Dataset:
         versions[version], ("sha256", "cases", "groups", "languages"), "manifest version"
     )
     sha256_text(pinned["sha256"], "manifest sha256")
+    count = whole(pinned["cases"], "manifest cases", 1)
+    groups = pinned["groups"]
+    if not isinstance(groups, dict):
+        raise DataError("manifest groups: must be an object")
+    for size in groups.values():
+        whole(size, "manifest group", 1)
     languages = pinned["languages"]
     if not isinstance(languages, dict):
         raise DataError("manifest languages: must be an object")
@@ -237,7 +248,7 @@ def load_dataset(version: str = "v1", directory: Path = DATASET_DIR) -> Dataset:
     if digest != pinned["sha256"]:
         raise DataError("dataset: its SHA-256 is not the one in the manifest")
     cases = parse_cases(text)
-    if len(cases) != pinned["cases"] or group_counts(cases) != pinned["groups"]:
+    if len(cases) != count or group_counts(cases) != groups:
         raise DataError("dataset: its counts are not those in the manifest")
     if {case.language for case in cases if case.non_english} != set(languages):
         raise DataError("dataset: its languages are not those in the manifest")

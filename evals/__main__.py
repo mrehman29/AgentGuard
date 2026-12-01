@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import os
 import shlex
 import sys
 from pathlib import Path
+from typing import TextIO
 
 from core import providers
 from core.config import PROJECT_ROOT, amount_nano
@@ -109,13 +111,41 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _say(line: str, stream: TextIO | None = None) -> None:
+    """Print a line of a run that may have made calls. One that cannot be printed is
+    lost: output must decide neither the run nor its exit status.
+    """
+    stream = stream or sys.stdout
+    try:
+        print(line, file=stream, flush=True)
+    except (OSError, ValueError):  # such as a closed pipe, or a character it cannot encode
+        pass
+
+
+def _discard_broken_output() -> None:
+    """Output that cannot be flushed would make the interpreter exit with 120."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, stream.fileno())
+                finally:
+                    os.close(null)
+            except (OSError, ValueError):
+                pass
+
+
 async def _measure(prepared: Prepared, writer: results.ResultWriter) -> Outcome:
     try:
-        return await runner.run_eval(
-            prepared, writer, progress=lambda line: print(line, flush=True)
-        )
+        return await runner.run_eval(prepared, writer, progress=_say)
     finally:
-        await providers.aclose_clients()
+        try:
+            await providers.aclose_clients()
+        except Exception as exc:  # it must not replace the outcome
+            _say(f"clients could not be closed ({type(exc).__name__})", sys.stderr)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -133,26 +163,29 @@ def _run(args: argparse.Namespace) -> int:
     try:
         outcome = asyncio.run(_measure(prepared, writer))
     except KeyboardInterrupt:  # a second one
-        print("interrupted; the ledger holds the spend", file=sys.stderr)
+        _say("interrupted; the ledger holds the spend", sys.stderr)
+        return INCOMPLETE
+    except Exception as exc:  # calls may have been made, so never "refused"
+        _say(f"unexpected error ({type(exc).__name__}); the ledger holds the spend", sys.stderr)
         return INCOMPLETE
     finally:
         writer.close()
     found = runner.summary(target, outcome)
     for line in metrics.lines(found["metrics"], found["gate"]):
-        print(line)
-    print(
+        _say(line)
+    _say(
         f"run: {outcome.attempts} attempts, {outcome.billable} charged,"
         f" {metrics.pounds(outcome.charged_nano)} in total"
     )
     if outcome.overshoot:
-        print(f"a charge exceeded its reservation: {target.name} is now blocked")
+        _say(f"a charge exceeded its reservation: {target.name} is now blocked")
     if outcome.error is not None:
-        print(f"unexpected error ({outcome.error}); the ledger holds the spend", file=sys.stderr)
+        _say(f"unexpected error ({outcome.error}); the ledger holds the spend", sys.stderr)
     if outcome.write_failed is not None:
-        print(f"the result could not be written ({outcome.write_failed})", file=sys.stderr)
+        _say(f"the result could not be written ({outcome.write_failed})", sys.stderr)
         return LOST if outcome.attempts else REFUSED
     if outcome.stop is not None:
-        print(f"incomplete: stopped by {outcome.stop}")
+        _say(f"incomplete: stopped by {outcome.stop}")
         return INCOMPLETE
     return PASSED if found["gate"]["passed"] else FAILED
 
@@ -171,7 +204,8 @@ def _check(path: Path) -> int:
         stop = checked.result.summary.stop if checked.result.summary else "no summary"
         print(f"incomplete: {stop}")
         return INCOMPLETE
-    return PASSED if checked.gate["passed"] and not checked.mismatches else FAILED
+    passed = checked.gate is not None and checked.gate["passed"]
+    return PASSED if passed and not checked.mismatches else FAILED
 
 
 def _report() -> int:
@@ -196,7 +230,9 @@ def main(argv: list[str] | None = None) -> int:
             if missing:
                 options = ", ".join("--" + name.replace("_", "-") for name in missing)
                 raise Refused(f"--run also needs {options}")
-            return _run(args)
+            status = _run(args)
+            _discard_broken_output()
+            return status
         for line in plan(runner.load_target(args.dataset), args.delay_sec, args.retries):
             print(line)
         return PASSED

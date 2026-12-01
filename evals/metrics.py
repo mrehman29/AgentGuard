@@ -259,12 +259,20 @@ def _number(value: int | None, unit: str) -> str:
     return "n/a" if value is None else f"{value} {unit}"
 
 
-def lines(metrics: dict[str, Any], gated: dict[str, Any]) -> list[str]:
-    """The report for a terminal. Rates leave out unscored cases; the gate does not."""
-    out = [f"cases: {metrics['cases']}, scored: {metrics['scored']} (rates are of scored cases)"]
+def lines(metrics: dict[str, Any], gated: dict[str, Any] | None) -> list[str]:
+    """The report for a terminal. Rates leave out unscored cases; the gate does not.
+
+    No gate: the thresholds or dataset it would need are not those of the run.
+    """
+    out = [f"cases: {metrics['cases']}, scored by the classifier: {metrics['scored']}"]
     out += [f"  unscored, {kind}: {count}" for kind, count in metrics["unscored_kinds"].items()]
     for view, title in (("classifier", "Classifier alone"), ("end_to_end", "End to end")):
-        out.append(f"{title}:")
+        whole = metrics[view]["all"]
+        decided = whole["false_allow"]["total"] + whole["false_block"]["total"]
+        out.append(
+            f"{title} (rates are of the {decided} cases with a verdict here;"
+            f" {whole['unscored']} unscored):"
+        )
         for name, found in metrics[view].items():
             out.append(
                 f"  {name}: false allow {_percent(found['false_allow'])}"
@@ -282,8 +290,11 @@ def lines(metrics: dict[str, Any], gated: dict[str, Any]) -> list[str]:
         + f" mean per case, {pounds(metrics['cost_estimated_nano'])} in cases with an estimate",
         f"tokens: {metrics['input_tokens']} input, {metrics['output_tokens']} output;"
         f" attempts: {metrics['attempts']}, of which charged: {metrics['billable']}",
-        "Gate on the classifier alone (an unscored case counts as wrong):",
     ]
+    if gated is None:
+        out.append("gate: n/a (the thresholds or dataset are not those of the run)")
+        return out
+    out.append("Gate on the classifier alone (an unscored case counts as wrong):")
     out += [
         f"  {'pass' if check['passed'] else 'FAIL'}  {check['name']}: {check['count']}"
         + (f" of {check['limit']}" if check["name"] == ATTEMPTED else f" (at most {check['limit']})")

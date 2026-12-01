@@ -110,6 +110,8 @@ def load_target(version: str = "v1") -> Target:
             amount_nano(classify_reservation(model, rates, case.payload)[1], up=True)
             for case in dataset.cases
         )
+    except DataError as exc:  # never holds the URL
+        raise Refused(str(exc)) from None
     except Exception as exc:
         # A type only: a message could hold the URL.
         raise Refused(f"the model settings cannot be used ({type(exc).__name__})") from None
@@ -192,7 +194,7 @@ def open_result(prepared: Prepared, directory: Path | None = None) -> ResultWrit
                 "retries": options.retries,
             },
         )
-    except RuntimeError as exc:
+    except DataError as exc:
         raise Refused(str(exc)) from None
     try:
         writer = ResultWriter((directory or RUNS_DIR) / f"{prepared.run_id}.jsonl")
