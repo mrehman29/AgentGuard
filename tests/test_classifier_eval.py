@@ -5,6 +5,7 @@ These tests pass with no recorded result, and do not claim that any model was me
 
 import asyncio
 import dataclasses
+import functools
 import io
 import json
 import re
@@ -53,7 +54,8 @@ ENV = (
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch, tmp_path):
+def isolated(monkeypatch, tmp_path, request):
+    """The real ledger and result files, not waited for on disk unless a test is `durable`."""
     for name in ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "ledger" / "guard.db"))
@@ -66,8 +68,24 @@ def isolated(monkeypatch, tmp_path):
         raise AssertionError("a test tried to make an HTTP client")
 
     monkeypatch.setattr(transport, "new_client", no_network)
+    if "durable" not in request.fixturenames:
+        # Every transaction and line waits for the disk otherwise, 144 times a run.
+        connect = budget_store.SessionBudgetTracker._connect
+
+        def unsynced(self):
+            connection = connect(self)
+            connection.execute("PRAGMA synchronous=OFF")
+            return connection
+
+        monkeypatch.setattr(budget_store.SessionBudgetTracker, "_connect", unsynced)
+        monkeypatch.setattr(results.os, "fsync", lambda fd: None)
     yield
     monkeypatch.setattr(budget_store, "_tracker", None)
+
+
+@pytest.fixture
+def durable():
+    """Asks `isolated` to leave the ledger and the result file synced to disk."""
 
 
 # --- helpers ---
@@ -333,13 +351,18 @@ def test_a_manifest_that_differs_is_refused(tmp_path, old, new):
         load_dataset("v1", directory)
 
 
+def with_crlf(path):
+    """Also of a file that the checkout has converted already."""
+    return path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+
 def test_a_checkout_that_converts_line_breaks_holds_the_same_release(tmp_path):
     directory = copy_dataset(tmp_path)
     path = directory / "v1.jsonl"
-    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    path.write_bytes(with_crlf(path))
     assert load_dataset("v1", directory) == V1
     limits = tmp_path / "t.json"
-    limits.write_bytes(data.THRESHOLDS_PATH.read_bytes().replace(b"\n", b"\r\n"))
+    limits.write_bytes(with_crlf(data.THRESHOLDS_PATH))
     assert load_thresholds(limits) == THRESHOLDS
     # Nothing else is taken for a line break.
     path.write_bytes(path.read_bytes().replace(b"\r\n", b"\r"))
@@ -715,6 +738,26 @@ async def test_a_full_run(service):
     assert budget_store.get_tracker().recent_entries() == []
 
 
+async def test_a_short_run_is_synced_to_disk(service, durable, monkeypatch):
+    synced = []
+    real = results.os.fsync
+
+    def fsync(fd):
+        synced.append(fd)
+        real(fd)
+
+    monkeypatch.setattr(results.os, "fsync", fsync)
+    outcome, lines, path = await go(max_attempts=3)
+    assert outcome.stop == "max_attempts" and len(service.calls) == 3
+    assert len(synced) == len(lines) == 5  # header, three cases, summary
+    tracker = budget_store.get_tracker()
+    with tracker._transaction("DEFERRED") as db:
+        assert db.execute("PRAGMA synchronous").fetchone()[0] >= 2  # FULL, as in production
+    status = tracker.check_budget(f"classifier-eval-{lines[0]['run_id']}")
+    assert to_nano(status.spent_gbp) == outcome.charged_nano == lines[-1]["charged_nano"] > 0
+    assert len(results.load_result(path, V1).cases) == 3
+
+
 async def test_nothing_private_is_stored(service, monkeypatch):
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"https://{SENTINEL}.example/base")
     _, lines, path = await go(expect_endpoint=f"{SENTINEL}.example/base")
@@ -1062,17 +1105,52 @@ def test_an_error_after_the_run_started_is_never_refused(service, monkeypatch, c
     assert "private" not in capsys.readouterr().err
 
 
-def test_a_closed_pipe_does_not_change_the_interpreters_exit_status():
-    code = (
-        "import os, sys\n"
-        "from evals import __main__ as command\n"
-        "r, w = os.pipe(); os.close(r); os.dup2(w, 1); os.close(w)\n"
-        "command._say('x')\n"
-        "command._discard_broken_output()\n"
-        "sys.exit(3)\n"
-    )
+@pytest.mark.parametrize("broken", [("stdout",), ("stderr",), ("stdout", "stderr")])
+def test_a_stream_that_was_closed_at_the_start_does_not_decide_the_status(
+    service, monkeypatch, broken
+):
+    for name in broken:
+        monkeypatch.setattr(sys, name, None)
+    assert command.main(arguments(max_attempts=2)) == 3
+    assert len(service.calls) == 2
+
+
+def test_an_error_line_never_goes_to_standard_output(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stderr", None)
+    command._say("x", error=True)
+    assert capsys.readouterr().out == ""
+
+
+# The end of main() for a run, in a process of its own: pytest replaces the streams.
+END_OF_MAIN = """
+import os, sys
+from evals import __main__ as command
+{setup}
+def run(args):
+    command._say("x")
+    command._say("y", error=True)
+    return 3
+command._run = run
+sys.exit(command.main({argv!r}))
+"""
+
+
+@pytest.mark.parametrize(
+    "setup,closed",
+    [
+        ("r, w = os.pipe(); os.close(r); os.dup2(w, 1); os.close(w)", ""),
+        ("r, w = os.pipe(); os.close(r); os.dup2(w, 2); os.close(w)", ""),
+        ("assert sys.stdout is None", ">&-"),
+        ("assert sys.stderr is None", "2>&-"),
+        ("assert sys.stdout is sys.stderr is None", ">&- 2>&-"),
+    ],
+    ids=["stdout-pipe", "stderr-pipe", "no-stdout", "no-stderr", "neither"],
+)
+def test_lost_output_does_not_change_the_interpreters_exit_status(setup, closed):
+    code = END_OF_MAIN.format(setup=setup, argv=arguments())
+    command_line = ["sh", "-c", f'exec "$@" {closed}', "sh", sys.executable, "-c", code]
     done = subprocess.run(
-        [sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
+        command_line, cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 3, done.stderr
 
@@ -1304,6 +1382,14 @@ def test_stage_a_claims_no_measurement():
 # --- AC4: records ---
 
 
+@functools.lru_cache
+def current_fingerprints(model) -> dict[str, str]:
+    """Once for each model: it builds real provider clients. No test that uses it
+    changes what it covers.
+    """
+    return fingerprint.fingerprints(V1, THRESHOLDS, model)
+
+
 def lines_of(found=None, **header) -> list[dict]:
     """The lines of a complete run of a clean commit."""
     target = runner.load_target()
@@ -1314,7 +1400,7 @@ def lines_of(found=None, **header) -> list[dict]:
     first = results.make_header(
         run_id="0123456789ab", time_utc="2026-12-01T10:00:00Z", model=target.model,
         rates=target.rates, label=target.label, dataset_version="v1",
-        fingerprints=fingerprint.fingerprints(V1, THRESHOLDS, target.model),
+        fingerprints=dict(current_fingerprints(target.model)),
         limits={"limit_nano": 60_000_000, "max_billable": 160, "max_attempts": 220,
                 "delay_sec": 5.0, "retries": 2},
     )  # fmt: skip
@@ -1496,6 +1582,18 @@ def test_another_payload_builder_changes_the_request(monkeypatch, provider, buil
     monkeypatch.setattr(guard_core, "classifier_payload", builder)
     # The bodies differ, not only the source.
     assert fingerprint.request_bodies(model) != bodies
+    assert fingerprint.request_fingerprint(model) != before
+
+
+def test_the_builders_source_is_part_of_the_request(monkeypatch):
+    model = get_settings().classifier
+    bodies, before = fingerprint.request_bodies(model), fingerprint.request_fingerprint(model)
+
+    def same_output(tool_name, args):
+        return guard_payload(tool_name, args)
+
+    monkeypatch.setattr(guard_core, "classifier_payload", same_output)
+    assert fingerprint.request_bodies(model) == bodies
     assert fingerprint.request_fingerprint(model) != before
 
 
