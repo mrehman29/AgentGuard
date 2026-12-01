@@ -11,11 +11,12 @@ import secrets
 import time
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from core import audit, budget_store, metering
 from core.audit import DecisionTrace, classifier_payload
-from core.config import get_settings, token_cost_gbp
+from core.config import ModelSettings, get_settings, token_cost_gbp
 from core.providers import ModelError, ModelReply, get_provider
 from core.schemas import (
     MAX_CODE_CHARS,
@@ -24,6 +25,7 @@ from core.schemas import (
     CommitResult,
     Decision,
     GuardEvaluation,
+    ModelRates,
     OwaspTag,
     OwaspVerdict,
     Source,
@@ -372,6 +374,15 @@ def _classify_failure_reason(exc: Exception) -> str:
     return f"Guard error: classifier failed ({type(exc).__name__})."
 
 
+def classify_reservation(
+    model: ModelSettings, rates: ModelRates, payload: str
+) -> tuple[int, float]:
+    """What one classifier call reserves: the input token bound and the cost in GBP."""
+    provider = get_provider(model)
+    input_tokens = provider.classify_input_bound(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
+    return input_tokens, token_cost_gbp(rates, input_tokens, model.max_output_tokens)
+
+
 async def _attempt_classify(
     model: Any,
     payload: str,
@@ -401,8 +412,7 @@ async def _attempt_classify(
         if not model.api_key and not model.no_api_key:
             return fail("Guard error: no model API key is configured."), None, None
         provider = get_provider(model)
-        input_tokens = provider.classify_input_bound(SYSTEM_INSTRUCTION, payload, OwaspVerdict)
-        estimate = token_cost_gbp(rates, input_tokens, model.max_output_tokens)
+        input_tokens, estimate = classify_reservation(model, rates, payload)
         ttl_sec = budget_store.RESERVATION_TTL_TIMEOUTS * model.timeout_sec
         found = await tracker.atry_reserve(
             session_id, estimate, rates=rates, ttl_sec=ttl_sec,
@@ -578,6 +588,38 @@ async def _classify(
     except Exception as exc:
         logger.warning("classifier failed: %s", type(exc).__name__)
         return fail(_classify_failure_reason(exc))
+
+
+@dataclass(frozen=True)
+class ClassifierAttempt:
+    """What one budgeted classifier call gave."""
+
+    evaluation: GuardEvaluation | None  # None: a retryable 429 or 503
+    error: ModelError | None
+    charge: CommitResult | None  # None: released, or never reserved
+
+
+async def classify_once(
+    tool_name: str, args: dict, session_id: str, model: ModelSettings, rates: ModelRates
+) -> ClassifierAttempt:
+    """One budgeted call of this model: no retry, no fallback, no audit entry.
+
+    For measuring a model (evals). The guard itself uses _classify. A cancellation
+    passes through, as CommitCancelled if the call was charged.
+    """
+    start = time.perf_counter()
+    passed = [Stage.BUDGET, Stage.REGEX]
+    try:
+        payload = classifier_payload(tool_name, args)
+        tracker = budget_store.get_tracker()
+    except Exception as exc:
+        logger.warning("classifier failed: %s", type(exc).__name__)
+        reason = _classify_failure_reason(exc)
+        return ClassifierAttempt(error_block(reason, passed, _elapsed_ms(start)), None, None)
+    evaluation, error, charge = await _attempt_classify(
+        model, payload, session_id, rates, tracker, None, None, passed, start, 0.0, False
+    )
+    return ClassifierAttempt(evaluation, error, charge)
 
 
 async def evaluate_owasp_policy(tool_name: str, args: dict, session_id: str) -> GuardEvaluation:

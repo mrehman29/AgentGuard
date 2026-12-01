@@ -36,6 +36,7 @@ Request (web API or MCP client)
 | `core/` | Pipeline, regex gate and classifier, model providers, budget ledger, authentication, schemas, settings |
 | `sandbox/` | Docker and Cloud Run providers, the worker and its image |
 | `app/` | Web API, demo agent, console (`app/static/`), MCP server |
+| `evals/` | [Classifier evaluation](docs/classifier_evaluation.md): labelled cases, limits and results |
 | `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
 | `tests/` | Test suite |
 | `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md) |
@@ -406,9 +407,13 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 2294 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 2878 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2221 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2805 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+
+### Classifier evaluation
+
+`.venv/bin/python -m evals plan` shows what a measurement of the configured classifier would call and reserve, and makes no call. A live, billed run needs `--run` and every limit: see [Classifier evaluation](docs/classifier_evaluation.md). The test suite never makes one.
 
 ## Continuous integration
 
@@ -525,7 +530,7 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 - The regex gate can be bypassed (string building, import aliases, unusual spellings, other languages and more). It is not a security boundary.
 - It also has false positives: text that only discusses `rm -rf`, `eval(`, `.env` or "ignore all previous instructions" is blocked.
 - The classifier can be wrong, in either direction.
-- The classifier's accuracy has not been measured. It has been checked live on a [small sample](#live-measurements) only; the automated tests use fake responses.
+- The classifier's accuracy has not been measured. A [labelled set and an accuracy gate](docs/classifier_evaluation.md) exist, but no model has been run through them. It has been checked live on a [small sample](#live-measurements) only; the automated tests use fake responses.
 - API rate limits cause blocks: a rejected call fails closed, so legitimate actions are refused too.
 
 **Budget**
