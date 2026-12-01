@@ -3,20 +3,26 @@
 Every estimate (rates, caps, timeouts, reserve sizes) comes from here.
 """
 
+import asyncio
+import io
 import ipaddress
 import logging
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
+from core import secrets
 from core.model_settings import ModelProfile, ModelSettingsStoreError, load_store
 from core.schemas import ModelRates
+from core.secrets import ConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +75,6 @@ OPENAI_SETTINGS = (
 )
 STRUCTURED_OUTPUTS = ("json_schema", "json_object")
 OUTPUT_LIMIT_PARAMS = ("max_completion_tokens", "max_tokens")
-
-
-class ConfigError(ValueError):
-    """A setting is missing or invalid."""
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,8 @@ class Settings:
     model_retry_backoff_sec: float = 0.5
     classifier_fallback: ModelSettings | None = None
     agent_fallback: ModelSettings | None = None
+    secret_cache_ttl_sec: float = secrets.DEFAULT_CACHE_TTL_SEC
+    secret_permissions_mode: str = secrets.PERMISSIONS_MODES[0]
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -386,19 +390,34 @@ def _same_file(one: str, other: str) -> bool:
         return False
 
 
-def _read_env_values() -> dict[str, str]:
-    values = {k: v for k, v in dotenv_values(PROJECT_ROOT / ".env").items() if v is not None}
+def read_env() -> tuple[dict[str, str], bool, bool]:
+    """Settings as text, whether there is a .env file, and whether others may access it."""
+    text, too_open = secrets.read_env_file(str(PROJECT_ROOT / ".env"))
+    parsed = dotenv_values(stream=io.StringIO(text or ""))
+    values = {k: v for k, v in parsed.items() if v is not None}
     values.update(os.environ)
-    return values
+    return values, text is not None, too_open
+
+
+def _read_env_values() -> dict[str, str]:
+    return read_env()[0]
 
 
 def get_env_model_defaults() -> tuple[ModelSettings, ModelSettings]:
-    """Return the (classifier, agent) ModelSettings configured via .env and os.environ only."""
+    """Return the (classifier, agent) ModelSettings configured via .env and os.environ only.
+
+    May wait for a secret manager: not for the event loop.
+    """
     return _build_env_models(_read_env_values())[0:2]
 
 
+async def aget_env_model_defaults() -> tuple[ModelSettings, ModelSettings]:
+    """get_env_model_defaults, off the event loop."""
+    return await asyncio.to_thread(get_env_model_defaults)
+
+
 def _build_env_models(
-    values: dict[str, str],
+    values: dict[str, str], *, read_keys: bool = True
 ) -> tuple[ModelSettings, ModelSettings, ModelSettings | None, ModelSettings | None, int]:
     """Parse env/.env model settings and return (classifier, agent, reserve_input_tokens)."""
 
@@ -435,12 +454,9 @@ def _build_env_models(
             raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
         return runtime
 
-    def _api_key(name: str) -> str:
-        key = _text(name, "")
-        # It is sent in an HTTP header. The message must not include it.
-        if not all("!" <= char <= "~" for char in key):
-            raise ConfigError(f"{name} must be printable ASCII without spaces")
-        return key
+    _api_key: Callable[[str], str] = partial(
+        secrets.resolve_api_key, values=values, read=read_keys
+    )
 
     def _flag(name: str) -> bool | None:
         """None if unset."""
@@ -605,7 +621,7 @@ def _build_env_models(
     def _fallback_model(role: str, primary: ModelSettings) -> ModelSettings | None:
         prefix = f"{role}_FALLBACK"
         fields = (
-            "PROVIDER", "BASE_URL", "MODEL", "API_KEY",
+            "PROVIDER", "BASE_URL", "MODEL", "API_KEY", "API_KEY_FILE", "API_KEY_SECRET",
             "INPUT_COST_PER_1M_USD", "OUTPUT_COST_PER_1M_USD",
             "TIMEOUT_SEC", "MAX_OUTPUT_TOKENS", "RESERVE_INPUT_TOKENS",
             *OPENAI_SETTINGS,
@@ -629,9 +645,28 @@ def get_settings() -> Settings:
     """Return current settings. Real environment variables override .env.
 
     .env values are not written to os.environ, so child processes do not
-    inherit the API key.
+    inherit the API key. Keys in files are read each time. A key in a secret manager
+    may be fetched: code on the event loop uses aget_settings.
     """
-    values = _read_env_values()
+    return _settings(_read_env_values(), read_keys=True)
+
+
+async def aget_settings() -> Settings:
+    """get_settings, off the event loop."""
+    return await asyncio.to_thread(get_settings)
+
+
+def get_settings_without_secrets() -> Settings:
+    """Settings for code that calls no model: paths, modes and caps.
+
+    As get_settings, but a key in a file or a secret manager is neither read nor
+    fetched, and is not in the result. So this never waits for a network, and the
+    ledger, the key database and cleanup do not depend on a secret manager.
+    """
+    return _settings(_read_env_values(), read_keys=False)
+
+
+def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
 
     def _text(name: str, default: str) -> str:
         return values.get(name, "").strip() or default
@@ -666,7 +701,10 @@ def get_settings() -> Settings:
             raise ConfigError("SANDBOX_DOCKER_RUNTIME must be a runtime name")
         return runtime
 
-    classifier, agent, classifier_fallback, agent_fallback, reserve_input_tokens = _build_env_models(values)
+    classifier, agent, classifier_fallback, agent_fallback, reserve_input_tokens = _build_env_models(
+        values, read_keys=read_keys
+    )
+    secrets.allow_symlinks(values)  # checked even if nothing uses it
 
     model_max_retries = _number("MODEL_MAX_RETRIES", 2, int, allow_zero=True)
     if not 0 <= model_max_retries <= 5:
@@ -855,6 +893,8 @@ def get_settings() -> Settings:
         model_retry_backoff_sec=model_retry_backoff_sec,
         classifier_fallback=classifier_fallback,
         agent_fallback=agent_fallback,
+        secret_cache_ttl_sec=secrets.cache_ttl_sec(values),
+        secret_permissions_mode=secrets.permissions_mode(values),
     )
 
 

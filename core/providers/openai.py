@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import httpx2
 from pydantic import BaseModel
 
+from core import secrets
 from core.config import is_loopback
 from core.providers import transport
 from core.providers.base import (
@@ -304,6 +305,9 @@ class OpenAIProvider(ModelProvider):
             raise ModelError(type(exc).__name__, billable=transport.may_be_billed(exc)) from None
         # The body of a failed reply is not read: the server controls that text.
         if response.status_code != 200:
+            if response.status_code in (401, 403):
+                # The key may have been rotated. The next request's settings fetch it again.
+                secrets.invalidate_by_value(model.api_key)
             raise ModelError(
                 "HTTPStatus",
                 response.status_code,

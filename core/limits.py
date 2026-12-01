@@ -25,7 +25,7 @@ from typing import Any, TypeVar
 from uuid import uuid4
 
 from core import auth
-from core.config import Settings, get_settings
+from core.config import Settings, aget_settings, get_settings, get_settings_without_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,7 @@ def _create_schema(db: sqlite3.Connection) -> None:
 
 @contextmanager
 def _database(path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    db_path = path if path is not None else get_settings().limits_db_path
+    db_path = path if path is not None else get_settings_without_secrets().limits_db_path
     _prepare_file(db_path)
     db = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SEC, isolation_level=None)
     try:
@@ -260,6 +260,7 @@ class RateLimiter:
     async def acheck_and_consume(
         self, key: str, *, settings: Settings | None = None
     ) -> RateLimitDecision:
+        settings = settings or get_settings_without_secrets()
         return await _run(partial(self.check_and_consume_sync, key, settings=settings))
 
 
@@ -339,6 +340,7 @@ class RunConcurrencyLimiter:
                 raise
 
     async def aacquire(self, key: str, *, settings: Settings | None = None) -> str | None:
+        settings = settings or await aget_settings()
         return await _run(partial(self.acquire_sync, key, settings=settings))
 
     async def arelease(self, lease_id: str) -> None:
@@ -351,6 +353,8 @@ class RunConcurrencyLimiter:
         *,
         settings: Settings | None = None,
     ) -> bool:
+        if ttl_sec is None:
+            settings = settings or await aget_settings()
         return await _run(partial(self.renew_sync, lease_id, ttl_sec, settings=settings))
 
 
@@ -425,7 +429,7 @@ class SandboxSlotPool:
 
     @asynccontextmanager
     async def acquire(self, *, settings: Settings | None = None) -> AsyncIterator[int]:
-        cfg = settings or get_settings()
+        cfg = settings or await aget_settings()
         directory = self._slots_dir or (cfg.limits_db_path.parent / "sandbox_slots")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)

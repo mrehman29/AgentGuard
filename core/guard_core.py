@@ -16,7 +16,7 @@ from typing import Any
 
 from core import audit, budget_store, metering
 from core.audit import DecisionTrace, classifier_payload
-from core.config import ModelSettings, get_settings, token_cost_gbp
+from core.config import ModelSettings, aget_settings, token_cost_gbp
 from core.providers import ModelError, ModelReply, get_provider
 from core.schemas import (
     MAX_CODE_CHARS,
@@ -528,7 +528,7 @@ async def _classify(
         return error_block(reason, list(passed), _elapsed_ms(start), cost, estimated)
 
     try:
-        settings = get_settings()
+        settings = await aget_settings()
         payload = classifier_payload(tool_name, args)
         tracker = budget_store.get_tracker()
 
@@ -650,7 +650,7 @@ async def evaluate_action(
         tracker = budget_store.get_tracker()
         status: BudgetStatus = await tracker.acheck_budget(session_id)
         if status.is_exceeded:
-            settings = get_settings()
+            settings = await aget_settings()
             reason = await tracker.abudget_refusal(
                 session_id, settings.rates_for(settings.classifier)
             )

@@ -28,7 +28,7 @@ from core.config import (
     MAX_AMOUNT_NANO,
     NANO_PER_GBP,
     amount_nano,
-    get_settings,
+    get_settings_without_secrets,
     token_cost_nano,
 )
 from core.schemas import (
@@ -409,7 +409,7 @@ async def _wait_out(
 
 class SessionBudgetTracker:
     def __init__(self) -> None:
-        self._path = get_settings().sqlite_db_path
+        self._path = get_settings_without_secrets().sqlite_db_path
         self._path.parent.mkdir(parents=True, exist_ok=True)
         # Held shared while this tracker exists, so restore and upgrades can refuse.
         lock_fd = open_current_ledger(self._path, timeout=BUSY_TIMEOUT_MS / 1000)
@@ -446,7 +446,7 @@ class SessionBudgetTracker:
         self, db: sqlite3.Connection, session_key_str: str, now: float
     ) -> _Position:
         """now is this transaction's one reading of the clock."""
-        settings = get_settings()
+        settings = get_settings_without_secrets()
         client_id, _ = split_session_key(session_key_str)
         row = db.execute(
             "SELECT cap_nano FROM session_caps WHERE session_id = ?", (session_key_str,)

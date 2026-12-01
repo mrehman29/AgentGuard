@@ -538,7 +538,7 @@ async def test_sandbox_slot_pool_cross_process_and_sigkill(monkeypatch, tmp_path
 
         # DockerSandboxProvider.execute fails closed with exit_code=125.
         provider = DockerSandboxProvider()
-        monkeypatch.setattr("sandbox.docker_provider._remove_stale_containers", lambda: asyncio.sleep(0))
+        monkeypatch.setattr("sandbox.docker_provider._remove_stale_containers", lambda _: asyncio.sleep(0))
         result = await provider.execute(SandboxRequest(code="print(1)"))
         assert result.exit_code == UNAVAILABLE_EXIT_CODE
         assert "sandbox container limit reached" in result.stderr

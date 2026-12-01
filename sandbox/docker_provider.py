@@ -10,9 +10,10 @@ from contextlib import suppress
 from datetime import datetime
 from uuid import uuid4
 
-from core.config import Settings, get_settings
+from core.config import Settings, aget_settings
 from core.limits import SandboxBusyError, sandbox_slot_pool
 from core.schemas import MAX_OUTPUT_CHARS, SandboxRequest, SandboxResult
+from core.secrets import DOCKER_ENV_ALLOWLIST, scrubbed_child_env
 from sandbox.base import SandboxProvider
 from sandbox.subprocesses import close_process
 
@@ -138,20 +139,21 @@ async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
         stream.close()
 
 
-def _docker_argv() -> list[str]:
+def _docker_argv(settings: Settings) -> list[str]:
     """The start of every docker command, so all of them reach the same daemon."""
-    host = get_settings().sandbox_docker_host
+    host = settings.sandbox_docker_host
     return ["docker", "--host", host] if host else ["docker"]
 
 
-async def _docker(*args: str) -> tuple[int, str, str]:
+async def _docker(settings: Settings, *args: str) -> tuple[int, str, str]:
     """Run a short docker command. Returns (exit code, stdout, stderr)."""
     try:
         process = await asyncio.create_subprocess_exec(
-            *_docker_argv(),
+            *_docker_argv(settings),
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=scrubbed_child_env(DOCKER_ENV_ALLOWLIST),
         )
     except OSError as exc:
         return UNAVAILABLE_EXIT_CODE, "", type(exc).__name__
@@ -168,17 +170,19 @@ async def _docker(*args: str) -> tuple[int, str, str]:
     )
 
 
-async def _remove(name: str) -> None:
-    code, _, stderr = await _docker("rm", "-f", name)
+async def _remove(name: str, settings: Settings) -> None:
+    code, _, stderr = await _docker(settings, "rm", "-f", name)
     if code != 0 and "No such container" not in stderr and "already in progress" not in stderr:
         logger.error("could not remove container %s: %s", name, stderr[:500])
 
 
-async def _destroy(name: str, process: asyncio.subprocess.Process, io: asyncio.Future) -> None:
+async def _destroy(
+    name: str, process: asyncio.subprocess.Process, io: asyncio.Future, settings: Settings
+) -> None:
     """Kill the container by name, then the docker client, and leave nothing behind."""
     # The container may not exist yet, so repeat while the client is still running.
     for _ in range(KILL_ATTEMPTS):
-        code, _, _ = await _docker("rm", "-f", name)
+        code, _, _ = await _docker(settings, "rm", "-f", name)
         done, _pending = await asyncio.wait({io}, timeout=KILL_WAIT_SEC)
         if done or code == UNAVAILABLE_EXIT_CODE:  # finished, or docker is not answering
             break
@@ -190,13 +194,13 @@ async def _destroy(name: str, process: asyncio.subprocess.Process, io: asyncio.F
         await asyncio.wait({io})
     if not io.cancelled():
         io.exception()  # mark as retrieved
-    await _remove(name)
+    await _remove(name, settings)
 
 
 _swept = False
 
 
-async def _remove_stale_containers() -> None:
+async def _remove_stale_containers(settings: Settings) -> None:
     """Once per process: remove stopped containers that an earlier run left behind.
 
     `--rm` and the backstop never apply to a container that was created but not
@@ -207,7 +211,7 @@ async def _remove_stale_containers() -> None:
         return
     _swept = True
     code, listing, _ = await _docker(
-        "ps", "-a", "--format", "{{.Names}}",
+        settings, "ps", "-a", "--format", "{{.Names}}",
         "--filter", "status=created", "--filter", "status=exited", "--filter", "status=dead",
     )  # fmt: skip
     if code != 0:
@@ -216,7 +220,9 @@ async def _remove_stale_containers() -> None:
     names = [name for name in listing.split() if STALE_NAME.fullmatch(name)]
     if not names:
         return
-    _, details, _ = await _docker("inspect", "--format", "{{.Name}} {{.Created}}", *names)
+    _, details, _ = await _docker(
+        settings, "inspect", "--format", "{{.Name}} {{.Created}}", *names
+    )
     for line in details.splitlines():
         try:
             name, created = line.split(maxsplit=1)
@@ -225,12 +231,12 @@ async def _remove_stale_containers() -> None:
             continue
         if age >= STALE_AFTER_SEC:
             # No -f: a container that is running after all is left alone.
-            await _docker("rm", name.lstrip("/"))
+            await _docker(settings, "rm", name.lstrip("/"))
 
 
-async def _daemon_info() -> dict | None:
+async def _daemon_info(settings: Settings) -> dict | None:
     """`docker info`, or None if the daemon did not give a readable answer."""
-    code, stdout, _ = await _docker("info", "--format", "{{json .}}")
+    code, stdout, _ = await _docker(settings, "info", "--format", "{{json .}}")
     if code != 0:
         return None
     try:
@@ -269,18 +275,17 @@ def _rootless_problem(info: dict | None, settings: Settings) -> str | None:
 _warned_rootful = False
 
 
-async def _daemon_problem() -> str | None:
+async def _daemon_problem(settings: Settings) -> str | None:
     """Checked before every run and health check; nothing about it is cached.
 
     Without the rootless requirement, only warns once that the daemon is rootful.
     """
     global _warned_rootful
-    settings = get_settings()
     if settings.sandbox_require_rootless:
-        problem = _rootless_problem(await _daemon_info(), settings)
+        problem = _rootless_problem(await _daemon_info(settings), settings)
         return problem and f"rootless Docker is required: {problem}"
     if not _warned_rootful:
-        info = await _daemon_info()
+        info = await _daemon_info(settings)
         if info is not None:
             _warned_rootful = True
             if not _is_rootless(info):
@@ -296,19 +301,21 @@ class DockerSandboxProvider(SandboxProvider):
 
     async def execute(self, request: SandboxRequest) -> SandboxResult:
         wait_start = time.monotonic()
-        await _remove_stale_containers()
+        # Read once, so that the cleanup of a run reaches the daemon that ran it.
+        settings = await aget_settings()
+        await _remove_stale_containers(settings)
         try:
-            async with sandbox_slot_pool.acquire():  # waiting for a slot does not count against the deadline
-                return await self._run(request)
+            # Waiting for a slot does not count against the deadline.
+            async with sandbox_slot_pool.acquire(settings=settings):
+                return await self._run(request, settings)
         except (SandboxBusyError, OSError):
             return self._unavailable("sandbox container limit reached; try again later.", wait_start)
 
-    async def _run(self, request: SandboxRequest) -> SandboxResult:
+    async def _run(self, request: SandboxRequest, settings: Settings) -> SandboxResult:
         start = time.monotonic()
-        if problem := await _daemon_problem():
+        if problem := await _daemon_problem(settings):
             return self._unavailable(problem, start)
         name = f"agentguard-{uuid4().hex}"
-        settings = get_settings()
         runtime = settings.sandbox_docker_runtime
         marker = f"agentguard-start-{secrets.token_hex(16)}"
         out, err = _Capture(), _Capture()
@@ -317,7 +324,7 @@ class DockerSandboxProvider(SandboxProvider):
 
         try:
             process = await asyncio.create_subprocess_exec(
-                *_docker_argv(), "run", "--rm", "--name", name,
+                *_docker_argv(settings), "run", "--rm", "--name", name,
                 *(("--runtime", runtime) if runtime else ()),
                 *ISOLATION_FLAGS,
                 *BLANK_PROXY_FLAGS,
@@ -328,6 +335,7 @@ class DockerSandboxProvider(SandboxProvider):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=scrubbed_child_env(DOCKER_ENV_ALLOWLIST),
             )  # fmt: skip
         except OSError as exc:
             return self._unavailable(f"cannot run docker ({type(exc).__name__}).", start)
@@ -350,7 +358,7 @@ class DockerSandboxProvider(SandboxProvider):
         finally:
             # Also runs when the caller cancels; shield so cleanup finishes.
             if not completed:
-                await asyncio.shield(_destroy(name, process, io))
+                await asyncio.shield(_destroy(name, process, io, settings))
             else:
                 try:
                     if (
@@ -359,7 +367,7 @@ class DockerSandboxProvider(SandboxProvider):
                         or process.returncode == UNAVAILABLE_EXIT_CODE
                     ):
                         # A client that failed or was killed may have left the container.
-                        await asyncio.shield(_remove(name))
+                        await asyncio.shield(_remove(name, settings))
                 finally:
                     # wait() returns at once for a client that had already ended, even
                     # with its input unwritten, so the pipes may still be connected.
@@ -383,17 +391,17 @@ class DockerSandboxProvider(SandboxProvider):
 
     async def health_check(self) -> bool:
         """True when the daemon is acceptable and has the runtime and the sandbox image."""
-        await _remove_stale_containers()
-        if problem := await _daemon_problem():
+        settings = await aget_settings()
+        await _remove_stale_containers(settings)
+        if problem := await _daemon_problem(settings):
             logger.warning("Docker sandbox unavailable: %s", problem)
             return False
-        settings = get_settings()
         if settings.sandbox_docker_runtime:
-            info = await _daemon_info()
+            info = await _daemon_info(settings)
             runtimes = info.get("Runtimes") if info else None
             if not isinstance(runtimes, dict) or settings.sandbox_docker_runtime not in runtimes:
                 return False
-        code, _, _ = await _docker("image", "inspect", settings.sandbox_docker_image)
+        code, _, _ = await _docker(settings, "image", "inspect", settings.sandbox_docker_image)
         return code == 0
 
     def _unavailable(self, detail: str, start: float) -> SandboxResult:

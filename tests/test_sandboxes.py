@@ -33,7 +33,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from core import schemas
+from core import schemas, secrets
 from core.config import ConfigError, get_settings
 from core.schemas import SandboxRequest
 from sandbox import cloudrun_provider, docker_provider, get_sandbox_provider, subprocesses, worker
@@ -157,6 +157,95 @@ def test_worker_isolates_environment_and_directory(worker_url):
     assert "AGENTGUARD_CANARY" not in first[0] and "PATH" not in first[0]
     assert first[1] != second[1]
     assert not Path(first[1]).exists() and not Path(second[1]).exists()
+
+
+KEY_CANARIES = {
+    "GEMINI_API_KEY": "canary-one",
+    "CLASSIFIER_API_KEY": "canary-two",
+    "OPENAI_API_KEY": "canary-three",
+    "GOOGLE_API_KEY": "canary-four",
+    "AGENT_FALLBACK_API_KEY_FILE": "/canary/five",
+    "CLASSIFIER_API_KEY_SECRET": "gcp:canary-six",
+    "AUTH_DB_PATH": "/canary/seven",
+}
+
+
+def test_worker_isolates_environment_with_provider_key_canaries():
+    """Even a worker that was wrongly given keys runs code without them."""
+    with host_worker(**KEY_CANARIES) as (url, _):
+        result = post(url, "import os; print(sorted(os.environ))")
+    assert result["exit_code"] == 0
+    # The interpreter itself adds LC_CTYPE when there is no locale.
+    assert set(ast.literal_eval(result["stdout"])) <= {"LC_CTYPE"}
+
+
+@pytest.fixture
+def child_envs(monkeypatch):
+    """Every environment given to a child process of the providers."""
+    seen = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args, **kwargs):
+        seen.append((args, kwargs.get("env")))
+        return await real(*args, **kwargs)
+
+    for provider in (docker_provider, cloudrun_provider):
+        monkeypatch.setattr(provider.asyncio, "create_subprocess_exec", spy)
+    for name, value in KEY_CANARIES.items():
+        monkeypatch.setenv(name, value)
+    return seen
+
+
+def assert_scrubbed(env):
+    assert env is not None and not set(KEY_CANARIES) & set(env)
+    assert "canary" not in " ".join([*env, *env.values()])
+
+
+async def test_docker_provider_scrubs_env_for_docker_cli(fake_docker, child_envs, monkeypatch):
+    # A reference that is not valid would stop the settings being read.
+    for name in ("CLASSIFIER_API_KEY_SECRET", "AGENT_FALLBACK_API_KEY_FILE"):
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("AUTH_DB_PATH")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    key = fake_docker.base / "canary-file"
+    key.write_text("canary-eight\n")
+    key.chmod(0o600)
+    monkeypatch.setenv("GEMINI_API_KEY_FILE", str(key))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/canary/adc.json")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/test.sock")
+    monkeypatch.setattr(docker_provider, "_swept", False)
+    monkeypatch.setattr(docker_provider, "_warned_rootful", False)
+    assert await DockerSandboxProvider().health_check()
+    assert (await docker_run("print(1)")).stdout == "ran\n"
+    commands = {args[1] for args, _ in child_envs}
+    assert {"ps", "info", "image", "run"} <= commands
+    for _, env in child_envs:
+        assert_scrubbed(env)
+        assert set(env) <= set(secrets.DOCKER_ENV_ALLOWLIST)
+        assert env["PATH"] == str(fake_docker.base)
+        assert env["DOCKER_HOST"] == "unix:///run/test.sock"
+
+
+async def test_cloudrun_provider_scrubs_env_for_gcloud_cli(tmp_path, child_envs, monkeypatch):
+    seen = tmp_path / "seen"
+    fake_gcloud(tmp_path, monkeypatch, f"/usr/bin/env > {seen}; echo header.payload.signature")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/adc.json")
+    assert await cloudrun_provider._gcloud_identity_token() == "header.payload.signature"
+    [(_, env)] = child_envs
+    assert_scrubbed(env)
+    assert set(env) <= set(secrets.GCLOUD_ENV_ALLOWLIST)
+    assert env["PATH"] == str(tmp_path)
+    assert env["GOOGLE_APPLICATION_CREDENTIALS"] == "/tmp/adc.json"
+    # What the command itself saw, not only what it was given.
+    assert "canary" not in seen.read_text()
+
+
+def test_no_allowlist_names_a_provider_key():
+    for name in (*secrets.DOCKER_ENV_ALLOWLIST, *secrets.GCLOUD_ENV_ALLOWLIST):
+        assert not name.endswith(("_API_KEY", "_FILE", "_SECRET")) or name in (
+            "SSL_CERT_FILE", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"
+        )
+        assert not name.startswith(("AUTH_", "CLASSIFIER_", "AGENT_", "GEMINI_", "OPENAI_"))
 
 
 def test_worker_memory_is_not_readable(worker_url):
@@ -1142,19 +1231,22 @@ async def test_stale_containers_are_removed_once(monkeypatch):
 async def test_stale_sweep_retries_after_docker_failed(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(docker_provider, "_swept", False)
-    await docker_provider._remove_stale_containers()
+    await docker_provider._remove_stale_containers(get_settings())
     assert docker_provider._swept is False
 
 
 async def test_docker_parallel_runs_are_limited(monkeypatch):
     active, peak = 0, 0
+    full, release = asyncio.Event(), asyncio.Event()
 
-    async def fake_run(self, request):
+    async def fake_run(self, request, settings):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
+        if active >= limit:
+            full.set()
         try:
-            await asyncio.sleep(0.02)
+            await release.wait()
         finally:
             active -= 1
         return request.code
@@ -1162,10 +1254,15 @@ async def test_docker_parallel_runs_are_limited(monkeypatch):
     monkeypatch.setattr(DockerSandboxProvider, "_run", fake_run)
     limit = docker_provider.MAX_PARALLEL_RUNS
     tasks = [asyncio.create_task(docker_run(str(i))) for i in range(limit * 3)]
-    await asyncio.sleep(0.01)
-    tasks[-1].cancel()  # while waiting for a slot
-    tasks[0].cancel()  # while holding one
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        # Settings are read in a thread first, so tasks get here in any order.
+        async with asyncio.timeout(30):
+            await full.wait()
+        tasks[-1].cancel()  # while waiting for a slot
+        tasks[0].cancel()  # while holding one
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     assert peak == limit
     assert results[1:-1] == [str(i) for i in range(1, limit * 3 - 1)]
     assert await docker_run("after") == "after"  # no slot was lost
@@ -1357,7 +1454,7 @@ async def test_rootless_requirement_refuses_this_rootful_daemon(monkeypatch, con
 async def test_stale_creation_time_may_contain_a_space(fake_docker, monkeypatch):
     (fake_docker.base / "created").write_text("2000-01-01 00:00:00+00:00")
     monkeypatch.setattr(docker_provider, "_swept", False)
-    await docker_provider._remove_stale_containers()
+    await docker_provider._remove_stale_containers(get_settings())
     assert ["rm", "agentguard-" + "0" * 32] in fake_docker.calls("rm")
 
 
