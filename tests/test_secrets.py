@@ -749,6 +749,39 @@ def test_a_redirect_of_a_grant_is_not_followed(monkeypatch, recorders, manager):
 
 
 @posix
+def test_netrc_credentials_are_not_sent(monkeypatch, recorders, manager, tmp_path):
+    """Google's real transport, from its session on."""
+    source, token_url = "http://169.254.169.254/id", "https://sts.example/t"
+    netrc = key_file(
+        tmp_path / "netrc",
+        f"machine 169.254.169.254 login u password {CANARY}\n"
+        f"machine sts.example login u password {CANARY}\n",
+    )
+    monkeypatch.setenv("NETRC", str(netrc))
+    assert requests.sessions.get_netrc_auth(source) == ("u", CANARY)  # it would be used
+    credentials_file(
+        recorders.gcloud_path, "external_account", token_url=token_url,
+        credential_source={"url": source, "headers": {"Metadata": "True"}},
+    )
+    sent = {}
+
+    def send(self, request, **kwargs):
+        sent[request.url] = request.headers
+        response = requests.Response()
+        response.status_code, response.request, response.url = 200, request, request.url
+        response.raw = io.BytesIO(json.dumps({
+            "access_token": "t", "expires_in": 3600, "token_type": "Bearer",
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        }).encode())
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    assert get_settings().classifier.api_key == "key-v1"
+    assert sent[source]["Metadata"] == "True"
+    assert "Authorization" not in sent[source] and "Authorization" not in sent[token_url]
+
+
+@posix
 def test_the_metadata_service_is_read_over_plain_http(monkeypatch, recorders, manager):
     """The library's own requests to it, which the check must let through."""
     urls = []

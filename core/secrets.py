@@ -392,6 +392,8 @@ def _access_token() -> str:
             raise _FetchError(HTTP_REFUSED)
         # A redirect could lead to plain HTTP, and the library would follow it.
         kwargs["allow_redirects"] = False
+        # Without one, requests would send what ~/.netrc or NETRC has for the host.
+        kwargs.setdefault("auth", lambda prepared: prepared)
         # For these the library would look for a certificate of its own, and SecureConnect's
         # may come from a command. The check above cannot see a file made after it.
         mtls = google.auth.transport._mtls_helper.is_mtls_endpoint(url)
