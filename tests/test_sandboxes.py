@@ -1237,13 +1237,16 @@ async def test_stale_sweep_retries_after_docker_failed(monkeypatch, tmp_path):
 
 async def test_docker_parallel_runs_are_limited(monkeypatch):
     active, peak = 0, 0
+    full, release = asyncio.Event(), asyncio.Event()
 
     async def fake_run(self, request, settings):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
+        if active >= limit:
+            full.set()
         try:
-            await asyncio.sleep(0.02)
+            await release.wait()
         finally:
             active -= 1
         return request.code
@@ -1251,11 +1254,15 @@ async def test_docker_parallel_runs_are_limited(monkeypatch):
     monkeypatch.setattr(DockerSandboxProvider, "_run", fake_run)
     limit = docker_provider.MAX_PARALLEL_RUNS
     tasks = [asyncio.create_task(docker_run(str(i))) for i in range(limit * 3)]
-    while active < limit:  # settings are read in a thread first
-        await asyncio.sleep(0.001)
-    tasks[-1].cancel()  # while waiting for a slot
-    tasks[0].cancel()  # while holding one
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        # Settings are read in a thread first, so tasks get here in any order.
+        async with asyncio.timeout(30):
+            await full.wait()
+        tasks[-1].cancel()  # while waiting for a slot
+        tasks[0].cancel()  # while holding one
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     assert peak == limit
     assert results[1:-1] == [str(i) for i in range(1, limit * 3 - 1)]
     assert await docker_run("after") == "after"  # no slot was lost
