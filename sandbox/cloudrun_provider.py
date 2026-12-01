@@ -9,8 +9,9 @@ from pathlib import Path
 
 import httpx
 
-from core.config import get_settings
+from core.config import Settings, aget_settings
 from core.schemas import MAX_OUTPUT_CHARS, SandboxRequest, SandboxResult
+from core.secrets import GCLOUD_ENV_ALLOWLIST, scrubbed_child_env
 from sandbox.base import SandboxProvider
 from sandbox.subprocesses import close_process
 
@@ -49,6 +50,7 @@ async def _gcloud_identity_token() -> str:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=scrubbed_child_env(GCLOUD_ENV_ALLOWLIST),
         )  # fmt: skip
     except OSError:
         raise _Unavailable("gcloud was not found.") from None
@@ -77,8 +79,8 @@ def _forget_token() -> None:
     _cached_token = None
 
 
-def _base_url() -> httpx.URL:
-    raw = get_settings().cloudrun_sandbox_url.rstrip("/")
+def _base_url(settings: Settings) -> httpx.URL:
+    raw = settings.cloudrun_sandbox_url.rstrip("/")
     if not raw:
         raise _Unavailable("CLOUDRUN_SANDBOX_URL is not set.")
     try:
@@ -94,7 +96,7 @@ def _base_url() -> httpx.URL:
 
 async def _call(method: str, path: str, body: dict | None = None) -> bytes:
     """Authenticated request to the worker. Returns the body of a 200 response."""
-    url = _base_url()
+    url = _base_url(await aget_settings())
     target = url.copy_with(path=url.path.rstrip("/") + path)
     async with httpx.AsyncClient(timeout=None, trust_env=url.scheme == "https") as client:
         for attempt in (1, 2):

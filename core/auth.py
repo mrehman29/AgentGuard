@@ -37,7 +37,7 @@ from starlette._utils import get_route_path  # the path the router matches
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from core.budget_store import client_refusal, only_dots, split_session_key
-from core.config import get_settings
+from core.config import get_settings_without_secrets
 from core.schemas import (
     BudgetStatus,
     GuardEvaluation,
@@ -262,7 +262,7 @@ def _create_schema(db: sqlite3.Connection) -> None:
 
 @contextmanager
 def _database() -> Iterator[sqlite3.Connection]:
-    path = get_settings().auth_db_path
+    path = get_settings_without_secrets().auth_db_path
     _prepare_file(path)
     db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SEC, isolation_level=None)
     try:
@@ -355,7 +355,7 @@ def list_keys() -> list[tuple[str, str, str, bool]]:
 
 def _key_names() -> list[str]:
     # Disabled mode may have no key database, and listing must not make one.
-    if not get_settings().auth_db_path.exists():
+    if not get_settings_without_secrets().auth_db_path.exists():
         return []
     with _database() as db:
         return [row[0] for row in db.execute("SELECT DISTINCT name FROM api_keys")]
@@ -510,7 +510,7 @@ def _token_hash(token: str) -> str:
 
 def _insert_session(token_hash: str, key_id: str, replaced: Sequence[str]) -> bool:
     """Add a session for an active key and delete the sessions it replaces."""
-    lifetime = get_settings().console_session_hours * 3600
+    lifetime = get_settings_without_secrets().console_session_hours * 3600
     with _write_transaction() as db:
         now = time.time()
         db.execute("DELETE FROM console_sessions WHERE expires_at <= ?", (now,))
@@ -769,7 +769,7 @@ class _Identity:
 
 
 async def _identify(scope: Any, mcp: bool) -> _Identity:
-    if get_settings().auth_mode == "disabled":
+    if get_settings_without_secrets().auth_mode == "disabled":
         if _is_loopback(scope):
             return _Identity(LOCAL)
         return _Identity(status=403, reason="not a direct loopback request", always=True)

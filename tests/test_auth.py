@@ -653,7 +653,7 @@ def test_the_mode_in_the_env_file_is_also_used_as_written(monkeypatch, tmp_path,
     monkeypatch.delenv("AUTH_MODE")
     file = tmp_path / "env"
     file.write_text(line)
-    monkeypatch.setattr(config, "dotenv_values", lambda path: dotenv_values(file))
+    monkeypatch.setattr(config, "dotenv_values", lambda **_: dotenv_values(file))
     if mode is None:
         with pytest.raises(ConfigError, match="AUTH_MODE"):
             get_settings()

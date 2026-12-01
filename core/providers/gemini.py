@@ -12,6 +12,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
+from core import secrets
 from core.providers import transport
 from core.providers.base import (
     MAX_TOKEN_COUNT,
@@ -228,4 +229,7 @@ class GeminiProvider(ModelProvider):
         except (TimeoutError, ModelError):
             raise
         except Exception as exc:
+            if isinstance(exc, errors.APIError) and exc.code in (401, 403):
+                # The key may have been rotated. The next request's settings fetch it again.
+                secrets.invalidate_by_value(self.model.api_key)
             raise _error(exc) from None

@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings
+from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings_without_secrets
 from core.schemas import OwaspTag, Stage
 
 logger = logging.getLogger(__name__)
@@ -575,7 +575,7 @@ def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> No
         count, total_nano / NANO_PER_GBP,
     )
     try:
-        cap = get_settings().global_budget_cap_gbp
+        cap = get_settings_without_secrets().global_budget_cap_gbp
     except ConfigError:
         return
     (spent,) = conn.execute(
@@ -1627,7 +1627,7 @@ def main() -> None:
         if args.command in ("migrate", "prune"):
             settings = None
             if args.db is None or (args.command == "prune" and args.days is None):
-                settings = get_settings()
+                settings = get_settings_without_secrets()
             db_path = Path(args.db) if args.db else settings.sqlite_db_path
             _open_ledger(db_path).close()  # refused before anything is changed
             fd = open_current_ledger(db_path, timeout=10.0)
@@ -1653,7 +1653,7 @@ def main() -> None:
                 os.close(fd)
 
         elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock", "audit-export"):
-            db_path = Path(args.db) if args.db else get_settings().sqlite_db_path
+            db_path = Path(args.db) if args.db else get_settings_without_secrets().sqlite_db_path
             with _operator_ledger(db_path) as conn:
                 if args.command == "estimated":
                     _print_estimated(conn)

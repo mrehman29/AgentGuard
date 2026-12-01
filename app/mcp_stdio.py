@@ -22,8 +22,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.mcp_server import mcp
-from core import audit, auth, budget_store, limits
-from core.config import get_settings
+from core import audit, auth, budget_store, limits, secrets
+from core.config import aget_settings, get_settings
 from core.providers import aclose_clients
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,8 @@ async def arun_stdio(
     stdout: Any = None,
 ) -> None:
     """Run the MCP stdio server with a bounded stdin line reader."""
-    settings = get_settings()
+    await anyio.to_thread.run_sync(secrets.check_secret_permissions_at_startup)
+    settings = await aget_settings()  # also fetches any key kept in a secret manager
     bounded_stdin: Any = BoundedStdin(stdin_stream or sys.stdin.buffer, settings.max_request_body_bytes)
     try:
         async with stdio_server(stdin=bounded_stdin, stdout=stdout) as (read_stream, write_stream):

@@ -1116,8 +1116,12 @@ def broken_call(request, contract, server, monkeypatch):
         settings = get_settings()
         keyless = dataclasses.replace(settings.classifier, api_key="")
         broken = dataclasses.replace(settings, classifier=keyless, agent=keyless)
+
+        async def broken_settings():
+            return broken
+
         for caller in (guard_core, agent_loop):
-            monkeypatch.setattr(caller, "get_settings", lambda: broken)
+            monkeypatch.setattr(caller, "aget_settings", broken_settings)
     return "API key"
 
 

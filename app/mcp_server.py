@@ -24,7 +24,7 @@ from core.config import (
     DEFAULT_MCP_ALLOWED_HOSTS,
     ConfigError,
     Settings,
-    get_settings,
+    aget_settings,
 )
 from core.schemas import GuardEvaluation, error_block
 
@@ -56,16 +56,16 @@ def _listed(value: str, allowed: list[str]) -> bool:
     )
 
 
-def allows_host(host: str) -> bool:
+async def allows_host(host: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
-    settings = get_settings()
+    settings = await aget_settings()
     sync_transport_security(settings)
     return _listed(host, list(settings.mcp_allowed_hosts))
 
 
-def allows_origin(origin: str) -> bool:
+async def allows_origin(origin: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
-    settings = get_settings()
+    settings = await aget_settings()
     sync_transport_security(settings)
     return _listed(origin, list(settings.mcp_allowed_origins))
 
@@ -202,8 +202,8 @@ async def _check_stdio_rate_limit(principal: auth.Principal, tool: str) -> str |
     key = limits.client_key(principal)
     try:
         decision = await limits.rate_limiter.acheck_and_consume(key)
-    except (sqlite3.Error, limits.LimitsStoreError):
-        logger.exception("MCP %s limits store unavailable", tool)
+    except (sqlite3.Error, limits.LimitsStoreError, ConfigError):
+        logger.exception("MCP %s limits unavailable", tool)
         return "Guard error. Failing closed."
     if not decision.allowed:
         logger.warning("MCP %s refused: rate limit exceeded (client=%s)", tool, key)
@@ -323,9 +323,20 @@ async def guard_execute_sandbox(
         await _record_refusal(tracker, tr, guard, session_key(client, session_id), "execute")
         return _reply(guard, request_id)
 
+    try:
+        # Before the lease: nothing may fail between taking it and the block that returns it.
+        settings = await aget_settings()
+    except ConfigError:
+        logger.warning("MCP guard_execute_sandbox invalid config")
+        guard = error_block("Guard error. Failing closed.")
+        await _record_refusal(tracker, tr, guard, session_key(client, session_id), "execute")
+        return _reply(guard, request_id)
+
     key = limits.client_key(principal)
     try:
-        lease_id = await limits.acquire_lease_cancellable(limits.run_limiter, key)
+        lease_id = await limits.acquire_lease_cancellable(
+            limits.run_limiter, key, settings=settings
+        )
     except (sqlite3.Error, limits.LimitsStoreError):
         logger.exception("MCP guard_execute_sandbox limits store unavailable")
         return _reply(error_block("Guard error. Failing closed."), request_id)
@@ -336,7 +347,7 @@ async def guard_execute_sandbox(
         )
         return _reply(error_block("Too many concurrent runs for this client."), request_id)
 
-    ttl_sec = get_settings().run_lease_ttl_sec
+    ttl_sec = settings.run_lease_ttl_sec
     heartbeat = asyncio.create_task(
         limits.run_lease_heartbeat(limits.run_limiter, lease_id, ttl_sec)
     )

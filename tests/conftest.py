@@ -1,7 +1,7 @@
 import os
 import pytest
 import core.config
-from core import auth
+from core import auth, secrets
 
 # The default PRESET3_SESSION_CAP_GBP, without reading any .env or ambient environment
 core.config.dotenv_values = lambda *args, **kwargs: {}
@@ -17,6 +17,11 @@ ROLE_SETTINGS = tuple(
         "OUTPUT_LIMIT_PARAM", "TEMPERATURE", "REASONING_EFFORT", "NO_API_KEY", "FREE_MODEL",
         "RESERVE_INPUT_TOKENS",
     )
+)
+# As would where keys come from.
+SECRET_SETTINGS = (
+    *(name + ending for name in secrets.KEY_NAMES for ending in secrets.SOURCES),
+    "SECRET_CACHE_TTL_SEC", "SECRET_PERMISSIONS_MODE", "SECRET_ALLOW_SYMLINK_FILES",
 )
 
 
@@ -59,6 +64,9 @@ def pin_default_preset3_cap(monkeypatch):
         monkeypatch.delenv(name, raising=False)
         for role in ("CLASSIFIER_FALLBACK", "AGENT_FALLBACK"):
             monkeypatch.delenv(f"{role}_{name.split('_', 1)[1]}", raising=False)
+    for name in SECRET_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    secrets.clear_cache()
     monkeypatch.setenv("MODEL_MAX_RETRIES", "0")
     monkeypatch.delenv("MODEL_RETRY_BACKOFF_SEC", raising=False)
     monkeypatch.setattr(core.config, "dotenv_values", lambda *args, **kwargs: {})

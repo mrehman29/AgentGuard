@@ -16,7 +16,7 @@ from typing import Any
 import anyio
 
 from core import audit, budget_store, guard_core, metering
-from core.config import ConfigError, Settings, amount_nano, get_settings, token_cost_gbp, token_cost_nano
+from core.config import ConfigError, Settings, aget_settings, amount_nano, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
@@ -680,7 +680,7 @@ async def run_agent_workflow(
     if provider is not None:
         _validate_text(provider, "provider")
 
-    settings = get_settings()
+    settings = await aget_settings()
     tracker = budget_store.get_tracker()
     request_id = audit.new_request_id()
     run_id = f"run_{request_id}"  # a run's events name its audit id

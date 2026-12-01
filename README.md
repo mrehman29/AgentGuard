@@ -39,7 +39,7 @@ Request (web API or MCP client)
 | `evals/` | [Classifier evaluation](docs/classifier_evaluation.md): labelled cases, limits and results |
 | `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
 | `tests/` | Test suite |
-| `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md) |
+| `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md), [secrets management](docs/secrets_management.md) |
 
 ## Setup
 
@@ -51,10 +51,11 @@ cd AgentGuard
 uv venv --python 3.11 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 cp .env.example .env        # then set GEMINI_API_KEY in .env
+chmod 600 .env
 docker build -t agentguard-sandbox:latest sandbox
 ```
 
-`.env` is git-ignored. Never commit it. The sandbox never pulls an image at run time, so the `docker build` step is required. Rebuild after updating AgentGuard; the first build downloads the pinned base image.
+`.env` is git-ignored. Never commit it. Keys can be read from files or GCP Secret Manager instead: see [Secrets management](docs/secrets_management.md). The sandbox never pulls an image at run time, so the `docker build` step is required. Rebuild after updating AgentGuard; the first build downloads the pinned base image.
 
 Without an API key the server still starts and the regex and budget gates work, but every action that reaches the classifier is blocked, so nothing executes.
 
@@ -209,6 +210,10 @@ Settings come from `.env` in the project root; real environment variables overri
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEMINI_API_KEY` | empty | Gemini API key. Empty: the classifier blocks everything. |
+| `<KEY>_FILE`, `<KEY>_SECRET` | unset | Instead of any API key here or below: a file only its owner can access, or a `gcp:projects/.../secrets/.../versions/...` reference. See [Secrets management](docs/secrets_management.md), also for rotating keys without a restart. |
+| `SECRET_CACHE_TTL_SEC` | `300` | How long a value from a secret manager is kept (0 to 86400). |
+| `SECRET_PERMISSIONS_MODE` | `warn` | `refuse`: do not start with a `.env` that other users can access, instead of warning. |
+| `SECRET_ALLOW_SYMLINK_FILES` | `0` | `1`: key files and `.env` may be symbolic links. |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model, unless a role below sets its own. |
 | `INPUT_COST_PER_1M_USD` | `0.30` | Input token rate used for costing. |
 | `OUTPUT_COST_PER_1M_USD` | `2.50` | Output and thought token rate. |
@@ -241,7 +246,7 @@ Settings come from `.env` in the project root; real environment variables overri
 | `PRESET3_SESSION_CAP_GBP` | `0.0022` | Session cap for the runaway loop preset ([how to set it](#the-loop-presets-cap)). An older `.env` may still set `0.0017` or `0.002`, which are now too low. |
 | `PRESET3_MAX_STEPS` | `6` | Most steps the loop preset attempts. |
 
-Rates, timeouts, reserve sizes and output limits must be above zero (except the rates of a model [declared free](#openai-compatible-services)); a cap may be zero. The server does not start with an invalid setting. Restart it after changing `.env`.
+Rates, timeouts, reserve sizes and output limits must be above zero (except the rates of a model [declared free](#openai-compatible-services)); a cap may be zero. The server does not start with an invalid setting. Restart it after changing `.env` (a [rotated key](docs/secrets_management.md#rotating-a-key) needs no restart).
 
 ### Model per role
 
@@ -407,9 +412,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 2878 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3025 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2805 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2952 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 

@@ -24,14 +24,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import allows_host, allows_origin, mcp, sync_transport_security
-from core import audit, auth, budget_store, limits
+from core import audit, auth, budget_store, limits, secrets
 from core.budget_store import only_dots, session_key, split_session_key
 from core.config import (
     PROJECT_ROOT,
     ConfigError,
     ModelSettings,
-    get_env_model_defaults,
-    get_settings,
+    Settings,
+    aget_env_model_defaults,
+    aget_settings,
     profile_to_model_settings,
 )
 from core.model_settings import (
@@ -199,7 +200,9 @@ _mcp_app = mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    settings = get_settings()  # a bad setting stops the server here, with its name
+    # A bad setting stops the server here, with its name. Keys are fetched ahead of use.
+    await asyncio.to_thread(secrets.check_secret_permissions_at_startup)
+    settings = await aget_settings()
     sync_transport_security(settings)
     audit.warn_if_unbounded_input(settings)
     if warning := preset3_warning(settings):
@@ -294,7 +297,7 @@ class OriginMiddleware:
             origins = headers.getlist("origin")
             if origins:
                 origin = origins[0]
-                settings = get_settings()
+                settings = await aget_settings()
                 same_origin = _same_origin(origin, scope.get("scheme", "http"), headers.get("host", ""))
                 matched = (
                     _matched_configured_origin(origin, settings.allowed_origins)
@@ -306,7 +309,7 @@ class OriginMiddleware:
                 allowed = (
                     len(origins) == 1
                     and (same_origin or explicit_ok)
-                    and (not mcp_path or allows_origin(mcp_origin))
+                    and (not mcp_path or await allows_origin(mcp_origin))
                 )
                 if not allowed:
                     auth.log_refusal(scope, 403, "foreign origin")
@@ -338,7 +341,7 @@ class HostMiddleware:
             mcp_hosts: tuple[str, ...] = ()
         else:
             try:
-                settings = get_settings()
+                settings = await aget_settings()
             except ConfigError:
                 auth.log_refusal(scope, 503, "invalid configuration")
                 response = Response("Service unavailable.", status_code=503)
@@ -394,11 +397,11 @@ class McpHostMiddleware:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http" and auth.is_mcp_path(get_route_path(scope)):
             host = Headers(scope=scope).get("host", "")
-            if not allows_host(host):
+            if not await allows_host(host):
                 default_port = DEFAULT_PORTS.get(scope.get("scheme", "http"))
                 has_port = ":" in host and not (host.startswith("[") and host.endswith("]"))
                 canonical = f"{host}:{default_port}" if default_port is not None else ""
-                if not (host and not has_port and canonical and allows_host(canonical)):
+                if not (host and not has_port and canonical and await allows_host(canonical)):
                     auth.log_refusal(scope, 421, "host not allowed for MCP")
                     response = Response("Invalid Host header", status_code=421)
                     return await response(scope, receive, send)
@@ -491,7 +494,7 @@ class BodySizeLimitMiddleware:
                 return await response(scope, receive, send)
             content_length = int(content_lengths[0])
 
-        max_bytes = get_settings().max_request_body_bytes
+        max_bytes = (await aget_settings()).max_request_body_bytes
         if content_length > max_bytes:
             auth.log_refusal(scope, 413, "request body too large")
             response = JSONResponse(
@@ -662,11 +665,13 @@ def _unavailable(request: Request, exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail="Service unavailable.")
 
 
-def _session_info(principal: auth.Principal, token: str | None) -> dict[str, Any]:
+def _session_info(
+    principal: auth.Principal, token: str | None, settings: Settings
+) -> dict[str, Any]:
     return {
         "name": principal.name,
         "role": principal.role,
-        "auth_mode": get_settings().auth_mode,
+        "auth_mode": settings.auth_mode,
         # Only for the caller that the cookie identifies.
         "csrf_token": None if token is None else auth.csrf_token(token),
     }
@@ -695,14 +700,15 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
         secure=secure,
     )
     response.headers["Cache-Control"] = "no-store"
-    return _session_info(principal, token)
+    return _session_info(principal, token, await aget_settings())
 
 
 @app.get("/api/auth/session")
 async def get_auth_session(request: Request, response: Response) -> dict[str, Any]:
     principal = _principal(request)
     response.headers["Cache-Control"] = "no-store"
-    return _session_info(principal, request.scope.get(auth.SESSION_SCOPE_KEY))
+    token = request.scope.get(auth.SESSION_SCOPE_KEY)
+    return _session_info(principal, token, await aget_settings())
 
 
 @app.post("/api/auth/logout")
@@ -732,7 +738,7 @@ async def health_check(request: Request, response: Response) -> dict[str, Any]:
     if request.scope.get(auth.PRINCIPAL_SCOPE_KEY) is None:
         return {"status": "ok"}  # liveness only: provider checks need credentials
     response.headers["Cache-Control"] = "no-store"
-    settings = get_settings()
+    settings = await aget_settings()
     providers_health: dict[str, bool] = {}
     for name in PROVIDERS:
         try:
@@ -748,13 +754,15 @@ async def health_check(request: Request, response: Response) -> dict[str, Any]:
     }
 
 
-def _mcp_config(principal: auth.Principal, url: str, script_path: str) -> dict[str, Any]:
+def _mcp_config(
+    principal: auth.Principal, url: str, script_path: str, settings: Settings
+) -> dict[str, Any]:
     """How to connect an MCP client, as far as this caller may use it.
 
     In required mode everyone is given the HTTP form with a placeholder, never a
     key, and only an admin the stdio form, which needs the server's machine.
     """
-    required = get_settings().auth_mode == "required"
+    required = settings.auth_mode == "required"
     config: dict[str, Any] = {"url": url}
     if required:
         config["http"] = {
@@ -782,13 +790,15 @@ def _mcp_config(principal: auth.Principal, url: str, script_path: str) -> dict[s
 async def get_config(request: Request, response: Response) -> dict[str, Any]:
     principal = _principal(request)
     response.headers["Cache-Control"] = "no-store"
-    settings = get_settings()
+    settings = await aget_settings()
     script_path = str(PROJECT_ROOT / "app" / "mcp_stdio.py")
     base_url = str(request.base_url).rstrip("/")
     cap_formatted = f"£{settings.preset3_session_cap_gbp:.4f}"
     return {
         # Whose configuration this is: the console's cookie can have been replaced.
-        "viewer": _session_info(principal, request.scope.get(auth.SESSION_SCOPE_KEY)),
+        "viewer": _session_info(
+            principal, request.scope.get(auth.SESSION_SCOPE_KEY), settings
+        ),
         "presets": [
             {
                 "id": "safe",
@@ -819,7 +829,7 @@ async def get_config(request: Request, response: Response) -> dict[str, Any]:
         "global_cap_gbp": settings.global_budget_cap_gbp if principal.is_admin else None,
         "providers": list(PROVIDERS.keys()),
         "default_provider": settings.sandbox_provider,
-        "mcp": _mcp_config(principal, f"{base_url}/mcp", script_path),
+        "mcp": _mcp_config(principal, f"{base_url}/mcp", script_path, settings),
     }
 
 
@@ -836,8 +846,8 @@ def _env_model_summary(model: ModelSettings) -> dict[str, Any]:
     }
 
 
-def _model_settings_state(store: ModelSettingsStore) -> dict[str, Any]:
-    env_classifier, env_agent = get_env_model_defaults()
+async def _model_settings_state(store: ModelSettingsStore) -> dict[str, Any]:
+    env_classifier, env_agent = await aget_env_model_defaults()
     return {
         "classifier_provider_id": store.classifier_provider_id,
         "agent_provider_id": store.agent_provider_id,
@@ -849,8 +859,8 @@ def _model_settings_state(store: ModelSettingsStore) -> dict[str, Any]:
     }
 
 
-def _load_model_store() -> tuple[Path, ModelSettingsStore]:
-    path = get_settings().model_settings_path
+async def _load_model_store() -> tuple[Path, ModelSettingsStore]:
+    path = (await aget_settings()).model_settings_path
     try:
         return path, load_store(path)
     except ModelSettingsStoreError as exc:
@@ -938,8 +948,8 @@ def _snapshot_store(store: ModelSettingsStore) -> ModelSettingsStore:
 async def get_model_settings(request: Request, response: Response) -> dict[str, Any]:
     _admin(request)
     response.headers["Cache-Control"] = "no-store"
-    _, store = _load_model_store()
-    return _model_settings_state(store)
+    _, store = await _load_model_store()
+    return await _model_settings_state(store)
 
 
 @app.post("/api/model-settings/providers", status_code=201)
@@ -949,7 +959,7 @@ async def create_model_provider(
     principal = _admin(request)
     response.headers["Cache-Control"] = "no-store"
     async with _MODEL_SETTINGS_LOCK:
-        path, store = _load_model_store()
+        path, store = await _load_model_store()
         pid = req.id.strip() if req.id is not None else slugify_profile_id(req.name, set(store.providers))
         if pid in store.providers:
             raise HTTPException(status_code=409, detail="Provider profile already exists.")
@@ -983,7 +993,7 @@ async def create_model_provider(
             action="create",
             profile_id=profile.id,
         )
-        return _model_settings_state(store)
+        return await _model_settings_state(store)
 
 
 @app.put("/api/model-settings/providers/{provider_id}")
@@ -993,7 +1003,7 @@ async def update_model_provider(
     principal = _admin(request)
     response.headers["Cache-Control"] = "no-store"
     async with _MODEL_SETTINGS_LOCK:
-        path, store = _load_model_store()
+        path, store = await _load_model_store()
         existing = store.providers.get(provider_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Provider profile not found.")
@@ -1049,7 +1059,7 @@ async def update_model_provider(
             action="update",
             profile_id=provider_id,
         )
-        return _model_settings_state(store)
+        return await _model_settings_state(store)
 
 
 @app.delete("/api/model-settings/providers/{provider_id}")
@@ -1059,7 +1069,7 @@ async def delete_model_provider(
     principal = _admin(request)
     response.headers["Cache-Control"] = "no-store"
     async with _MODEL_SETTINGS_LOCK:
-        path, store = _load_model_store()
+        path, store = await _load_model_store()
         existing = store.providers.get(provider_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Provider profile not found.")
@@ -1079,7 +1089,7 @@ async def delete_model_provider(
             action="delete",
             profile_id=provider_id,
         )
-        return _model_settings_state(store)
+        return await _model_settings_state(store)
 
 
 @app.put("/api/model-settings/roles")
@@ -1089,7 +1099,7 @@ async def update_model_roles(
     principal = _admin(request)
     response.headers["Cache-Control"] = "no-store"
     async with _MODEL_SETTINGS_LOCK:
-        path, store = _load_model_store()
+        path, store = await _load_model_store()
         classifier_id = (
             req.classifier_provider_id
             if "classifier_provider_id" in req.model_fields_set
@@ -1106,7 +1116,7 @@ async def update_model_roles(
         ):
             if pid is not None and pid not in store.providers:
                 raise HTTPException(status_code=422, detail=f"Unknown {role_name}.")
-        env_classifier, _ = get_env_model_defaults()
+        env_classifier, _ = await aget_env_model_defaults()
         audit_classifier = (
             store.providers[classifier_id] if classifier_id is not None else env_classifier
         )
@@ -1123,7 +1133,7 @@ async def update_model_roles(
             action="roles",
             profile_id=f"{classifier_id or 'default'}/{agent_id or 'default'}",
         )
-        return _model_settings_state(store)
+        return await _model_settings_state(store)
 
 
 @app.post("/api/model-settings/test")
@@ -1132,7 +1142,7 @@ async def test_model_provider(
 ) -> dict[str, Any]:
     principal = _admin(request)
     response.headers["Cache-Control"] = "no-store"
-    _, store = _load_model_store()
+    _, store = await _load_model_store()
     existing = store.providers.get(req.provider_id) if req.provider_id else None
     if req.provider_id and existing is None:
         raise HTTPException(status_code=404, detail="Provider profile not found.")
@@ -1205,7 +1215,7 @@ async def test_model_provider(
     except ModelSettingsValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
-    env_classifier, _ = get_env_model_defaults()
+    env_classifier, _ = await aget_env_model_defaults()
     probe_timeout = min(profile.timeout_sec, 10.0)
     temp_settings = replace(
         profile_to_model_settings(profile, env_classifier),
@@ -1475,8 +1485,12 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
     if not req.prompt and req.preset != "loop":
         raise HTTPException(status_code=400, detail="Prompt is required.")
 
+    # Before the lease: nothing may fail between taking it and the response that returns it.
+    settings = await aget_settings()
     try:
-        lease_id = await limits.acquire_lease_cancellable(limits.run_limiter, key)
+        lease_id = await limits.acquire_lease_cancellable(
+            limits.run_limiter, key, settings=settings
+        )
     except (sqlite3.Error, limits.LimitsStoreError) as exc:
         raise _unavailable(request, exc) from exc
     if lease_id is None:
@@ -1487,7 +1501,7 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
             headers={"Retry-After": "1"},
         )
 
-    ttl_sec = get_settings().run_lease_ttl_sec
+    ttl_sec = settings.run_lease_ttl_sec
     heartbeat = asyncio.create_task(
         limits.run_lease_heartbeat(limits.run_limiter, lease_id, ttl_sec)
     )

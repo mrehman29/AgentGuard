@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from core.config import Settings, get_settings
+from core.config import Settings, get_settings_without_secrets
 from core.schemas import (
     AuditDetail,
     GuardEvaluation,
@@ -64,7 +64,7 @@ def classifier_payload(tool_name: str, args: dict) -> str:
 
 def store_input_enabled() -> bool:
     """AUDIT_STORE_INPUT. Lets ConfigError propagate."""
-    return get_settings().audit_store_input
+    return get_settings_without_secrets().audit_store_input
 
 
 def trace(
