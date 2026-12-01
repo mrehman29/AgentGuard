@@ -7,6 +7,7 @@ or a message: errors name the variable only. See docs/secrets_management.md.
 
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -61,6 +63,10 @@ CREDENTIALS_REFUSED = (
 # In a credentials file, fields that name a program to run.
 COMMAND_FIELDS = ("executable", "command")
 SECURE_CONNECT_PATH = "~/.secureConnect/context_aware_metadata.json"
+HTTP_REFUSED = "a Google credentials address that is not HTTPS is not accepted"
+# Where clouds serve a machine's own identity, over plain HTTP only. Addresses that are
+# link-local or loopback need not be named.
+METADATA_HOSTS = frozenset({"metadata.google.internal", "localhost", "fd00:ec2::254"})
 COMMAND_REFUSED = (
     "credentials that run a command (an executable credential source, or SecureConnect)"
     " are not accepted"
@@ -344,6 +350,29 @@ def _credentials_info() -> dict[str, Any] | None:
     return info
 
 
+def _may_request(url: str, method: str, body: Any, headers: Any) -> bool:
+    """Is this HTTPS, or a read of the machine's own metadata service?
+
+    A grant is sent as a body and a token as Authorization, so neither can leave
+    over plain HTTP.
+    """
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return True
+    host = parts.hostname or ""
+    if parts.scheme != "http" or method not in ("GET", "PUT") or body:
+        return False
+    if any(name.lower() == "authorization" for name in headers or {}):
+        return False
+    if host in METADATA_HOSTS:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_link_local or address.is_loopback
+
+
 def _access_token() -> str:
     import google.auth
     import google.auth.compute_engine
@@ -357,6 +386,10 @@ def _access_token() -> str:
         url: str, method: str = "GET", body: Any = None, headers: Any = None,
         timeout: float | None = None, **kwargs: Any,
     ) -> Any:
+        if not _may_request(url, method, body, headers):
+            raise _FetchError(HTTP_REFUSED)
+        # A redirect could lead to plain HTTP, and the library would follow it.
+        kwargs["allow_redirects"] = False
         # For these the library would look for a certificate of its own, and SecureConnect's
         # may come from a command. The check above cannot see a file made after it.
         mtls = google.auth.transport._mtls_helper.is_mtls_endpoint(url)

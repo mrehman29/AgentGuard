@@ -21,6 +21,7 @@ import google.auth
 import google.auth.transport.requests
 import httpx2
 import pytest
+import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from dotenv import dotenv_values
@@ -540,6 +541,7 @@ class FakeRequest:
 
     def __call__(self, url, method, body, headers, timeout, **kwargs):
         assert timeout is not None and timeout <= 5
+        assert kwargs["allow_redirects"] is False
         self.urls.append(url)
         self.sent()
         answer = {
@@ -669,6 +671,116 @@ def test_reading_the_credentials_file_is_bounded(monkeypatch, recorders, manager
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
     refused("could not be loaded")
     assert manager.calls == []
+
+
+@pytest.fixture
+def google_requests(monkeypatch, manager):
+    """The URLs sent to Google's token services, which are fake."""
+    monkeypatch.setattr(FakeRequest, "urls", [])
+    monkeypatch.setattr(google.auth.transport.requests, "Request", FakeRequest)
+    return FakeRequest.urls
+
+
+@posix
+@pytest.mark.parametrize(("token_uri", "sent"), [
+    ("https://tokens.example/token", True),  # the host is the operator's choice
+    ("http://oauth2.googleapis.com/token", False),
+    ("HTTP://oauth2.googleapis.com/token", False),
+    ("http://127.0.0.1:1/token", False),
+    ("http://metadata.google.internal/token", False),
+    ("ftp://oauth2.googleapis.com/token", False),
+    ("//oauth2.googleapis.com/token", False),
+])
+def test_a_service_account_grant_is_sent_over_https_only(
+    recorders, manager, google_requests, token_uri, sent
+):
+    credentials_file(recorders.gcloud_path, "service_account", token_uri=token_uri)
+    if sent:
+        assert get_settings().classifier.api_key == "key-v1"
+        assert token_uri in google_requests
+    else:
+        error = refused("GEMINI_API_KEY_SECRET could not be .*not HTTPS is not accepted")
+        assert error.__context__ is None and token_uri not in str(error)
+        assert google_requests == [] and manager.calls == []
+
+
+@posix
+@pytest.mark.parametrize(("source", "token_url", "count"), [
+    ("http://169.254.169.254/id", "https://sts.example/t", 2),
+    ("http://127.0.0.1:1/id", "https://sts.example/t", 2),
+    ("http://127.0.0.1:1/id", "http://127.0.0.1:1/t", 1),  # the token was read, not sent
+    ("http://tokens.example/id", "https://sts.example/t", 0),
+    ("http://169.254.169.254.tokens.example/id", "https://sts.example/t", 0),
+    ("http://169.254.169.254@tokens.example/id", "https://sts.example/t", 0),
+])
+def test_workload_identity_uses_plain_http_for_local_metadata_only(
+    recorders, manager, google_requests, source, token_url, count
+):
+    credentials_file(
+        recorders.gcloud_path, "external_account", token_url=token_url,
+        credential_source={"url": source, "headers": {"Metadata": "True"}},
+    )
+    if count == 2:
+        assert get_settings().classifier.api_key == "key-v1"
+        assert source in google_requests and token_url in google_requests
+    else:
+        refused("not HTTPS is not accepted")
+        assert google_requests == [source][:count] and manager.calls == []
+
+
+@posix
+def test_a_redirect_of_a_grant_is_not_followed(monkeypatch, recorders, manager):
+    """Google's real transport, from its session on."""
+    credentials_file(recorders.gcloud_path, "service_account")
+    sent = []
+
+    def send(self, request, **kwargs):
+        sent.append(request.url)
+        response = requests.Response()
+        response.status_code, response.request, response.url = 307, request, request.url
+        response.headers["Location"] = "http://tokens.example/token"
+        response.raw = io.BytesIO(b"{}")
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    refused("could not be loaded")
+    assert set(sent) == {"https://oauth2.googleapis.com/token"} and manager.calls == []
+
+
+@posix
+def test_the_metadata_service_is_read_over_plain_http(monkeypatch, recorders, manager):
+    """The library's own requests to it, which the check must let through."""
+    urls = []
+
+    class Metadata:
+        def __call__(self, url, method, body, headers, timeout, **kwargs):
+            urls.append(url)
+            assert headers["metadata-flavor"] == "Google"
+            answer = {
+                "email": "a@p1.iam.gserviceaccount.com", "scopes": [], "aliases": [],
+                "access_token": "t", "expires_in": 3600,
+            }
+            return SimpleNamespace(
+                status=200, data=json.dumps(answer).encode(),
+                headers={"content-type": "application/json", "metadata-flavor": "Google"},
+            )
+
+    monkeypatch.setattr(google.auth.transport.requests, "Request", Metadata)
+    monkeypatch.setattr(compute_engine, "Credentials", REAL_METADATA)
+    assert get_settings().classifier.api_key == "key-v1"
+    assert urls and all(url.startswith("http://metadata.google.internal/") for url in urls)
+
+
+@pytest.mark.parametrize(("method", "body", "headers", "accepted"), [
+    ("GET", None, None, True),
+    ("PUT", None, {"X-aws-ec2-metadata-token-ttl-seconds": "300"}, True),
+    ("POST", None, None, False),
+    ("PUT", b"grant", None, False),
+    ("GET", None, {"authorization": "Bearer t"}, False),
+])
+def test_nothing_secret_is_sent_to_a_local_address(method, body, headers, accepted):
+    url = "http://169.254.169.254/x"
+    assert secrets._may_request(url, method, body, headers) is accepted
 
 
 @posix
