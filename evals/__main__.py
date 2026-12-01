@@ -6,7 +6,6 @@ import os
 import shlex
 import sys
 from pathlib import Path
-from typing import TextIO
 
 from core import providers
 from core.config import PROJECT_ROOT, amount_nano
@@ -111,11 +110,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _say(line: str, stream: TextIO | None = None) -> None:
+def _say(line: str, error: bool = False) -> None:
     """Print a line of a run that may have made calls. One that cannot be printed is
     lost: output must decide neither the run nor its exit status.
     """
-    stream = stream or sys.stdout
+    stream = sys.stderr if error else sys.stdout
+    if stream is None:  # closed when the process started; print would use stdout
+        return
     try:
         print(line, file=stream, flush=True)
     except (OSError, ValueError):  # such as a closed pipe, or a character it cannot encode
@@ -125,6 +126,8 @@ def _say(line: str, stream: TextIO | None = None) -> None:
 def _discard_broken_output() -> None:
     """Output that cannot be flushed would make the interpreter exit with 120."""
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:  # closed when the process started: nothing to flush
+            continue
         try:
             stream.flush()
         except (OSError, ValueError):
@@ -145,7 +148,7 @@ async def _measure(prepared: Prepared, writer: results.ResultWriter) -> Outcome:
         try:
             await providers.aclose_clients()
         except Exception as exc:  # it must not replace the outcome
-            _say(f"clients could not be closed ({type(exc).__name__})", sys.stderr)
+            _say(f"clients could not be closed ({type(exc).__name__})", error=True)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -163,10 +166,10 @@ def _run(args: argparse.Namespace) -> int:
     try:
         outcome = asyncio.run(_measure(prepared, writer))
     except KeyboardInterrupt:  # a second one
-        _say("interrupted; the ledger holds the spend", sys.stderr)
+        _say("interrupted; the ledger holds the spend", error=True)
         return INCOMPLETE
     except Exception as exc:  # calls may have been made, so never "refused"
-        _say(f"unexpected error ({type(exc).__name__}); the ledger holds the spend", sys.stderr)
+        _say(f"unexpected error ({type(exc).__name__}); the ledger holds the spend", error=True)
         return INCOMPLETE
     finally:
         writer.close()
@@ -180,9 +183,9 @@ def _run(args: argparse.Namespace) -> int:
     if outcome.overshoot:
         _say(f"a charge exceeded its reservation: {target.name} is now blocked")
     if outcome.error is not None:
-        _say(f"unexpected error ({outcome.error}); the ledger holds the spend", sys.stderr)
+        _say(f"unexpected error ({outcome.error}); the ledger holds the spend", error=True)
     if outcome.write_failed is not None:
-        _say(f"the result could not be written ({outcome.write_failed})", sys.stderr)
+        _say(f"the result could not be written ({outcome.write_failed})", error=True)
         return LOST if outcome.attempts else REFUSED
     if outcome.stop is not None:
         _say(f"incomplete: stopped by {outcome.stop}")
