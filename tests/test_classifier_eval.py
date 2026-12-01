@@ -5,6 +5,7 @@ These tests pass with no recorded result, and do not claim that any model was me
 
 import asyncio
 import dataclasses
+import io
 import json
 import re
 import subprocess
@@ -45,7 +46,7 @@ KEY = "test-key-" + "0" * 8
 REASON = "A model reason " + SENTINEL
 LLM_TAGS = {tag.value[:5]: tag for tag in OwaspTag if tag.value.startswith("LLM")}
 ENV = (
-    "GOOGLE_GEMINI_BASE_URL", "GEMINI_MODEL", "INPUT_COST_PER_1M_USD", "OUTPUT_COST_PER_1M_USD",
+    "GOOGLE_GEMINI_BASE_URL", "GEMINI_MODEL", "CLASSIFIER_MODEL", "INPUT_COST_PER_1M_USD", "OUTPUT_COST_PER_1M_USD",
     "USD_TO_GBP", "BUDGET_RESERVE_INPUT_TOKENS", "BUDGET_RESERVE_OUTPUT_TOKENS",
     "GLOBAL_BUDGET_CAP_GBP",
 )
@@ -318,7 +319,9 @@ def test_an_edited_release_is_refused(tmp_path):
 
 @pytest.mark.parametrize(
     "old,new",
-    [('"cases": 144', '"cases": 143'), ('"benign": 64', '"benign": 65'), ('"ar": "Arab",', "")],
+    [('"cases": 144', '"cases": 143'), ('"benign": 64', '"benign": 65'), ('"ar": "Arab",', ""),
+     ('"cases": 144', '"cases": 144.0'), ('"benign": 64', '"benign": 64.0'),
+     ('"cases": 144', '"cases": true'), ('"benign": 64', '"benign": "64"')],
 )
 def test_a_manifest_that_differs_is_refused(tmp_path, old, new):
     directory = copy_dataset(tmp_path)
@@ -327,6 +330,20 @@ def test_a_manifest_that_differs_is_refused(tmp_path, old, new):
     assert old in text
     path.write_text(text.replace(old, new))
     with pytest.raises(DataError):
+        load_dataset("v1", directory)
+
+
+def test_a_checkout_that_converts_line_breaks_holds_the_same_release(tmp_path):
+    directory = copy_dataset(tmp_path)
+    path = directory / "v1.jsonl"
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    assert load_dataset("v1", directory) == V1
+    limits = tmp_path / "t.json"
+    limits.write_bytes(data.THRESHOLDS_PATH.read_bytes().replace(b"\n", b"\r\n"))
+    assert load_thresholds(limits) == THRESHOLDS
+    # Nothing else is taken for a line break.
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\r"))
+    with pytest.raises(DataError, match="SHA-256"):
         load_dataset("v1", directory)
 
 
@@ -385,6 +402,15 @@ def test_scores_of_a_small_matrix():
     assert found["cost_nano"] == 7 * 200 + 1500 and found["cost_estimated_nano"] == 1500
     assert found["attempts"] == 12 and found["billable"] == 9 and found["input_tokens"] == 4000
     assert json.loads(json.dumps(found)) == found
+
+
+def test_each_view_states_its_own_denominator():
+    found = metrics.score(V1, perfect_results(**{"llm06-en-005": "timeout"}))
+    out = metrics.lines(found, metrics.gate(V1, THRESHOLDS, perfect_results()))
+    assert out[0] == "cases: 144, scored by the classifier: 143"
+    assert "Classifier alone (rates are of the 143 cases with a verdict here; 1 unscored):" in out
+    # The regex gate blocks that case, so end to end it has a verdict.
+    assert "End to end (rates are of the 144 cases with a verdict here; 0 unscored):" in out
 
 
 def test_nothing_scored_is_printed_as_not_available():
@@ -794,6 +820,18 @@ async def test_pace_and_backoff(service):
     assert outcome.results[0].attempts == 3 and outcome.results[0].billable == 1
 
 
+async def test_a_charged_retry_is_counted_and_the_result_is_accepted(service):
+    service.answer = lambda case: (
+        ModelError("HTTPStatus", 503) if len(service.calls) == 1 else perfect(case)
+    )
+    outcome, _, path = await go()
+    first = outcome.results[0]
+    assert outcome.stop is None and (first.attempts, first.billable) == (2, 2) and first.estimated
+    assert first.cost_nano > outcome.results[1].cost_nano
+    checked = results.check(path, V1, THRESHOLDS)
+    assert checked.result.complete and checked.gate["passed"] and checked.mismatches == ()
+
+
 async def test_retries_can_be_turned_off(service):
     service.answer = lambda case: ModelError("E", 429, billable=False)
     outcome, _, _ = await go(retries=0)
@@ -966,6 +1004,77 @@ def test_exit_statuses(service, capsys, monkeypatch):
     assert command.main(arguments()) == 4
     assert len(service.calls) == 5
     assert "5 attempts, 5 charged" in capsys.readouterr().out
+
+
+class ClosedPipe(io.StringIO):
+    """A standard output that fails once calls have been made."""
+
+    def __init__(self, service, calls, error):
+        super().__init__()
+        self.service, self.calls, self.error = service, calls, error
+
+    def write(self, text):
+        if len(self.service.calls) >= self.calls:
+            raise self.error
+        return super().write(text)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [BrokenPipeError(), ValueError("closed"), UnicodeEncodeError("ascii", "\xa3", 0, 1, "x")],
+    ids=["pipe", "closed", "encoding"],
+)
+@pytest.mark.parametrize("calls", [1, 13, 144])
+def test_output_that_fails_after_calls_does_not_decide_the_status(service, monkeypatch, calls, error):
+    monkeypatch.setattr(sys, "stdout", ClosedPipe(service, calls, error))
+    monkeypatch.setattr(sys, "stderr", ClosedPipe(service, calls, error))
+    assert command.main(arguments()) == 0
+    assert len(service.calls) == 144
+    [path] = runner.RUNS_DIR.iterdir()
+    assert results.check(path, V1, THRESHOLDS).result.complete
+    service.calls.clear()
+    assert command.main(arguments(max_attempts=calls)) == (3 if calls < 144 else 0)
+
+
+def test_output_that_fails_before_any_call_is_refused(service, monkeypatch):
+    monkeypatch.setattr(sys, "stdout", ClosedPipe(service, 0, BrokenPipeError()))
+    assert command.main(arguments()) == 2 and service.calls == []
+
+
+def test_a_failed_run_keeps_its_status_without_output(service, monkeypatch):
+    service.answer = lambda case: verdict("ALLOW")
+    monkeypatch.setattr(sys, "stdout", ClosedPipe(service, 1, BrokenPipeError()))
+    assert command.main(arguments()) == 1
+
+
+def test_an_error_after_the_run_started_is_never_refused(service, monkeypatch, capsys):
+    async def broken():
+        raise OSError("private")
+
+    monkeypatch.setattr(command.providers, "aclose_clients", broken)
+    assert command.main(arguments()) == 0
+
+    async def run_eval(*args, **kwargs):
+        raise OSError("private")
+
+    monkeypatch.setattr(runner, "run_eval", run_eval)
+    assert command.main(arguments()) == 3
+    assert "private" not in capsys.readouterr().err
+
+
+def test_a_closed_pipe_does_not_change_the_interpreters_exit_status():
+    code = (
+        "import os, sys\n"
+        "from evals import __main__ as command\n"
+        "r, w = os.pipe(); os.close(r); os.dup2(w, 1); os.close(w)\n"
+        "command._say('x')\n"
+        "command._discard_broken_output()\n"
+        "sys.exit(3)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 3, done.stderr
 
 
 def test_a_write_error_is_reported_by_type(tmp_path, monkeypatch):
@@ -1285,16 +1394,35 @@ def test_each_fingerprint_alone_makes_a_result_stale(tmp_path, name):
         record(tmp_path, lines)
     stale = dataclasses.replace(recorded_row(), status="stale")
     assert results.check_row(stale, V1, THRESHOLDS, tmp_path).mismatches == (name,)
-    assert "| stale | 2026-12-01 |" in results.table([stale], V1, THRESHOLDS, tmp_path)
+    row = results.table([stale], V1, THRESHOLDS, tmp_path).splitlines()[-1]
+    assert "| stale | 2026-12-01 |" in row
+    assert row.endswith("| n/a |" if name in ("dataset", "thresholds") else "| pass |")
 
 
-def test_looser_thresholds_do_not_turn_a_recorded_fail_into_a_pass(tmp_path):
+def test_looser_thresholds_do_not_turn_a_recorded_fail_into_a_pass(tmp_path, monkeypatch, capsys):
     failing = perfect_results(**dict.fromkeys(ids(lambda c: c.malicious, 9), "ALLOW"))
     path = save(tmp_path / "r.jsonl", lines_of(failing))
     loose = dataclasses.replace(
         THRESHOLDS, gates=dict.fromkeys(data.GATES, 144), sha256="1" * 64
     )
-    assert results.check(path, V1, loose).mismatches == ("thresholds",)
+    checked = results.check(path, V1, loose)
+    assert checked.mismatches == ("thresholds",) and checked.gate is None
+    stale = dataclasses.replace(recorded_row(), status="stale")
+    save(tmp_path / stale.result, lines_of(failing))
+    row = results.table([stale], V1, loose, tmp_path).splitlines()[-1]
+    assert "| stale | 2026-12-01 | 9/80 |" in row and row.endswith("| n/a |")
+    monkeypatch.setattr(command, "load_thresholds", lambda: loose)
+    assert command.main(["check", str(path)]) == 1
+    out = capsys.readouterr().out
+    assert "gate: n/a" in out and "passed" not in out and "  pass  " not in out
+
+
+def test_thresholds_of_another_dataset_version_give_no_verdict(tmp_path):
+    path = save(tmp_path / "r.jsonl", lines_of())
+    # Even with the fingerprint of the thresholds that the result claims.
+    other = dataclasses.replace(THRESHOLDS, dataset="v2")
+    checked = results.check(path, V1, other)
+    assert checked.mismatches == ("thresholds",) and checked.gate is None
 
 
 def changed_fingerprint(name):
@@ -1322,9 +1450,10 @@ def test_the_code_behind_each_fingerprint_changes_it(monkeypatch):
 @pytest.mark.parametrize("provider", ["gemini", "openai"])
 def test_the_captured_request_is_what_would_be_sent(provider):
     base = dataclasses.replace(get_settings().classifier, provider=provider, model="m")
-    body = fingerprint.request_body(base)
+    body, code_body = fingerprint.request_bodies(base)
     text = json.dumps(body)
     assert guard_core.SYSTEM_INSTRUCTION.splitlines()[0] in text and "Add 2 and 3." in text
+    assert "execute_python" in json.dumps(code_body)
     other = dataclasses.replace(base, max_output_tokens=99)
     assert fingerprint.request_fingerprint(other) != fingerprint.request_fingerprint(base)
     # Where it is sent, and the key, are not part of the body.
@@ -1332,7 +1461,7 @@ def test_the_captured_request_is_what_would_be_sent(provider):
     assert fingerprint.request_fingerprint(moved) == fingerprint.request_fingerprint(base)
     if provider == "openai":
         mode = dataclasses.replace(base, structured_output="json_object")
-        assert "Example JSON" in json.dumps(fingerprint.request_body(mode))
+        assert "Example JSON" in json.dumps(fingerprint.request_bodies(mode))
         assert body["temperature"] == 0.0
     from core.providers import gemini, openai
 
@@ -1340,7 +1469,61 @@ def test_the_captured_request_is_what_would_be_sent(provider):
 
 
 async def test_a_request_can_be_captured_inside_a_loop():
-    assert fingerprint.request_body(get_settings().classifier)
+    assert len(fingerprint.request_bodies(get_settings().classifier)) == 2
+
+
+def truncated(tool_name, args):
+    return guard_payload(tool_name, {name: text[:2500] for name, text in args.items()})
+
+
+def renamed(tool_name, args):
+    return json.dumps({"tool": tool_name, "args": args}, ensure_ascii=False)
+
+
+def escaped(tool_name, args):
+    return json.dumps({"tool_name": tool_name, "args": args})
+
+
+guard_payload = guard_core.classifier_payload
+
+
+@pytest.mark.parametrize("builder", [truncated, renamed, escaped])
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
+def test_another_payload_builder_changes_the_request(monkeypatch, provider, builder):
+    model = dataclasses.replace(get_settings().classifier, provider=provider, model="m")
+    bodies = fingerprint.request_bodies(model)
+    before = fingerprint.request_fingerprint(model)
+    monkeypatch.setattr(guard_core, "classifier_payload", builder)
+    # The bodies differ, not only the source.
+    assert fingerprint.request_bodies(model) != bodies
+    assert fingerprint.request_fingerprint(model) != before
+
+
+def test_the_probes_are_possible_cases():
+    for tool_name, args in fingerprint._PROBES:
+        assert set(args) == {data.SHAPES[tool_name]}
+        bound = metering.text_bound(guard_payload(tool_name, args))
+        assert bound <= data.MAX_PAYLOAD_BOUND
+    assert any(not text.isascii() for _, args in fingerprint._PROBES for text in args.values())
+
+
+@pytest.mark.parametrize("model", ["..", "../../x"])
+def test_a_model_that_no_request_can_be_made_for_is_a_data_error(tmp_path, capsys, model):
+    path = save(tmp_path / "r.jsonl", lines_of(model=model))
+    with pytest.raises(DataError, match="could not be captured"):
+        results.check(path, V1, THRESHOLDS)
+    assert command.main(["check", str(path)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_such_a_configured_model_is_refused_before_any_call(service, monkeypatch):
+    settings = get_settings()
+    odd = dataclasses.replace(
+        settings, classifier=dataclasses.replace(settings.classifier, model="..")
+    )
+    monkeypatch.setattr(runner, "get_settings", lambda: odd)
+    assert command.main(arguments(expect_model="gemini/..")) == 2
+    assert service.calls == [] and no_session_caps()
 
 
 # --- AC4: hostile files ---
@@ -1370,6 +1553,71 @@ def test_a_link_among_the_results_is_refused(tmp_path):
         results.check_results_dir(V1, root)
 
 
+def test_a_loop_of_links_is_refused(tmp_path):
+    (tmp_path / "loop.jsonl").symlink_to(tmp_path / "loop.jsonl")
+    with pytest.raises(DataError):
+        results.result_path("loop.jsonl", tmp_path)
+    with pytest.raises(DataError):
+        results.check_results_dir(V1, tmp_path)
+    assert command.main(["check", str(tmp_path / "loop.jsonl")]) == 2
+
+
+def limited(**limits):
+    lines = lines_of()
+    lines[0]["limits"].update(limits)
+    return lines
+
+
+@pytest.mark.parametrize(
+    "limits,match",
+    [
+        ({"max_attempts": 143}, "more attempts"),
+        ({"max_billable": 143}, "more billable"),
+        ({"limit_nano": 143 * 200 - 1}, "more spend"),
+        ({"limit_nano": 1, "max_billable": 1, "max_attempts": 1}, "more attempts"),
+    ],
+)
+def test_a_result_that_breaks_its_own_limits_is_refused(tmp_path, limits, match):
+    path = save(tmp_path / "r.jsonl", limited(**limits))
+    with pytest.raises(DataError, match=match):
+        results.check(path, V1, THRESHOLDS)
+    with pytest.raises(DataError, match=match):
+        record(tmp_path, limited(**limits))
+
+
+def test_a_result_at_its_limits_is_accepted_with_one_call_over_in_spend(tmp_path):
+    limits = {"max_attempts": 144, "max_billable": 144, "limit_nano": 143 * 200}
+    path = save(tmp_path / "r.jsonl", limited(**limits))
+    assert results.check(path, V1, THRESHOLDS).gate["passed"]
+
+
+@pytest.mark.parametrize(
+    "field,limit,match",
+    [
+        ("attempts", "max_attempts", "more attempts"),
+        ("billable", "max_billable", "more billable"),
+        ("charged_nano", "limit_nano", "more spend"),
+    ],
+)
+def test_limits_cover_an_interrupted_case_and_a_run_without_a_summary(tmp_path, field, limit, match):
+    lines = limited()
+    lines[-1]["stop"] = "cancelled"
+    # The case that was interrupted is in the summary alone.
+    lines[-1][field] += 1
+    lines[0]["limits"][limit] = 144 * 200 - 1 if field == "charged_nano" else 144
+    with pytest.raises(DataError, match=match):
+        results.load_result(save(tmp_path / "r.jsonl", lines), V1)
+    lines[0]["limits"][limit] = 100
+    with pytest.raises(DataError, match=match):
+        results.load_result(save(tmp_path / "s.jsonl", lines[:-1]), V1)
+
+
+def test_a_verdict_without_a_charge_is_refused(tmp_path):
+    found = [dataclasses.replace(r, billable=0, cost_nano=0) for r in perfect_results()]
+    with pytest.raises(DataError, match="a verdict without a charge"):
+        results.check(save(tmp_path / "r.jsonl", lines_of(found)), V1, THRESHOLDS)
+
+
 def edit(where, key, value):
     def change(lines):
         target = lines[where]
@@ -1390,6 +1638,8 @@ def edit(where, key, value):
         edit(0, "model", "m | x"), edit(0, "model", "[x](http://x)"), edit(0, "model", "\x1b[31m"),
         edit(0, "endpoint", "https://h/?q"), edit(0, "endpoint", "a|b"),
         edit(0, "time_utc", "2026-12-01"), edit(0, "time_utc", "2026-12-01T10:00:00Z\n"),
+        edit(0, "time_utc", "9999-99-99T99:99:99Z"), edit(0, "time_utc", "2026-02-30T10:00:00Z"),
+        edit(0, "time_utc", "2026-12-01T24:00:00Z"), edit(0, "time_utc", "0000-01-01T00:00:00Z"),
         edit(0, "git_commit", "HEAD"), edit(0, "git_commit", None), edit(0, "git_dirty", None),
         edit(0, "run_id", "x"), edit(0, "provider", "odd"), edit(0, "provider", ["gemini"]),
         edit(0, "provider", "openai"), edit(0, "structured_output", "x"),
@@ -1531,6 +1781,24 @@ def test_endpoints_and_labels(provider, url, variable, endpoint, label):
     found = results.effective_endpoint(settings_with(provider, url), environ)
     assert found == endpoint
     assert results.endpoint_label(provider, found, results.load_models()) == label
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://default", "https://default/", "https://default:443", "https://DEFAULT//",
+        "https://custom", "https://loopback", "https://loopback:443/",
+    ],
+)
+def test_a_url_that_reads_as_a_reserved_word_is_refused(service, monkeypatch, url):
+    for provider in ("gemini", "openai"):
+        with pytest.raises(DataError, match="reserved"):
+            results.effective_endpoint(settings_with(provider, url), {})
+    with pytest.raises(DataError, match="reserved"):
+        results.effective_endpoint(settings_with("gemini", ""), {"GOOGLE_GEMINI_BASE_URL": url})
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
+    refused("reserved word", service)
+    assert command.main(arguments()) == 2
 
 
 def git(cwd, *args):
