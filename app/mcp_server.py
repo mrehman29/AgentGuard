@@ -25,6 +25,7 @@ from core.config import (
     ConfigError,
     Settings,
     aget_settings,
+    get_settings_without_secrets,
 )
 from core.schemas import GuardEvaluation, error_block
 
@@ -58,14 +59,14 @@ def _listed(value: str, allowed: list[str]) -> bool:
 
 async def allows_host(host: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
-    settings = await aget_settings()
+    settings = get_settings_without_secrets()
     sync_transport_security(settings)
     return _listed(host, list(settings.mcp_allowed_hosts))
 
 
 async def allows_origin(origin: str) -> bool:
     # Case-sensitive: matches the MCP SDK's TransportSecurityMiddleware.
-    settings = await aget_settings()
+    settings = get_settings_without_secrets()
     sync_transport_security(settings)
     return _listed(origin, list(settings.mcp_allowed_origins))
 

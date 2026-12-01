@@ -60,7 +60,7 @@ GEMINI_API_KEY_SECRET=gcp:projects/my-project/secrets/gemini-key/versions/latest
 - That account needs `roles/secretmanager.secretAccessor` on the secret.
 - A version number pins that version; `versions/latest` follows rotation.
 - The value is kept in memory for `SECRET_CACHE_TTL_SEC`. When it expires, the next request fetches it again, in a worker thread; concurrent requests share the fetch.
-- **If the fetch fails, web requests are refused (503) and MCP calls blocked** until one succeeds: a key past its time is not used. Work already under way can still settle its spend in the ledger and release its run slot, and the `core.auth` and `core.storage` commands work: they need no model key.
+- **If the fetch fails, requests that need a model are refused (503) and MCP guard calls blocked** until one succeeds: a key past its time is not used. So are `/api/config` and the model settings. Host, origin, size and rate checks, sign-in, `/health` and MCP connections need no model key, so they go on working; for an identified caller `/health` can show the sandbox providers as unavailable meanwhile. Work already under way can still settle its spend in the ledger and release its run slot, and the `core.auth` and `core.storage` commands work: they need no model key.
 - Workload identity may take its token from a file, a URL, AWS or a certificate. **Credentials that run a command are refused**, whether or not `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES` is set: an executable credential source, and any credentials for a user with SecureConnect set up (`~/.secureConnect/context_aware_metadata.json`). Google's library would give that command AgentGuard's environment.
 
 ## Settings
@@ -100,8 +100,10 @@ Kubernetes replaces the files of a secret volume atomically by itself (not those
 **A secret manager.** No restart with `versions/latest`:
 
 ```bash
-printf '%s' "$NEW_KEY" | gcloud secrets versions add gemini-key --data-file=-
+printf '%s' "$NEW_KEY" | gcloud secrets versions add gemini-key --project=my-project --data-file=-
 ```
+
+The project must be the one in `<KEY>_SECRET`. Without `--project`, gcloud uses its active project: if that has a secret of the same name, the command succeeds there and AgentGuard keeps reading the old key.
 
 It is used once `SECRET_CACHE_TTL_SEC` has passed. If the old key is revoked sooner, the first call that the service answers with 401 or 403 fails, and the next request fetches the new key at once. That failed call is not repeated. A pinned version number must be changed in the configuration instead.
 

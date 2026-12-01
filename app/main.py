@@ -33,6 +33,7 @@ from core.config import (
     Settings,
     aget_env_model_defaults,
     aget_settings,
+    get_settings_without_secrets,
     profile_to_model_settings,
 )
 from core.model_settings import (
@@ -236,6 +237,13 @@ async def validation_exception_handler(
     )
 
 
+@app.exception_handler(ConfigError)
+async def config_exception_handler(request: Request, exc: ConfigError) -> JSONResponse:
+    """A setting is invalid, or a model key cannot be read, in a route that needs it."""
+    auth.log_refusal(request.scope, 503, "invalid configuration")
+    return JSONResponse(status_code=503, content={"detail": "Service unavailable."})
+
+
 def _same_origin(origin: str, scheme: str, host: str) -> bool:
     """Does origin name the scheme, host and port the request was sent to?"""
     try:
@@ -297,7 +305,7 @@ class OriginMiddleware:
             origins = headers.getlist("origin")
             if origins:
                 origin = origins[0]
-                settings = await aget_settings()
+                settings = get_settings_without_secrets()
                 same_origin = _same_origin(origin, scope.get("scheme", "http"), headers.get("host", ""))
                 matched = (
                     _matched_configured_origin(origin, settings.allowed_origins)
@@ -341,7 +349,7 @@ class HostMiddleware:
             mcp_hosts: tuple[str, ...] = ()
         else:
             try:
-                settings = await aget_settings()
+                settings = get_settings_without_secrets()
             except ConfigError:
                 auth.log_refusal(scope, 503, "invalid configuration")
                 response = Response("Service unavailable.", status_code=503)
@@ -494,7 +502,7 @@ class BodySizeLimitMiddleware:
                 return await response(scope, receive, send)
             content_length = int(content_lengths[0])
 
-        max_bytes = (await aget_settings()).max_request_body_bytes
+        max_bytes = get_settings_without_secrets().max_request_body_bytes
         if content_length > max_bytes:
             auth.log_refusal(scope, 413, "request body too large")
             response = JSONResponse(
@@ -700,7 +708,7 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
         secure=secure,
     )
     response.headers["Cache-Control"] = "no-store"
-    return _session_info(principal, token, await aget_settings())
+    return _session_info(principal, token, get_settings_without_secrets())
 
 
 @app.get("/api/auth/session")
@@ -708,7 +716,7 @@ async def get_auth_session(request: Request, response: Response) -> dict[str, An
     principal = _principal(request)
     response.headers["Cache-Control"] = "no-store"
     token = request.scope.get(auth.SESSION_SCOPE_KEY)
-    return _session_info(principal, token, await aget_settings())
+    return _session_info(principal, token, get_settings_without_secrets())
 
 
 @app.post("/api/auth/logout")
@@ -738,7 +746,7 @@ async def health_check(request: Request, response: Response) -> dict[str, Any]:
     if request.scope.get(auth.PRINCIPAL_SCOPE_KEY) is None:
         return {"status": "ok"}  # liveness only: provider checks need credentials
     response.headers["Cache-Control"] = "no-store"
-    settings = await aget_settings()
+    settings = get_settings_without_secrets()
     providers_health: dict[str, bool] = {}
     for name in PROVIDERS:
         try:
@@ -1528,6 +1536,7 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
             provider=req.provider,
             budget_cap_gbp=req.budget_cap_gbp,
             preset=req.preset,
+            settings=settings,
         )
         try:
             async for event in gen:

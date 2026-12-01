@@ -260,7 +260,7 @@ class RateLimiter:
     async def acheck_and_consume(
         self, key: str, *, settings: Settings | None = None
     ) -> RateLimitDecision:
-        settings = settings or await aget_settings()
+        settings = settings or get_settings_without_secrets()
         return await _run(partial(self.check_and_consume_sync, key, settings=settings))
 
 

@@ -1184,9 +1184,7 @@ async def test_expired_secret_cache_does_not_block_event_loop(
             lambda: client.get("/api/model-settings"),
             lambda: client.post("/api/model-settings/test", json=probe),
             lambda: client.get("/api/config"),
-            lambda: client.get("/api/budget/s"),
             lambda: client.post("/api/run", json={"prompt": "hello"}),
-            lambda: client.post("/mcp", json={}, headers={"Origin": "http://127.0.0.1"}),
             lambda: DockerSandboxProvider().health_check(),
             lambda: DockerSandboxProvider().execute(request),
             lambda: CloudRunSandboxProvider().health_check(),
@@ -1195,7 +1193,7 @@ async def test_expired_secret_cache_does_not_block_event_loop(
             before = len(manager.calls)
             result = await step()
             assert len(manager.calls) > before  # it did wait for a fetch
-            if isinstance(result, httpx2.Response) and result.request.url.path != "/mcp":
+            if isinstance(result, httpx2.Response):
                 assert result.status_code == 200, result.text
     stop.set()
     await beat
@@ -1208,18 +1206,14 @@ async def test_a_failed_fetch_takes_no_run_lease(monkeypatch, manager, model):
     monkeypatch.setenv("MAX_CONCURRENT_RUNS_PER_CLIENT", "1")
     manager.status = 503
     monkeypatch.setattr(auth, "_stdio", True)
-    for reply in (
-        await mcp_server.guard_execute_sandbox("print(1)", "s"),
-        await mcp_server.guard_check_action("execute_python", "{}", "s"),
+    for reply, reason in (
+        (await mcp_server.guard_execute_sandbox("print(1)", "s"), "Guard error. Failing closed."),
+        (
+            await mcp_server.guard_check_action("execute_python", "{}", "s"),
+            "Guard error: classifier failed (ConfigError).",
+        ),
     ):
-        assert (reply["decision"], reply["reason"]) == ("BLOCK", "Guard error. Failing closed.")
-    # Also past the rate limit.
-    async def allowed(key):
-        return limits.RateLimitDecision(True)
-
-    monkeypatch.setattr(limits.rate_limiter, "acheck_and_consume", allowed)
-    reply = await mcp_server.guard_execute_sandbox("print(1)", "s")
-    assert (reply["decision"], reply["reason"]) == ("BLOCK", "Guard error. Failing closed.")
+        assert (reply["decision"], reply["reason"]) == ("BLOCK", reason)
     manager.status = 200
     assert await limits.run_limiter.aacquire("local") is not None
 
@@ -1234,6 +1228,84 @@ def test_web_requests_are_refused_while_a_key_cannot_be_fetched(monkeypatch, man
         assert response.status_code == 503 and CANARY not in response.text
         manager.status, manager.body = 200, None
         assert client.get("/api/config").status_code == 200
+
+
+INITIALIZE = {
+    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "1"},
+    },
+}
+
+
+def test_requests_that_need_no_key_do_not_wait_for_one(monkeypatch, manager, model):
+    monkeypatch.setenv("CLASSIFIER_API_KEY_SECRET", REFERENCE)
+    monkeypatch.setenv("SECRET_CACHE_TTL_SEC", "0")
+    accept = {"Accept": "application/json, text/event-stream"}
+    ours = accept | {"Origin": "http://127.0.0.1"}
+
+    with web() as client:
+        manager.status, manager.body = 503, CANARY.encode()
+        manager.calls.clear()
+        for expected, send in (
+            (400, lambda: client.get("/health", headers={"Host": "evil.example"})),
+            (200, lambda: client.get("/")),
+            (200, lambda: client.get("/api/auth/session")),
+            (200, lambda: client.get("/api/budget/s")),
+            (200, lambda: client.post("/mcp", json=INITIALIZE, headers=ours)),
+            (200, lambda: client.post("/mcp", json=INITIALIZE, headers=accept)),
+            (403, lambda: client.post(
+                "/mcp", json=INITIALIZE, headers=accept | {"Origin": "http://evil.example"}
+            )),
+            (421, lambda: client.post(
+                "/mcp", json=INITIALIZE, headers=accept | {"Host": "x.localhost"}
+            )),
+            (413, lambda: client.post("/api/run", content=b"x" * 2_000_000)),
+        ):
+            response = send()
+            assert response.status_code == expected, response.text
+        assert manager.calls == []
+
+        response = client.get("/health")  # its providers may still ask for the key
+        assert response.status_code == 200 and response.json()["status"] == "ok"
+        for response in (
+            client.post("/api/run", json={"prompt": "hello"}),
+            client.get("/api/model-settings"),
+        ):
+            assert response.status_code == 503 and CANARY not in response.text
+            assert response.json() == {"detail": "Service unavailable."}
+
+        monkeypatch.setenv("AUTH_MODE", "required")
+        key = auth.create_key("alice", "client")
+        manager.calls.clear()
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.post("/api/auth/login", json={"key": key}).status_code == 200
+        assert manager.calls == []
+
+
+@pytest.mark.parametrize("preset", [None, "loop"])
+def test_a_fetch_that_fails_after_admission_still_ends_the_run(
+    monkeypatch, manager, model, preset
+):
+    monkeypatch.setenv("CLASSIFIER_API_KEY_SECRET", REFERENCE)
+    monkeypatch.setenv("SECRET_CACHE_TTL_SEC", "0")
+    acquire = limits.acquire_lease_cancellable
+
+    async def acquire_then_fail(*args, **kwargs):
+        lease = await acquire(*args, **kwargs)
+        manager.status = 503
+        return lease
+
+    monkeypatch.setattr(limits, "acquire_lease_cancellable", acquire_then_fail)
+    with web() as client:
+        response = client.post("/api/run", json={"prompt": "hello", "preset": preset})
+    assert response.status_code == 200
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert events[0]["type"] == "run_started"
+    assert events[-1]["type"] in ("run_finished", "run_error")
+    blocked = [e["result"]["guard"]["decision"] for e in events if e["type"] == "step_finished"]
+    assert blocked == ["BLOCK"] and model.seen == []
 
 
 DOCS = Path(config.__file__).resolve().parents[1]

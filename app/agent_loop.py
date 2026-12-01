@@ -670,8 +670,13 @@ async def run_agent_workflow(
     provider: str | None = None,
     budget_cap_gbp: float | None = None,
     preset: str | None = None,
+    settings: Settings | None = None,
 ) -> AsyncIterator[RunEvent]:
-    """Execute the full agent workflow and yield RunEvents via Queue streaming."""
+    """Execute the full agent workflow and yield RunEvents via Queue streaming.
+
+    A caller that has begun its reply gives the settings it already read: reading
+    them can fail, and here that would be before the first event.
+    """
     _validate_text(prompt, "prompt")
     if len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError(f"Prompt exceeds maximum length of {MAX_PROMPT_CHARS} characters.")
@@ -680,7 +685,7 @@ async def run_agent_workflow(
     if provider is not None:
         _validate_text(provider, "provider")
 
-    settings = await aget_settings()
+    run_settings = settings or await aget_settings()
     tracker = budget_store.get_tracker()
     request_id = audit.new_request_id()
     run_id = f"run_{request_id}"  # a run's events name its audit id
@@ -702,7 +707,7 @@ async def run_agent_workflow(
         try:
             if preset_id == "loop":
                 await _run_loop_workflow(
-                    queue, run_id, provider, settings, tracker, session_id, request_id
+                    queue, run_id, provider, run_settings, tracker, session_id, request_id
                 )
             else:
                 await _run_standard_workflow(
@@ -713,7 +718,7 @@ async def run_agent_workflow(
                     provider,
                     budget_cap_gbp,
                     preset_id,
-                    settings,
+                    run_settings,
                     tracker,
                     request_id,
                 )
