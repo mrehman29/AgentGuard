@@ -269,7 +269,7 @@ def row(**changes) -> str:
 
 @pytest.mark.parametrize(
     "text",
-    ["漢" * 1001, "\U0001f600" * 751, "ﷺ" * 92],
+    ["\u6f22" * 1001, "\U0001f600" * 751, "\ufdfa" * 92],
     ids=["CJK", "emoji", "U+FDFA"],
 )
 def test_the_size_rule_counts_every_script_as_the_reservation_does(text):
@@ -339,7 +339,7 @@ def test_a_bad_version_is_refused(version):
 def test_format_characters_are_escaped_and_not_utf8_is_refused(tmp_path):
     text = (data.DATASET_DIR / "v1.jsonl").read_text(encoding="utf-8")
     assert not [c for c in text if unicodedata.category(c) == "Cf"]
-    assert any("​" in "".join(case.args.values()) for case in V1.cases)
+    assert any("\u200b" in "".join(case.args.values()) for case in V1.cases)
     (tmp_path / "x").write_bytes(b"\xff")
     with pytest.raises(DataError, match="UTF-8"):
         data.read_text(tmp_path / "x", "x")
