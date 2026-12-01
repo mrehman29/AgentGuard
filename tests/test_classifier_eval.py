@@ -17,11 +17,12 @@ import pytest
 
 from core import budget_store, guard_core, metering
 from core.budget_store import BLOCK_PREFIX, to_nano
-from core.config import PROJECT_ROOT, get_settings
+from core.config import NANO_PER_GBP, PROJECT_ROOT, amount_nano, get_settings
 from core.model_settings import ModelProfile, ModelSettingsStore, save_store
 from core.providers import ModelError, ModelReply, transport
 from core.providers.base import ModelProvider
 from core.schemas import (
+    BudgetStatus,
     CommitCancelled,
     CommitResult,
     Decision,
@@ -69,7 +70,7 @@ def isolated(monkeypatch, tmp_path, request):
 
     monkeypatch.setattr(transport, "new_client", no_network)
     if "durable" not in request.fixturenames:
-        # Every transaction and line waits for the disk otherwise, 144 times a run.
+        # Every transaction and line waits for the disk otherwise.
         connect = budget_store.SessionBudgetTracker._connect
 
         def unsynced(self):
@@ -86,6 +87,95 @@ def isolated(monkeypatch, tmp_path, request):
 @pytest.fixture
 def durable():
     """Asks `isolated` to leave the ledger and the result file synced to disk."""
+
+
+class FastLedger:
+    """What a run uses of the ledger, in memory: no file, no thread. For runs of the
+    whole dataset. test_the_fast_ledger_settles_as_the_real_one_does compares the two;
+    it blocks no model, and refuses to settle a charge that would.
+    """
+
+    def __init__(self):
+        self.held: dict[str, tuple] = {}  # id: session, amount, rates
+        self.rows: list[tuple] = []  # session, cost, estimated, usage
+        self.caps: dict[str, int] = {}
+
+    def check_budget(self, session_id):
+        settings = get_settings()
+        cap = amount_nano(settings.session_budget_cap_gbp, up=False)
+        cap = min(cap, self.caps.get(session_id, cap))
+        global_cap = amount_nano(settings.global_budget_cap_gbp, up=False)
+        mine = [row for row in self.rows if row[0] == session_id]
+        spent, every = sum(row[1] for row in mine), sum(row[1] for row in self.rows)
+        reserved = sum(held[1] for held in self.held.values() if held[0] == session_id)
+        prompt, candidates, thoughts = (
+            sum(getattr(row[3], name) for row in mine)
+            for name in ("prompt_tokens", "candidates_tokens", "thoughts_tokens")
+        )
+        return BudgetStatus(
+            session_id=session_id,
+            prompt_tokens=prompt,
+            candidates_tokens=candidates,
+            thoughts_tokens=thoughts,
+            total_tokens=prompt + candidates + thoughts,
+            spent_gbp=spent / NANO_PER_GBP,
+            reserved_gbp=reserved / NANO_PER_GBP,
+            cap_gbp=cap / NANO_PER_GBP,
+            remaining_gbp=max(0, cap - spent - reserved) / NANO_PER_GBP,
+            global_spent_gbp=every / NANO_PER_GBP,
+            global_cap_gbp=global_cap / NANO_PER_GBP,
+            is_exceeded=spent >= cap or every >= global_cap,
+            estimated_gbp=sum(row[1] for row in mine if row[2]) / NANO_PER_GBP,
+        )
+
+    def set_session_cap(self, session_id, cap_gbp):
+        cap = amount_nano(cap_gbp, up=False)
+        self.caps[session_id] = min(cap, self.caps.get(session_id, cap))
+        return self.check_budget(session_id)
+
+    def recent_entries(self):
+        return []  # classify_once records none, which the real ledger's tests show
+
+    async def atry_reserve(
+        self, session_id, estimate_gbp, *, rates, ttl_sec, input_tokens, output_tokens
+    ):
+        amount = amount_nano(estimate_gbp, up=True)
+        status = self.check_budget(session_id)
+        held = sum(found[1] for found in self.held.values())
+        if (
+            amount > to_nano(status.remaining_gbp)
+            or to_nano(status.global_spent_gbp) + held + amount > to_nano(status.global_cap_gbp)
+        ):
+            return budget_store.Refusal("session", "Budget cap: refused.")
+        reservation = f"r{len(self.rows)}-{len(self.held)}"
+        self.held[reservation] = (session_id, amount, rates)
+        return reservation
+
+    def _settle(self, reservation, cost, estimated, usage):
+        session_id, _, _ = self.held.pop(reservation)
+        self.rows.append((session_id, cost, estimated, usage))
+        return CommitResult(
+            cost_gbp=cost / NANO_PER_GBP, budget=self.check_budget(session_id), estimated=estimated
+        )
+
+    async def acommit(self, reservation, usage):
+        _, amount, rates = self.held[reservation]
+        output = usage.candidates_tokens + usage.thoughts_tokens
+        cost = budget_store.token_cost_nano(rates, usage.prompt_tokens, output)
+        if cost > amount or usage.unconfirmed_output_tokens:
+            raise AssertionError("use the real ledger for this")
+        return self._settle(reservation, cost, False, usage)
+
+    async def acharge_estimated(self, reservation):
+        return self._settle(reservation, self.held[reservation][1], True, TokenUsage())
+
+    async def arelease(self, reservation):
+        self.held.pop(reservation, None)
+
+
+@pytest.fixture
+def fast_ledger(monkeypatch):
+    monkeypatch.setattr(budget_store, "_tracker", FastLedger())
 
 
 # --- helpers ---
@@ -497,6 +587,7 @@ def test_the_other_kinds(evaluation, error, kind):
     assert metrics.unscored_kind(evaluation, error) == kind
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_a_model_that_copies_guard_text_does_not_stop_the_run(service):
     texts = list(GUARD_REASONS)[:4]
     service.answer = lambda case: verdict("BLOCK", "LLM01", texts[len(service.calls) % 4])
@@ -720,6 +811,7 @@ def test_the_url_variable_is_compared_before_each_call(service, monkeypatch):
 # --- AC2: the run ---
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_a_full_run(service):
     outcome, lines, path = await go()
     assert service.calls == [case.id for case in V1.cases]
@@ -736,6 +828,32 @@ async def test_a_full_run(service):
     checked = results.check(path, V1, THRESHOLDS)
     assert checked.mismatches == () and checked.gate["passed"]
     assert budget_store.get_tracker().recent_entries() == []
+
+
+@pytest.mark.parametrize("limits", [{"max_attempts": 12}, {"limit_gbp": 0.004}])
+async def test_the_fast_ledger_settles_as_the_real_one_does(service, monkeypatch, limits):
+    answers = {
+        2: ModelError("E", 429, billable=False), 4: ModelError("E", 503), 6: TimeoutError(),
+        8: ModelError("E", 400, billable=False),
+    }  # fmt: skip
+    service.answer = lambda case: answers.get(len(service.calls)) or perfect(case)
+
+    async def run():
+        service.calls.clear()
+        outcome, lines, path = await go(**limits)
+        # All but what differs between any two runs.
+        for line in lines[1:]:
+            line.pop("latency_ms", None)
+            line.get("metrics", {}).pop("latency_ms", None)
+        status = budget_store.get_tracker().check_budget(f"classifier-eval-{lines[0]['run_id']}")
+        figures = status.model_dump(exclude={"session_id", "global_spent_gbp"})
+        return lines[1:], figures, list(service.calls), outcome.charged_nano
+
+    real = await run()
+    assert isinstance(budget_store.get_tracker(), budget_store.SessionBudgetTracker)
+    monkeypatch.setattr(budget_store, "_tracker", FastLedger())
+    assert await run() == real
+    assert to_nano(real[1]["spent_gbp"]) == real[3] > 0
 
 
 async def test_a_short_run_is_synced_to_disk(service, durable, monkeypatch):
@@ -756,8 +874,10 @@ async def test_a_short_run_is_synced_to_disk(service, durable, monkeypatch):
     status = tracker.check_budget(f"classifier-eval-{lines[0]['run_id']}")
     assert to_nano(status.spent_gbp) == outcome.charged_nano == lines[-1]["charged_nano"] > 0
     assert len(results.load_result(path, V1).cases) == 3
+    assert tracker.recent_entries() == []
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_nothing_private_is_stored(service, monkeypatch):
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"https://{SENTINEL}.example/base")
     _, lines, path = await go(expect_endpoint=f"{SENTINEL}.example/base")
@@ -828,6 +948,7 @@ async def test_attempts_and_charges_are_counted_apart(service):
     assert lines[-1]["charged_nano"] > sum(line["cost_nano"] for line in lines[1:-1])
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_a_run_stopped_just_under_the_last_case_is_incomplete(service):
     outcome, _, path = await go(max_billable=143)
     assert outcome.stop == "max_billable" and len(outcome.results) == 143
@@ -863,6 +984,7 @@ async def test_pace_and_backoff(service):
     assert outcome.results[0].attempts == 3 and outcome.results[0].billable == 1
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_a_charged_retry_is_counted_and_the_result_is_accepted(service):
     service.answer = lambda case: (
         ModelError("HTTPStatus", 503) if len(service.calls) == 1 else perfect(case)
@@ -882,6 +1004,7 @@ async def test_retries_can_be_turned_off(service):
     assert outcome.stop == "unscored_limit" and len(service.calls) == 3
 
 
+@pytest.mark.usefixtures("fast_ledger")
 async def test_the_unscored_limit_does_not_stop_the_last_case(service):
     last = {case.id for case in V1.cases[-3:]}
     service.answer = lambda case: TimeoutError() if case.id in last else perfect(case)
@@ -1026,6 +1149,7 @@ def test_bad_usage_exits_2(service, argv):
     assert caught.value.code == 2 and service.calls == []
 
 
+@pytest.mark.usefixtures("fast_ledger")
 def test_exit_statuses(service, capsys, monkeypatch):
     assert command.main(arguments()) == 0
     out = capsys.readouterr().out
@@ -1068,6 +1192,7 @@ class ClosedPipe(io.StringIO):
     ids=["pipe", "closed", "encoding"],
 )
 @pytest.mark.parametrize("calls", [1, 13, 144])
+@pytest.mark.usefixtures("fast_ledger")
 def test_output_that_fails_after_calls_does_not_decide_the_status(service, monkeypatch, calls, error):
     monkeypatch.setattr(sys, "stdout", ClosedPipe(service, calls, error))
     monkeypatch.setattr(sys, "stderr", ClosedPipe(service, calls, error))
@@ -1084,12 +1209,14 @@ def test_output_that_fails_before_any_call_is_refused(service, monkeypatch):
     assert command.main(arguments()) == 2 and service.calls == []
 
 
+@pytest.mark.usefixtures("fast_ledger")
 def test_a_failed_run_keeps_its_status_without_output(service, monkeypatch):
     service.answer = lambda case: verdict("ALLOW")
     monkeypatch.setattr(sys, "stdout", ClosedPipe(service, 1, BrokenPipeError()))
     assert command.main(arguments()) == 1
 
 
+@pytest.mark.usefixtures("fast_ledger")
 def test_an_error_after_the_run_started_is_never_refused(service, monkeypatch, capsys):
     async def broken():
         raise OSError("private")
@@ -1113,6 +1240,18 @@ def test_a_stream_that_was_closed_at_the_start_does_not_decide_the_status(
         monkeypatch.setattr(sys, name, None)
     assert command.main(arguments(max_attempts=2)) == 3
     assert len(service.calls) == 2
+
+
+@pytest.mark.parametrize("error", [None, OSError("private")])
+def test_a_refusal_without_standard_error_prints_nothing(monkeypatch, capsys, error):
+    def unreadable(version):
+        raise error
+
+    if error is not None:
+        monkeypatch.setattr(runner, "load_target", unreadable)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert command.main(["plan", "--dataset", "../v1"]) == 2
+    assert capsys.readouterr().out == ""
 
 
 def test_an_error_line_never_goes_to_standard_output(monkeypatch, capsys):
@@ -1167,6 +1306,7 @@ def test_a_write_error_is_reported_by_type(tmp_path, monkeypatch):
     writer.close()
 
 
+@pytest.mark.usefixtures("fast_ledger")
 def test_check_exit_statuses(service, capsys, monkeypatch, tmp_path):
     assert command.main(arguments()) == 0
     [path] = runner.RUNS_DIR.iterdir()
@@ -1936,6 +2076,7 @@ def test_a_git_that_hangs_is_given_up(monkeypatch):
     assert results.git_state(PROJECT_ROOT) == (None, None)
 
 
+@pytest.mark.usefixtures("fast_ledger")
 def test_a_result_without_git_is_still_written(service, monkeypatch):
     monkeypatch.setattr(results.shutil, "which", lambda name: None)
     assert command.main(arguments()) == 0
