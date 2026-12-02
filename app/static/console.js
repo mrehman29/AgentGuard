@@ -292,6 +292,10 @@ function renderBudget() {
   $('c4-thoughts').textContent = count(budget?.thoughts_tokens);
   $('c4-total').textContent = count(budget?.total_tokens);
 
+  const alertBox = $('c4-alert');
+  alertBox.textContent = View.alertLine(budget);
+  alertBox.hidden = !alertBox.textContent;
+
   const { text, alert } = View.cardNote(breaker, budget);
   const note = $('c4-note');
   note.classList.toggle('alert-text', alert);
@@ -722,6 +726,11 @@ const handlers = {
     showNoExecution('not run', TEXT.noTool);
   },
 
+  budget_alert(event) {
+    showBudget(event.budget);
+    $('announce').textContent = event.message;
+  },
+
   run_finished(event) {
     state.run.ended = true;
     state.pendingRow = null;
@@ -1134,6 +1143,7 @@ function closeDialog() {
   $('app').inert = false;
   $('btn-show-config').setAttribute('aria-expanded', 'false');
   $('btn-model-settings')?.setAttribute('aria-expanded', 'false');
+  $('btn-budget-limits')?.setAttribute('aria-expanded', 'false');
   const msKey = $('ms-api-key');
   if (msKey) msKey.value = '';
   focusControl(open.origin);
@@ -1477,6 +1487,106 @@ async function testMsConnection() {
   }
 }
 
+/* ---------- Budget limits (admins) ---------- */
+
+const LIMIT_FIELDS = [
+  ['bl-global-daily', 'global_daily_cap_gbp', (data) => data.global.daily],
+  ['bl-global-monthly', 'global_monthly_cap_gbp', (data) => data.global.monthly],
+  ['bl-client-daily', 'client_daily_cap_gbp', (data) => data.client_default.daily],
+  ['bl-client-monthly', 'client_monthly_cap_gbp', (data) => data.client_default.monthly],
+  ['bl-session', 'session_cap_gbp', (data) => data.session],
+];
+
+function setBlStatus(text, ok) {
+  const box = $('bl-status');
+  box.hidden = !text;
+  box.textContent = text;
+  box.dataset.tone = ok ? 'ok' : 'bad';
+}
+
+function clientLimitRow(client) {
+  const daily = el('input', { type: 'number', step: 'any', min: '0', value: View.limitField(client.daily),
+    'aria-label': `${client.client} daily cap` });
+  const monthly = el('input', { type: 'number', step: 'any', min: '0', value: View.limitField(client.monthly),
+    'aria-label': `${client.client} monthly cap` });
+  const save = el('button', { className: 'btn btn-secondary btn-small', type: 'button' }, 'Save');
+  save.addEventListener('click', () => saveClientLimits(client.client, daily.value, monthly.value));
+  return el('li', { className: 'ms-profile-item' },
+    el('div', { className: 'ms-profile-info' },
+      el('strong', null, client.client),
+      el('span', { className: 'ms-profile-meta' },
+        `Today ${View.limitUse(client.daily)} · month ${View.limitUse(client.monthly)}`)),
+    el('div', { className: 'bl-client-fields' },
+      el('label', { className: 'ms-field' }, el('span', null, 'Daily (£)'), daily),
+      el('label', { className: 'ms-field' }, el('span', null, 'Monthly (£)'), monthly),
+      save));
+}
+
+function renderLimits(data) {
+  for (const [id, , limit] of LIMIT_FIELDS) $(id).value = View.limitField(limit(data));
+  $('bl-alert').value = data.alert_threshold_source === 'override'
+    ? String(data.alert_threshold_pct) : '';
+  $('bl-alert').placeholder = String(data.alert_threshold_pct);
+  for (const [id, , limit] of LIMIT_FIELDS) $(id).placeholder = String(limit(data).cap_gbp);
+  $('bl-global-daily-use').textContent = View.limitUse(data.global.daily);
+  $('bl-global-monthly-use').textContent = View.limitUse(data.global.monthly);
+  const list = $('bl-client-list');
+  list.replaceChildren(...(data.clients.length
+    ? data.clients.map(clientLimitRow)
+    : [el('li', { className: 'ms-empty' }, 'No clients yet.')]));
+}
+
+async function openBudgetLimitsDialog() {
+  if (!View.isPrivileged(state.viewer)) return;
+  setBlStatus('Loading budget limits…', true);
+  $('btn-budget-limits').setAttribute('aria-expanded', 'true');
+  openDialog($('budget-limits-dialog'), $('btn-budget-limits'), $('btn-bl-close'));
+  try {
+    renderLimits(await getJson('/api/budget/limits'));
+    setBlStatus('', true);
+  } catch (error) {
+    if (error?.name === 'AbortError') return;
+    setBlStatus('Could not load budget limits.', false);
+  }
+}
+
+async function putLimits(url, payload) {
+  try {
+    const data = await getJson(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    renderLimits(data);
+    setBlStatus('Limits saved. They apply to the next call.', true);
+    pollBudget();
+  } catch (error) {
+    if (error?.name === 'AbortError') return;
+    setBlStatus(error?.status === 422 ? 'A value was refused. Nothing changed.'
+      : 'Limits not confirmed. Reload to check.', false);
+  }
+}
+
+function saveBudgetLimits() {
+  const payload = {};
+  for (const [id, name] of LIMIT_FIELDS) payload[name] = View.limitValue($(id).value);
+  payload.alert_threshold_pct = View.limitValue($('bl-alert').value, true);
+  if (Object.values(payload).includes(undefined)) {
+    setBlStatus('Caps must be above zero; the threshold a whole number from 0 to 99.', false);
+    return;
+  }
+  putLimits('/api/budget/limits', payload);
+}
+
+function saveClientLimits(name, daily, monthly) {
+  const payload = { daily_cap_gbp: View.limitValue(daily), monthly_cap_gbp: View.limitValue(monthly) };
+  if (Object.values(payload).includes(undefined)) {
+    setBlStatus('Caps must be above zero.', false);
+    return;
+  }
+  putLimits(`/api/clients/${encodeURIComponent(name)}/limits`, payload);
+}
+
 async function copyConfig(button) {
   const mine = state;
   const stdio = button.id === 'btn-copy-stdio';
@@ -1539,6 +1649,9 @@ function bindConsole() {
     resetClient(name);
   });
   $('btn-model-settings')?.addEventListener('click', openModelSettingsDialog);
+  $('btn-budget-limits')?.addEventListener('click', openBudgetLimitsDialog);
+  $('btn-bl-close')?.addEventListener('click', closeDialog);
+  $('btn-bl-save')?.addEventListener('click', saveBudgetLimits);
   $('btn-ms-close')?.addEventListener('click', closeDialog);
   $('btn-ms-save-roles')?.addEventListener('click', saveMsRoles);
   $('btn-ms-new')?.addEventListener('click', () => {
@@ -1570,6 +1683,8 @@ function trimConsole(viewer) {
       'btn-reset-client',
       'btn-model-settings',
       'model-settings-dialog',
+      'btn-budget-limits',
+      'budget-limits-dialog',
     );
   } else {
     remove('allowance-meter');
