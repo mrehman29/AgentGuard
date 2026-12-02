@@ -202,7 +202,7 @@ def test_migration_converts_money_by_at_most_one_nano_and_never_down(database, s
         execute(database, "PRAGMA user_version = 1")
     before = {t: rows(database, t) for t in ("usage", "reservations", "session_caps")}
     entries = query(database, "SELECT id, entry FROM entries")
-    assert migrate(database) == 4
+    assert migrate(database) == 5
     for table, old, new in (("usage", "cost_gbp", "cost_nano"),
                             ("reservations", "amount_gbp", "amount_nano"),
                             ("session_caps", "cap_gbp", "cap_nano")):
@@ -222,7 +222,7 @@ def test_migration_converts_money_by_at_most_one_nano_and_never_down(database, s
     ]
     assert query(database, "SELECT id, entry FROM entries") == entries
     assert query(database, "SELECT COUNT(*) FROM usage WHERE estimated OR written_off_at") == [(0,)]
-    assert query(database, "SELECT MAX(version) FROM schema_migrations") == [(4,)]
+    assert query(database, "SELECT MAX(version) FROM schema_migrations") == [(5,)]
 
 
 def test_migration_keeps_ids_the_sequence_summaries_and_names_the_backup(database):
@@ -285,14 +285,16 @@ def test_a_failed_upgrade_from_v2_changes_nothing(database, monkeypatch):
         with pytest.raises(sqlite3.OperationalError):
             migrate(database)
     assert dump(database) == before and query(database, "PRAGMA user_version") == [(2,)]
-    assert migrate(database) == 4
+    assert migrate(database) == 5
 
 
 def test_a_v2_backup_restores_and_upgrades(database, tmp_path):
     backup = create_v1_database(tmp_path / "old.bak", V2_DUMP)
     storage.restore_database(backup, database)
-    assert budget_store.get_tracker().check_budget("v2-sess").global_spent_gbp > 0.6
-    assert query(database, "PRAGMA user_version") == [(4,)]
+    budget_store.get_tracker()
+    # All of it kept; spend of a past day counts in no current period (#39).
+    assert query(database, "SELECT SUM(cost_nano) FROM usage")[0][0] > 0.6 * GBP
+    assert query(database, "PRAGMA user_version") == [(5,)]
 
 
 @pytest.mark.parametrize("how", ["tracker", "migrate", "prune"])
@@ -314,7 +316,7 @@ def test_an_upgrade_is_refused_while_a_process_has_the_ledger_open(database, mon
     finally:
         os.close(held)
     assert cli("migrate", "--db", database).returncode == 0
-    assert query(database, "PRAGMA user_version") == [(4,)]
+    assert query(database, "PRAGMA user_version") == [(5,)]
 
 
 def test_a_start_waits_for_another_ones_upgrade_longer_than_the_refusal_time(
@@ -394,7 +396,7 @@ def test_processes_started_together_upgrade_once(database):
         errors = [p.communicate(timeout=60)[1] for p in processes]
     assert [p.returncode for p in processes] == [0] * 6, errors
     assert len(list(database.parent.glob("ledger.db.v2.bak*"))) == 1
-    assert query(database, "PRAGMA user_version") == [(4,)]
+    assert query(database, "PRAGMA user_version") == [(5,)]
 
 
 # --- AC1: settlement ---
@@ -1131,7 +1133,7 @@ def test_operator_commands_need_schema_3_and_never_migrate(database, tmp_path, c
     create_v1_database(database, V2_DUMP)
     before = dump(database)
     result = cli(*command, "--db", database)
-    assert result.returncode == 1 and "needs schema version 4" in result.stderr
+    assert result.returncode == 1 and "needs schema version 5" in result.stderr
     assert dump(database) == before
     missing = cli(*command, "--db", tmp_path / "mistyped.db")
     assert missing.returncode == 1 and not list(tmp_path.glob("mistyped*"))
@@ -1743,7 +1745,7 @@ def test_a_reset_does_not_unblock_and_the_command_does(tracker, database):
 def test_block_commands_need_schema_3(database, command):
     create_v1_database(database, V2_DUMP)
     result = cli(*command, "--db", database)
-    assert result.returncode == 1 and "needs schema version 4" in result.stderr
+    assert result.returncode == 1 and "needs schema version 5" in result.stderr
 
 
 def test_a_block_survives_retention_backup_and_restore(tracker, database, tmp_path):
@@ -1758,9 +1760,15 @@ def test_a_block_survives_retention_backup_and_restore(tracker, database, tmp_pa
     assert len(tracker.model_blocks()) == 1
 
 
-@pytest.mark.parametrize("limit", ["session", "client", "global"])
-def test_a_cap_refusal_names_the_cap_and_its_estimated_part(tracker, monkeypatch, limit):
-    monkeypatch.setenv(f"{limit.upper()}_BUDGET_CAP_GBP", "0.005")
+@pytest.mark.parametrize("setting, limit", [
+    ("SESSION_BUDGET_CAP_GBP", "session"),
+    ("CLIENT_BUDGET_CAP_GBP", "client daily"),  # the older name of the daily cap (#39)
+    ("CLIENT_MONTHLY_BUDGET_CAP_GBP", "client monthly"),
+    ("GLOBAL_BUDGET_CAP_GBP", "global daily"),
+    ("GLOBAL_MONTHLY_BUDGET_CAP_GBP", "global monthly"),
+])
+def test_a_cap_refusal_names_the_cap_and_its_estimated_part(tracker, monkeypatch, setting, limit):
+    monkeypatch.setenv(setting, "0.005")
     tracker.charge_estimated(reserve(tracker, "k:s", 0.0031))
     refusal = hold_bounded(tracker, "k:s", 100_000)
     assert refusal.kind == limit
@@ -1979,16 +1987,23 @@ def test_the_console_shows_a_block_as_a_block():
     assert "cap" not in shown["note"]["text"].replace("Circuit", "")
 
 
-@pytest.mark.parametrize("kind", ["session", "client", "global"])
+@pytest.mark.parametrize("kind", [
+    "session", "client daily", "client monthly", "global daily", "global monthly",
+])
 @pytest.mark.parametrize("reached", [True, False])
 def test_the_console_names_the_cap_that_the_server_names(kind, reached):
     none = budget_store._Totals(0, 0, 0, (0, 0, 0))
-    used = {"session": none, "client": none, "global": none}
-    used[kind] = budget_store._Totals(10 if reached else 9, 5, 0, (0, 0, 0))
-    position = budget_store._Position(
-        session=used["session"], session_cap=10, ledger=used["global"], global_cap=10,
-        client=used["client"], client_cap=10,
-    )
+    windows = [("session", "session"), ("client", "daily"), ("client", "monthly"),
+               ("global", "daily"), ("global", "monthly")]
+    position = budget_store._Position([
+        budget_store._Limit(
+            scope, window, "t", "k",
+            budget_store._Totals(10 if reached else 9, 5, 0, (0, 0, 0))
+            if kind in (scope, f"{scope} {window}") else none,
+            10,
+        )
+        for scope, window in windows
+    ], 80)
     reason = budget_store._cap_refusal(position, 5).message
     assert "is estimated spend" in reason and ("reached" in reason) == reached
     # Whatever the figures suggest: a tighter cap is not the cause.
