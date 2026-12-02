@@ -38,14 +38,17 @@ def backups(path):
 def test_upgrade_from_the_committed_v1_dump(v1):
     before = dump(v1)
     tracker = budget_store.get_tracker()
-    assert query(v1, "PRAGMA user_version") == [(4,)]
+    assert query(v1, "PRAGMA user_version") == [(5,)]
     [backup] = backups(v1)
     assert backup.name == "ledger.db.v1.bak" and backup.stat().st_mode & 0o777 == 0o600
     assert query(backup, "PRAGMA user_version") == [(0,)] and dump(backup) == before
 
     status = tracker.check_budget("legacy-sess")
     assert (status.spent_gbp, status.reserved_gbp, status.cap_gbp) == (0.005, 0.0015, 0.03)
-    assert status.global_spent_gbp == pytest.approx(0.008)
+    # Rows from before #39 carry no time: kept, and counted by the session, but in
+    # no day or month. The live legacy reservation counts in every period.
+    assert status.global_spent_gbp == status.global_monthly_spent_gbp == 0
+    assert status.global_daily_reserved_gbp == status.global_monthly_reserved_gbp == 0.0015
     assert query(v1, "SELECT COUNT(*) FROM entries WHERE created_at > 1767000000") == [(2,)]
 
 
@@ -99,7 +102,7 @@ def test_a_failed_upgrade_changes_nothing_and_can_be_retried(v1, monkeypatch):
     assert dump(v1) == before and query(v1, "PRAGMA user_version") == [(0,)]
     [first] = backups(v1)
     stamp = first.stat().st_mtime_ns
-    assert migrate(v1) == 4
+    assert migrate(v1) == 5
     # The name was taken: the retry made a new backup and left the first alone.
     assert len(backups(v1)) == 2 and first.stat().st_mtime_ns == stamp
     assert all(dump(b) == before for b in backups(v1))
@@ -166,7 +169,7 @@ def test_concurrent_process_starts_upgrade_once(v1):
     [backup] = backups(v1)
     assert query(backup, "PRAGMA user_version") == [(0,)]
     assert query(backup, "SELECT COUNT(*) FROM usage") == [(20_003,)]
-    assert query(v1, "PRAGMA user_version") == [(4,)]
+    assert query(v1, "PRAGMA user_version") == [(5,)]
 
 
 def test_a_current_ledger_opens_while_another_process_is_writing(tmp_path, monkeypatch):
