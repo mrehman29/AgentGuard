@@ -142,12 +142,12 @@ def test_v3_upgrades_to_v4_with_data_unchanged(tmp_path):
     conn.close()
     storage.prepare_database(path)
     conn = connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
     row = conn.execute(
         "SELECT entry, created_at, request_id, stage, input_truncated FROM entries"
     ).fetchone()
     assert row == ('{"a": 1}', 5.0, None, None, 0)
-    assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (4,)
+    assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (5,)
     assert (tmp_path / "ledger.db.v3.bak").exists()
     assert not storage._triggers_to_create(conn)
 
@@ -171,7 +171,7 @@ def test_a_crashed_upgrade_changes_nothing_and_can_be_retried(tmp_path, monkeypa
     storage.prepare_database(path)
     storage.prepare_database(path)  # idempotent
     conn = connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
     assert sorted(
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
     ) == sorted(storage._TRIGGERS)
@@ -206,7 +206,7 @@ def test_a_v4_backup_restores(db, tmp_path):
     storage.restore_database(backup, target)
     storage.prepare_database(target)
     conn = connect(target)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 # --- AC1 and AC2: what each decision records ---
@@ -598,7 +598,7 @@ def _seed_export_db(db_path):
     records = [
         # (created_at, client_id, stored_session, source, label, outcome, req_id, stage, risk, tag, reason, model, sha, inp, trunc)
         (t0.timestamp(), "alice", "alice:s1", "web", "screen", "ALLOW", "r1" * 16, "OWASP_LLM", 5, "SAFE: Compliant Action", "ok", "gemini/m1", "h1", '{"a":1}', 0),
-        ((t0 + timedelta(seconds=10)).timestamp(), "bob", "bob:s2", "mcp", "check", "BLOCK regex", "r2" * 16, "REGEX", 100, "LLM06: Excessive Agency", "rm\x1b[31m\u202e", None, "h2", "raw-bob", 1),
+        ((t0 + timedelta(seconds=10)).timestamp(), "bob", "bob:s2", "mcp", "check", "BLOCK regex", "r2" * 16, "REGEX", 100, "LLM06: Excessive Agency", "rm\x1b[31m‮", None, "h2", "raw-bob", 1),
         ((t0 + timedelta(seconds=20)).timestamp(), None, "legacy:key", "web", "execute", "FLAG", "r3" * 16, "OWASP_LLM", 60, "LLM01: Prompt Injection", "sus", "openai/m2", "h3", None, 0),
         ((t0 + timedelta(seconds=30)).timestamp(), None, "demo", "web", "reset", "OK", "r4" * 16, None, None, None, None, None, None, None, 0),
     ]
@@ -775,7 +775,7 @@ def test_cli_audit_export_matches_and_protects_output(tmp_path):
         [sys.executable, "-m", "core.storage", "audit-export", "--db", str(v3_path)],
         capture_output=True, text=True,
     )
-    assert v3_res.returncode == 1 and "schema version 4" in v3_res.stderr
+    assert v3_res.returncode == 1 and "schema version 5" in v3_res.stderr
 
 
 def test_source_has_no_unwanted_entry_mutations():
