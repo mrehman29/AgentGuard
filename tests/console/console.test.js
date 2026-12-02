@@ -929,7 +929,9 @@ test('budget limits: an admin loads, saves and clears them; a client has no such
   }));
   await settle();
   app.byId('btn-budget-limits').fire('click');
+  assert.equal(app.byId('btn-bl-save').disabled, true);
   await settle();
+  assert.equal(app.byId('btn-bl-save').disabled, false);
   assert.equal(app.byId('budget-limits-dialog').hidden, false);
   assert.equal(app.byId('bl-global-daily').value, '1');
   assert.equal(app.byId('bl-global-monthly').value, '');
@@ -987,4 +989,16 @@ test('a refused limit change says nothing changed', async () => {
   app.byId('btn-bl-save').fire('click');
   await settle();
   assert.equal(app.byId('bl-status').textContent, 'A value was refused. Nothing changed.');
+});
+
+test('budget limits save stays disabled when loading fails', async () => {
+  const app = load(signedIn(viewer('admin'), {
+    'GET /api/budget/limits': reply(500, { detail: 'boom' }),
+  }));
+  await settle();
+  app.byId('btn-budget-limits').fire('click');
+  assert.equal(app.byId('btn-bl-save').disabled, true);
+  await settle();
+  assert.equal(app.byId('btn-bl-save').disabled, true);
+  assert.equal(app.byId('bl-status').textContent, 'Could not load budget limits.');
 });
