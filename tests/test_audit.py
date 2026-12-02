@@ -598,7 +598,7 @@ def _seed_export_db(db_path):
     records = [
         # (created_at, client_id, stored_session, source, label, outcome, req_id, stage, risk, tag, reason, model, sha, inp, trunc)
         (t0.timestamp(), "alice", "alice:s1", "web", "screen", "ALLOW", "r1" * 16, "OWASP_LLM", 5, "SAFE: Compliant Action", "ok", "gemini/m1", "h1", '{"a":1}', 0),
-        ((t0 + timedelta(seconds=10)).timestamp(), "bob", "bob:s2", "mcp", "check", "BLOCK regex", "r2" * 16, "REGEX", 100, "LLM06: Excessive Agency", "rm\x1b[31m‮", None, "h2", "raw-bob", 1),
+        ((t0 + timedelta(seconds=10)).timestamp(), "bob", "bob:s2", "mcp", "check", "BLOCK regex", "r2" * 16, "REGEX", 100, "LLM06: Excessive Agency", "rm\x1b[31m\u202e", None, "h2", "raw-bob", 1),
         ((t0 + timedelta(seconds=20)).timestamp(), None, "legacy:key", "web", "execute", "FLAG", "r3" * 16, "OWASP_LLM", 60, "LLM01: Prompt Injection", "sus", "openai/m2", "h3", None, 0),
         ((t0 + timedelta(seconds=30)).timestamp(), None, "demo", "web", "reset", "OK", "r4" * 16, None, None, None, None, None, None, None, 0),
     ]
