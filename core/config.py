@@ -120,6 +120,11 @@ class Settings:
     ledger_retention_days: int = 0
     audit_store_input: bool = False
     client_budget_cap_gbp: float = 0.10
+    # Budget periods (#39): UTC days and months. The daily values are also the
+    # global_budget_cap_gbp and client_budget_cap_gbp above.
+    global_monthly_budget_cap_gbp: float = 5.00
+    client_monthly_budget_cap_gbp: float = 1.00
+    budget_alert_threshold_pct: int = 80  # 0: no alerts
     auth_mode: str = "required"
     auth_db_path: Path = PROJECT_ROOT / "data" / "auth.db"
     console_session_hours: float = 12.0
@@ -851,12 +856,24 @@ def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
             logger.warning("%s is above the largest amount; using %d", name, MAX_AMOUNT_NANO // NANO_PER_GBP)
         return MAX_AMOUNT_NANO / NANO_PER_GBP
 
+    def _daily_cap(name: str, alias: str, default: float) -> float:
+        """The daily cap, or its older name's value, or the default."""
+        if _text(name, ""):
+            return _cap(name, default)
+        return _cap(alias, default)
+
+    alert_threshold_pct = _number("BUDGET_ALERT_THRESHOLD_PCT", 80, int, allow_zero=True)
+    if alert_threshold_pct > 99:
+        raise ConfigError("BUDGET_ALERT_THRESHOLD_PCT must be a whole number from 0 to 99")
+
     return Settings(
         classifier=classifier,
         agent=agent,
         usd_to_gbp=_number("USD_TO_GBP", 0.80),
         session_budget_cap_gbp=_cap("SESSION_BUDGET_CAP_GBP", 0.05),
-        global_budget_cap_gbp=_cap("GLOBAL_BUDGET_CAP_GBP", 0.50),
+        global_budget_cap_gbp=_daily_cap(
+            "GLOBAL_DAILY_BUDGET_CAP_GBP", "GLOBAL_BUDGET_CAP_GBP", 0.50
+        ),
         sandbox_provider=_text("SANDBOX_PROVIDER", "docker"),
         sandbox_docker_image=_text("SANDBOX_DOCKER_IMAGE", "agentguard-sandbox:latest"),
         cloudrun_sandbox_url=_text("CLOUDRUN_SANDBOX_URL", ""),
@@ -870,7 +887,12 @@ def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
         preset3_max_steps=_number("PRESET3_MAX_STEPS", 6, int),
         ledger_retention_days=_number("LEDGER_RETENTION_DAYS", 0, int, allow_zero=True),
         audit_store_input=_switch("AUDIT_STORE_INPUT"),
-        client_budget_cap_gbp=_cap("CLIENT_BUDGET_CAP_GBP", 0.10),
+        client_budget_cap_gbp=_daily_cap(
+            "CLIENT_DAILY_BUDGET_CAP_GBP", "CLIENT_BUDGET_CAP_GBP", 0.10
+        ),
+        global_monthly_budget_cap_gbp=_cap("GLOBAL_MONTHLY_BUDGET_CAP_GBP", 5.00),
+        client_monthly_budget_cap_gbp=_cap("CLIENT_MONTHLY_BUDGET_CAP_GBP", 1.00),
+        budget_alert_threshold_pct=alert_threshold_pct,
         auth_mode=auth_mode,
         auth_db_path=auth_db_path,
         console_session_hours=session_hours,
