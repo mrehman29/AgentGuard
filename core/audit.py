@@ -142,13 +142,14 @@ def plain_entry(
     estimated: bool = False,
     model: str | None = None,
     reason: str | None = None,
+    now: float | None = None,
 ) -> LedgerEntry:
     """An entry that is not a guard decision (a reset, an agent turn): the request id,
     the model, if one was called, and a reason, if one is given (never a secret);
     the rest of the audit fields stay null.
     """
     return LedgerEntry(
-        time=datetime.now(UTC),
+        time=datetime.now(UTC) if now is None else datetime.fromtimestamp(now, UTC),
         source=source,
         session_id=session_id,
         label=label,

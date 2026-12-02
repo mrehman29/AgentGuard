@@ -160,6 +160,7 @@ LARGEST = MAX_AMOUNT_NANO / NANO_PER_GBP
 
 @pytest.mark.parametrize("body", [
     {"global_daily_cap_gbp": 0},
+    {"global_daily_cap_gbp": 0.0000000005},
     {"global_daily_cap_gbp": -1},
     {"global_daily_cap_gbp": True},
     {"global_daily_cap_gbp": "1"},
@@ -218,6 +219,8 @@ def test_limit_names_cover_the_api():
     assert budget_store.check_cap_gbp(1, "x") == 1.0
     with pytest.raises(ValueError):
         budget_store.check_cap_gbp(float("nan"), "x")
+    with pytest.raises(ValueError, match="finite number above zero"):
+        budget_store.check_cap_gbp(0.0000000005, "x")
 
 
 def test_a_failed_audit_entry_rolls_the_change_back(keys, monkeypatch):
@@ -245,3 +248,37 @@ def test_a_failed_audit_entry_rolls_the_change_back(keys, monkeypatch):
         assert db.execute(
             "SELECT COUNT(*) FROM entries WHERE json_extract(entry, '$.label') = 'budget limits'"
         ).fetchone() == (0,)
+
+
+def test_stored_client_override_without_key_or_activity_appears_in_limits(web, keys):
+    response = put(web, keys["root"], {"daily_cap_gbp": 0.25}, "/api/clients/ghost/limits")
+    assert response.status_code == 200, response.text
+    assert "ghost" in budget_store.get_tracker().client_ids()
+    found = limits(web, keys["root"])
+    ghost = next(c for c in found["clients"] if c["client"] == "ghost")
+    assert ghost["daily"] == {
+        "cap_gbp": 0.25, "source": "override", "spent_gbp": 0.0, "reserved_gbp": 0.0,
+    }
+
+
+def test_limit_and_alert_audit_entries_use_transaction_now(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    fixed = 1_800_000_000.0
+    monkeypatch.setattr(budget_store, "time", SimpleNamespace(time=lambda: fixed))
+    monkeypatch.setenv("GLOBAL_DAILY_BUDGET_CAP_GBP", "0.001")
+    monkeypatch.setenv("BUDGET_ALERT_THRESHOLD_PCT", "80")
+    tracker = budget_store.get_tracker()
+    tracker.set_budget_limits({"global_daily_cap_gbp": 0.001}, audit_session_id="root:limits")
+    held = reserve(tracker, "s1", 0.0009)
+    assert held is not None
+    tracker.charge_estimated(held)
+    with sqlite3.connect(tracker._path) as db:
+        rows = db.execute(
+            "SELECT json_extract(entry, '$.label'), created_at FROM entries ORDER BY id"
+        ).fetchall()
+    assert rows == [("budget limits", fixed), ("budget alert", fixed)]
+    assert budget_store.audit.plain_entry(
+        "r1", session_id="s1", source="web", label="x", outcome="OK", now=fixed
+    ).time == datetime.fromtimestamp(fixed, UTC)
