@@ -913,3 +913,14 @@ ul { list-style: none; }
 .ms-checks { display: flex; flex-wrap: wrap; gap: var(--md); font-size: 14px; }
 .ms-check { display: flex; align-items: center; gap: 6px; }
 .ms-note { color: var(--status-flag); font-size: 14px; }
+
+/* Budget limits (#39) */
+.budget-alert {
+  color: var(--status-flag);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.bl-help { color: var(--text-secondary); }
+.bl-use { color: var(--text-muted); font-size: 12px; }
+.bl-client-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--xs); }
+.bl-client-fields .ms-field { width: 140px; }
