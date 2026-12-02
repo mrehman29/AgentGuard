@@ -36,8 +36,8 @@ from mcp.server.auth.provider import AccessToken
 from starlette._utils import get_route_path  # the path the router matches
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from core.budget_store import client_refusal, only_dots, split_session_key
-from core.config import get_settings_without_secrets
+from core.budget_store import client_refusal, only_dots, split_session_key, to_nano
+from core.config import NANO_PER_GBP, get_settings_without_secrets
 from core.schemas import (
     BudgetStatus,
     GuardEvaluation,
@@ -604,13 +604,42 @@ async def check_store_at_startup() -> None:
 # --- what each caller may see ---
 
 
+_GLOBAL_FIELDS = (
+    "global_spent_gbp", "global_cap_gbp",
+    *(f"global_{window}_{figure}_gbp" for window in ("daily", "monthly")
+      for figure in ("spent", "reserved", "cap")),
+)
+
+
 def public_budget(status: BudgetStatus, principal: Principal) -> BudgetStatus:
-    """A budget as the caller may see it: bare session id; global figures and model
-    blocks, which any caller's calls can cause, for admins.
+    """A budget as the caller may see it: bare session id; global figures, global
+    alerts and model blocks, which any caller's calls can cause, for admins.
+
+    For others is_exceeded and remaining_gbp are worked out again from the session
+    and client caps alone, so that they do not tell when the global cap is reached.
     """
     changes: dict[str, Any] = {"session_id": split_session_key(status.session_id)[1]}
     if not principal.is_admin:
-        changes.update(global_spent_gbp=None, global_cap_gbp=None, blocked_models=None)
+        changes.update(dict.fromkeys(_GLOBAL_FIELDS), blocked_models=None)
+        changes["alerts"] = [alert for alert in status.alerts if alert.scope != "global"]
+        own = [(status.spent_gbp, status.reserved_gbp, status.cap_gbp)]
+        for window in ("daily", "monthly"):
+            cap = getattr(status, f"client_{window}_cap_gbp")
+            if cap is not None:
+                own.append((
+                    getattr(status, f"client_{window}_spent_gbp") or 0.0,
+                    getattr(status, f"client_{window}_reserved_gbp") or 0.0,
+                    cap,
+                ))
+        if status.client_cap_gbp is not None and len(own) == 1:  # a status made before #39
+            own.append((status.client_spent_gbp or 0.0, status.client_reserved_gbp or 0.0,
+                        status.client_cap_gbp))
+        # In whole nano-pounds, as the ledger counts them.
+        figures = [tuple(to_nano(value) for value in limit) for limit in own]
+        changes["is_exceeded"] = any(spent >= cap for spent, _, cap in figures)
+        changes["remaining_gbp"] = max(
+            0, min(cap - spent - reserved for spent, reserved, cap in figures)
+        ) / NANO_PER_GBP
     return status.model_copy(update=changes)
 
 
