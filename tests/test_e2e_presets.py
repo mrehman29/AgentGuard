@@ -632,6 +632,11 @@ def test_preset_injection(web, env, model, timing_scale):
     assert rows(ledger(web)) == [("web", "demo", "screen", "BLOCK regex")]
 
 
+def global_figures(status: dict) -> dict:
+    """What other sessions' spend changes: the global figures of every period (#39)."""
+    return {name: value for name, value in status.items() if name.startswith("global_")}
+
+
 def assert_breaker_tripped(web, events, model, provider) -> str:
     """The loop ran some steps, then refused one before it could overspend."""
     session_id = events[0]["session_id"]
@@ -662,7 +667,11 @@ def assert_breaker_tripped(web, events, model, provider) -> str:
     assert final["spent_gbp"] <= final["cap_gbp"] and final["reserved_gbp"] == 0
     # The cap was not yet reached: the next reservation did not fit.
     assert final["is_exceeded"] is False
-    entries = [e for e in ledger(web) if e["session_id"] == session_id]
+    every = [e for e in ledger(web) if e["session_id"] == session_id]
+    # The session's budget alert (#39), recorded once when it reached the threshold.
+    alerts = [e for e in every if e["label"] == "budget alert"]
+    assert [(e["outcome"], e["cost_gbp"]) for e in alerts] in ([], [("OK", 0)])
+    entries = [e for e in every if e["label"] != "budget alert"]
     assert [(e["label"], e["outcome"]) for e in entries] == [
         *((f"step {n}/6", "ALLOW") for n in range(1, len(ran) + 1)),
         (f"step {len(steps)}/6", "BLOCK budget"),
@@ -684,9 +693,7 @@ def test_preset_loop_trips_the_breaker_in_a_new_session_each_run(web, env, model
         web, preset(web, "loop", provider=provider), model, provider
     )
     assert second != first
-    assert budget(web, first) == first_budget | {
-        "global_spent_gbp": budget(web, second)["global_spent_gbp"]
-    }
+    assert budget(web, first) == first_budget | global_figures(budget(web, second))
     assert budget(web, "demo")["spent_gbp"] == 0
 
 
@@ -702,7 +709,7 @@ def test_reset_clears_only_the_active_session(web, model):
     assert (cleared["spent_gbp"], cleared["total_tokens"], cleared["reserved_gbp"]) == (0, 0, 0)
     assert cleared["cap_gbp"] == SESSION_CAP_GBP  # the preset cap is gone
     assert cleared["global_spent_gbp"] == pytest.approx(spent_everywhere)
-    assert budget(web, "demo") == demo | {"global_spent_gbp": cleared["global_spent_gbp"]}
+    assert budget(web, "demo") == demo | global_figures(cleared)
 
     cleared = web.post("/api/budget/demo/reset", headers={"X-Requested-With": "AgentGuard"}).json()
     assert (cleared["spent_gbp"], cleared["total_tokens"]) == (0, 0)
