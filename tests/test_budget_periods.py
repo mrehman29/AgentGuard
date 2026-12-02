@@ -301,3 +301,35 @@ def test_an_alert_threshold_outside_0_to_99_is_refused(monkeypatch, value):
     monkeypatch.setenv("BUDGET_ALERT_THRESHOLD_PCT", value)
     with pytest.raises(ConfigError, match="BUDGET_ALERT_THRESHOLD_PCT"):
         config.get_settings_without_secrets()
+
+
+class SteppingClock(Clock):
+    """Each reading one second after the last: a settlement that read the clock
+    twice would see two different moments."""
+
+    def __call__(self) -> float:
+        found, self.now = self.now, self.now + 1
+        return found
+
+
+def test_one_settlement_lands_in_one_window_even_across_utc_midnight(monkeypatch, tracker, clock):
+    clock.set("2026-12-02T23:00:00")
+    held = reserve(tracker, "alice:s", 0.01, ttl_sec=7200)
+    stepping = SteppingClock("2026-12-02T23:59:59")
+    monkeypatch.setattr(budget_store, "time", SimpleNamespace(time=stepping))
+    # Measured output plus unconfirmed output: a measured row and an estimated row.
+    result = tracker.commit(held, TokenUsage(
+        prompt_tokens=400, candidates_tokens=60, unconfirmed_output_tokens=100,
+    ))
+    assert result.estimated
+    with sqlite3.connect(tracker._path) as db:
+        rows = db.execute("SELECT estimated, created_at FROM usage ORDER BY id").fetchall()
+    assert [estimated for estimated, _ in rows] == [0, 1]
+    assert {created for _, created in rows} == {at("2026-12-02T23:59:59")}
+    budget = result.budget
+    assert budget.global_daily_spent_gbp == budget.client_daily_spent_gbp == result.cost_gbp
+    assert budget.global_daily_reserved_gbp == 0
+    stepping.set("2026-12-03T00:00:05")
+    after = tracker.check_budget("alice:s")
+    assert after.global_daily_spent_gbp == 0
+    assert after.global_monthly_spent_gbp == result.cost_gbp
