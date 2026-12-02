@@ -141,9 +141,11 @@ def plain_entry(
     cost_gbp: float = 0.0,
     estimated: bool = False,
     model: str | None = None,
+    reason: str | None = None,
 ) -> LedgerEntry:
-    """An entry that is not a guard decision (a reset, an agent turn): the request id
-    and the model, if one was called; the rest of the audit fields stay null.
+    """An entry that is not a guard decision (a reset, an agent turn): the request id,
+    the model, if one was called, and a reason, if one is given (never a secret);
+    the rest of the audit fields stay null.
     """
     return LedgerEntry(
         time=datetime.now(UTC),
@@ -153,7 +155,10 @@ def plain_entry(
         outcome=outcome,
         cost_gbp=cost_gbp,
         estimated=estimated,
-        audit=AuditDetail(request_id=request_id, model=model),
+        audit=AuditDetail(
+            request_id=request_id, model=model,
+            reason=reason[:MAX_REASON_CHARS] if reason else None,
+        ),
     )
 
 
