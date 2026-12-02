@@ -141,7 +141,12 @@ def check_cap_gbp(value: object, name: str) -> float:
     """A cap an admin sets: a number above zero and no larger than any amount."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number")
-    if not math.isfinite(value) or value <= 0 or value > MAX_AMOUNT_NANO / NANO_PER_GBP:
+    if (
+        not math.isfinite(value)
+        or value <= 0
+        or value > MAX_AMOUNT_NANO / NANO_PER_GBP
+        or amount_nano(float(value), up=False) <= 0
+    ):
         raise ValueError(f"{name} must be a finite number above zero")
     return float(value)
 
@@ -596,7 +601,7 @@ def _insert_entry(db: sqlite3.Connection, entry: LedgerEntry) -> None:
     )
 
 
-def _alert_entry(limit: _Limit, alert: BudgetAlert) -> LedgerEntry:
+def _alert_entry(limit: _Limit, alert: BudgetAlert, now: float | None = None) -> LedgerEntry:
     """The audit entry of a new alert. Its reason holds the figures of that cap only."""
     if limit.scope == "session":
         session_id = limit.target
@@ -606,7 +611,7 @@ def _alert_entry(limit: _Limit, alert: BudgetAlert) -> LedgerEntry:
         session_id = ALERT_SESSION
     return audit.plain_entry(
         audit.new_request_id(), session_id=session_id, source="web", label="budget alert",
-        outcome="OK", reason=alert_message(alert),
+        outcome="OK", reason=alert_message(alert), now=now,
     )
 
 
@@ -781,7 +786,7 @@ class SessionBudgetTracker:
                  position.threshold_pct, now),
             ).rowcount
             if inserted == 1:
-                _insert_entry(db, _alert_entry(limit, alert))
+                _insert_entry(db, _alert_entry(limit, alert, now=now))
                 new.append(alert)
         if not new:
             return []
@@ -1142,7 +1147,7 @@ class SessionBudgetTracker:
             reason = "; ".join(reason_prefix + change for change in summary) or "no change"
             _insert_entry(db, audit.plain_entry(
                 audit.new_request_id(), session_id=audit_session_id, source="web",
-                label="budget limits", outcome="OK", reason=reason,
+                label="budget limits", outcome="OK", reason=reason, now=now,
             ))
         return summary
 
@@ -1314,12 +1319,13 @@ class SessionBudgetTracker:
             )
 
     def client_ids(self) -> list[str]:
-        """Every client with usage, a reservation or an audit entry, sorted."""
+        """Every client with usage, a reservation, an audit entry or a limit override, sorted."""
         with self._transaction("DEFERRED") as db:
             rows = db.execute(
                 "SELECT client_id FROM usage WHERE client_id IS NOT NULL"
                 " UNION SELECT client_id FROM reservations WHERE client_id IS NOT NULL"
                 " UNION SELECT client_id FROM entries WHERE client_id IS NOT NULL"
+                " UNION SELECT target AS client_id FROM budget_limits WHERE scope = 'client'"
                 " ORDER BY client_id"
             ).fetchall()
         return [row[0] for row in rows]
