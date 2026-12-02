@@ -9,18 +9,18 @@ AgentGuard stores token usage metrics and audit log entries in its SQLite databa
 ### Configuration (`.env` or Environment Variables)
 
 - `LEDGER_RETENTION_DAYS`: Number of days to retain detailed audit entries and granular usage rows (default: `0`, meaning retention pruning is disabled by default and records are kept indefinitely). Set to an integer > 0 (e.g. `30`) to prune records older than that window when running retention.
-- `CLIENT_BUDGET_CAP_GBP`: Default budget cap for clients (default: `0.10`).
+- `CLIENT_DAILY_BUDGET_CAP_GBP` / `CLIENT_MONTHLY_BUDGET_CAP_GBP`: Default daily and monthly caps for clients (defaults: `0.10`, `1.00`; `CLIENT_BUDGET_CAP_GBP` is the older name of the daily cap).
 
 ### Cap Invariance Guarantee
 
 > [!IMPORTANT]
-> **Retention never alters what counts against a session, client, or global budget cap.**
-> `usage` rows older than the window (`created_at > 0 AND created_at < cutoff`) are added to one summary row per `(session_id, client_id, cleared, estimated)`, holding their exact integer sum with `created_at = 0.0`. Measured and estimated spend are never added together. Later prunes merge into that summary, and merge any second summary a reset has brought into the same group.
+> **Retention never alters what counts against a session cap, or against a client or global cap of the current UTC day or month.**
+> `usage` rows older than the window (`created_at > 0 AND created_at < cutoff`) are added to one summary row per `(session_id, client_id, cleared, estimated, UTC month)`, holding their exact integer sum with `created_at` set to the start of that month (schema v5; older summaries have `created_at = 0.0`). A retention window shorter than a month therefore keeps the month's total. The window is at least a day, so nothing of the current UTC day is pruned. Measured and estimated spend are never added together. Later prunes merge into that summary, and merge any second summary a reset has brought into the same group.
 > **Written-off rows are never folded** and stay in the table, as do **model blocks**.
 > Legacy rows (made before schema v2, `created_at = 0.0`) are **never deleted**.
 > **No reservation is ever deleted by retention.** An expired reservation counts as estimated spend, and can still be committed if its call finishes late. Reservations left by processes that died therefore stay in the table and keep counting until written off or cleared by a reset.
 >
-> Summary rows lose per-call timestamps. Future period budgets (Story #39) must not count `created_at = 0.0` as current spend without a rule.
+> Summary rows keep only their month. Rows with `created_at = 0.0` (legacy rows and summaries made before schema v5) count against session caps but in no daily or monthly period (Story #39).
 
 Old audit `entries` are deleted; entries with no readable time are kept.
 
@@ -87,7 +87,7 @@ AgentGuard databases operate in SQLite WAL (Write-Ahead Logging) mode. Copying t
 
 AgentGuard utilizes the **SQLite Online Backup API** (`sqlite3.Connection.backup`), which locks pages safely and writes out a complete, clean, self-contained database file. A backup is written to a temporary file that has permissions `0600` from its creation, and replaces the destination only when complete. The command refuses a destination that is the source, one of the source's journal files, or a ledger that is in use.
 
-Before upgrading an older ledger, startup copies it to `<db>.v2.bak` for a version 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
+Before upgrading an older ledger, startup copies it to `<db>.v4.bak`, `<db>.v3.bak` or `<db>.v2.bak` for a version 4, 3 or 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
 
 ### Upgrading to schema version 3
 
@@ -101,6 +101,10 @@ The upgrade takes the ledger's lock exclusively. While another process has an ol
 Reservations that had already expired at the upgrade count as estimated spend against the **global cap only**. Their number and sum are logged, with a warning if this leaves the global cap closed; check the provider's bill and [write them off](#6-estimated-spend-and-model-blocks) if they were not billed.
 
 **Rolling back:** older code refuses a version 3 ledger. Stop everything and restore the `.v2.bak` copy; spend recorded since the upgrade is lost.
+
+### Upgrading to schema version 5
+
+Version 5 (Story #39) adds budget periods: each reservation's creation time (`0.0` for reservations made before it, which count in no period once expired; a live one still counts), the `budget_limits` table of admin overrides, and the `budget_alerts` table of alerts raised. No row is changed or deleted. Stop every process first, as for version 3. **Rolling back:** older code refuses a version 5 ledger; restore the `.v4.bak` copy, losing spend recorded since.
 
 ### Performing a Hot Online Backup
 
@@ -130,7 +134,7 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4, `retention_window`) with the columns its version needs, and have `user_version` 0, 1, 2, 3 or 4. An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5, `budget_limits` and `budget_alerts`) with the columns its version needs, and have `user_version` 0 to 5. An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
