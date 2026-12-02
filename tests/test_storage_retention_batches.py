@@ -116,8 +116,9 @@ def assert_finished(path):
                  (time.time() - DAYS * 86400,)) == [(0,)]
     assert query(
         path,
+        # One summary per group and month (#39); summaries from before have month 0.0.
         "SELECT session_id FROM usage WHERE summary = 1"
-        " GROUP BY session_id, client_id, cleared HAVING COUNT(*) > 1",
+        " GROUP BY session_id, client_id, cleared, estimated, created_at HAVING COUNT(*) > 1",
     ) == []
 
 
@@ -220,13 +221,13 @@ def test_every_retention_statement_has_a_bounded_plan(tmp_path):
         )},
         # The old rows, found through the age index and cut off by LIMIT.
         "SELECT session_id, client_id,": {
-            ("SEARCH usage USING INDEX usage_created_at (created_at>? AND created_at<?)",),
+            ("SEARCH usage USING INDEX usage_prunable (created_at>? AND created_at<?)",),
             # Groups with two summaries: reads every summary, outside any transaction.
             ("SCAN usage USING COVERING INDEX usage_summary",),
         },
         "SELECT id, prompt_tokens,": {
-            ("SEARCH usage USING INDEX usage_summary"
-             " (session_id=? AND cleared=? AND client_id=? AND estimated=? AND written_off_at=?)",),
+            ("SEARCH usage USING INDEX usage_summary (session_id=? AND cleared=? AND client_id=?"
+             " AND estimated=? AND created_at=? AND written_off_at=?)",),
         },
         "UPDATE usage SET": {by_rowid},
         "INSERT INTO usage": {()},
@@ -749,7 +750,8 @@ def test_the_smallest_batches_finish_doubled_summaries(tmp_path, monkeypatch, ba
     between_transactions(monkeypatch, bounded)
     prune(path)
     assert totals(path) == expected
-    assert query(path, "SELECT COUNT(*) FROM usage") == [(2,)]
+    # The five summaries from before #39 as one, the rows' month, and k:s.
+    assert query(path, "SELECT COUNT(*) FROM usage") == [(3,)]
 
 
 def test_a_ledger_from_before_gains_the_summary_index(tmp_path, monkeypatch):
