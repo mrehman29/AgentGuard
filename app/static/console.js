@@ -1538,11 +1538,13 @@ function renderLimits(data) {
 
 async function openBudgetLimitsDialog() {
   if (!View.isPrivileged(state.viewer)) return;
+  $('btn-bl-save').disabled = true;
   setBlStatus('Loading budget limits…', true);
   $('btn-budget-limits').setAttribute('aria-expanded', 'true');
   openDialog($('budget-limits-dialog'), $('btn-budget-limits'), $('btn-bl-close'));
   try {
     renderLimits(await getJson('/api/budget/limits'));
+    $('btn-bl-save').disabled = false;
     setBlStatus('', true);
   } catch (error) {
     if (error?.name === 'AbortError') return;
