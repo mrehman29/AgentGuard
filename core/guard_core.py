@@ -383,6 +383,30 @@ def classify_reservation(
     return input_tokens, token_cost_gbp(rates, input_tokens, model.max_output_tokens)
 
 
+def forward_alerts(
+    tracker: Any, session_id: str, on_event: Callable[[str, Any], None] | None
+) -> None:
+    """Pass the session's newly raised budget alerts to on_event, as
+    ("budget_alert", (BudgetStatus, message)). Synchronous and best effort: the
+    ledger has recorded them already.
+    """
+    take = getattr(tracker, "take_new_alerts", None)
+    if take is None:
+        return
+    try:
+        raised = take(session_id)
+    except Exception:
+        logger.exception("could not read new budget alerts")
+        return
+    if on_event is None:
+        return
+    for status, alert in raised:
+        try:
+            on_event("budget_alert", (status, budget_store.alert_message(alert)))
+        except Exception:
+            logger.exception("could not pass on a budget alert")
+
+
 async def _attempt_classify(
     model: Any,
     payload: str,
@@ -427,6 +451,7 @@ async def _attempt_classify(
                 None,
             )
         reservation = found
+        forward_alerts(tracker, session_id, on_event)
         if on_event is not None:
             on_event("budget_reserved", await tracker.acheck_budget(session_id))
 
@@ -488,6 +513,8 @@ async def _attempt_classify(
         logger.warning("classifier failed: %s", type(exc).__name__)
         return fail(_classify_failure_reason(exc)), None, charge
     finally:
+        # Raised by the settlement, however it ended.
+        forward_alerts(tracker, session_id, on_event)
         # Only for a call that never reached the provider.
         if reservation is not None:
             try:
@@ -637,7 +664,8 @@ async def evaluate_action(
     record: bool = True,
     trace: DecisionTrace | None = None,
 ) -> GuardEvaluation:
-    """Gates 1-3. on_event("budget_reserved", BudgetStatus) is synchronous.
+    """Gates 1-3. on_event("budget_reserved", BudgetStatus) and
+    on_event("budget_alert", (BudgetStatus, message)) are synchronous.
 
     The entry carries the trace's request id and hash. Without a trace one is made
     here, so no decision is recorded without them.
