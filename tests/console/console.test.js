@@ -904,3 +904,87 @@ test('card 2 headline maps N/A errors to clear labels instead of N/A', async () 
     assert.notEqual(app.byId('c2-tag').textContent, 'N/A');
   }
 });
+
+test('budget limits: an admin loads, saves and clears them; a client has no such control', async () => {
+  const limits = {
+    global: {
+      daily: { cap_gbp: 1, source: 'override', spent_gbp: 0.2, reserved_gbp: 0 },
+      monthly: { cap_gbp: 5, source: 'default', spent_gbp: 0.2, reserved_gbp: 0 },
+    },
+    client_default: {
+      daily: { cap_gbp: 0.1, source: 'default' }, monthly: { cap_gbp: 1, source: 'default' } },
+    session: { cap_gbp: 0.05, source: 'default' },
+    alert_threshold_pct: 80,
+    alert_threshold_source: 'default',
+    clients: [{
+      client: 'ops-bot',
+      daily: { cap_gbp: 0.1, source: 'default', spent_gbp: 0, reserved_gbp: 0 },
+      monthly: { cap_gbp: 2, source: 'override', spent_gbp: 0, reserved_gbp: 0 },
+    }],
+  };
+  const app = load(signedIn(viewer('admin'), {
+    'GET /api/budget/limits': reply(200, limits),
+    'PUT /api/budget/limits': reply(200, limits),
+    'PUT /api/clients/ops-bot/limits': reply(200, limits),
+  }));
+  await settle();
+  app.byId('btn-budget-limits').fire('click');
+  await settle();
+  assert.equal(app.byId('budget-limits-dialog').hidden, false);
+  assert.equal(app.byId('bl-global-daily').value, '1');
+  assert.equal(app.byId('bl-global-monthly').value, '');
+  assert.equal(app.byId('bl-session').placeholder, '0.05');
+
+  app.byId('bl-global-daily').value = '2';
+  app.byId('btn-bl-save').fire('click');
+  await settle();
+  const puts = () => app.requests.filter((r) => r.method === 'PUT');
+  assert.equal(puts().length, 1);
+  assert.equal(puts()[0].url, '/api/budget/limits');
+  assert.equal(puts()[0].headers['X-CSRF-Token'], 'csrf-1');
+  assert.deepEqual(JSON.parse(puts()[0].body), {
+    global_daily_cap_gbp: 2, global_monthly_cap_gbp: null, client_daily_cap_gbp: null,
+    client_monthly_cap_gbp: null, session_cap_gbp: null, alert_threshold_pct: null,
+  });
+  assert.equal(app.byId('bl-status').textContent, 'Limits saved. They apply to the next call.');
+
+  app.byId('bl-alert').value = '100';
+  app.byId('btn-bl-save').fire('click');
+  await settle();
+  assert.equal(puts().length, 1);   // refused before it was sent
+  assert.equal(app.byId('bl-status').dataset.tone, 'bad');
+
+  const fields = app.byId('bl-client-list').children[0].children[1];
+  assert.equal(fields.children[1].children[1].value, '2');
+  fields.children[0].children[1].value = '0.5';
+  fields.children[2].fire('click');
+  await settle();
+  assert.equal(puts()[1].url, '/api/clients/ops-bot/limits');
+  assert.deepEqual(JSON.parse(puts()[1].body), { daily_cap_gbp: 0.5, monthly_cap_gbp: 2 });
+
+  const theirs = load(signedIn(viewer('client')));
+  await settle();
+  assert.equal(theirs.byId('btn-budget-limits'), null);
+  assert.equal(theirs.byId('budget-limits-dialog'), null);
+});
+
+test('a refused limit change says nothing changed', async () => {
+  const app = load(signedIn(viewer('admin'), {
+    'GET /api/budget/limits': reply(200, {
+      global: { daily: { cap_gbp: 1, source: 'default' }, monthly: { cap_gbp: 5, source: 'default' } },
+      client_default: { daily: { cap_gbp: 0.1, source: 'default' },
+        monthly: { cap_gbp: 1, source: 'default' } },
+      session: { cap_gbp: 0.05, source: 'default' },
+      alert_threshold_pct: 80, alert_threshold_source: 'default', clients: [],
+    }),
+    'PUT /api/budget/limits': reply(422, { detail: 'x' }),
+  }));
+  await settle();
+  app.byId('btn-budget-limits').fire('click');
+  await settle();
+  assert.equal(app.byId('bl-client-list').children[0].children[0], 'No clients yet.');
+  app.byId('bl-session').value = '0.07';
+  app.byId('btn-bl-save').fire('click');
+  await settle();
+  assert.equal(app.byId('bl-status').textContent, 'A value was refused. Nothing changed.');
+});
