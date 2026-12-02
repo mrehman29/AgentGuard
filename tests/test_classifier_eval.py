@@ -846,7 +846,10 @@ async def test_the_fast_ledger_settles_as_the_real_one_does(service, monkeypatch
             line.pop("latency_ms", None)
             line.get("metrics", {}).pop("latency_ms", None)
         status = budget_store.get_tracker().check_budget(f"classifier-eval-{lines[0]['run_id']}")
-        figures = status.model_dump(exclude={"session_id", "global_spent_gbp"})
+        # The fast ledger keeps no budget periods (#39).
+        periods = {name for name in BudgetStatus.model_fields if name.startswith(
+            ("global_daily_", "global_monthly_"))}
+        figures = status.model_dump(exclude={"session_id", "global_spent_gbp", *periods})
         return lines[1:], figures, list(service.calls), outcome.charged_nano
 
     real = await run()
