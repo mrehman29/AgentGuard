@@ -153,10 +153,35 @@
     return !isDisabled(viewer) && viewer.role === 'admin' ? `your ${session}` : session;
   }
 
+  /* Today's global figures, and this month's where the server sends them (UTC). */
   function globalFigures(budget) {
-    return budget
-      ? `Global ${money(budget.global_spent_gbp)} / ${globalCap(budget.global_cap_gbp)}`
-      : 'Global —';
+    if (!budget) return 'Global —';
+    if (!isNumber(budget.global_monthly_cap_gbp)) {
+      return `Global ${money(budget.global_spent_gbp)} / ${globalCap(budget.global_cap_gbp)}`;
+    }
+    return `Global today ${money(budget.global_spent_gbp)} / ${globalCap(budget.global_cap_gbp)}`
+      + ` · month ${money(budget.global_monthly_spent_gbp)}`
+      + ` / ${globalCap(budget.global_monthly_cap_gbp)}`;
+  }
+
+  /* A client's monthly allowance, after its daily one. */
+  function monthFigures(budget) {
+    if (!isNumber(budget?.client_monthly_cap_gbp)) return '';
+    const used = (budget.client_monthly_spent_gbp ?? 0) + (budget.client_monthly_reserved_gbp ?? 0);
+    const left = Math.max(0, budget.client_monthly_cap_gbp - used);
+    return ` · month ${money(left)} of ${money(budget.client_monthly_cap_gbp)} left`;
+  }
+
+  /* The alerts now active, as one line, or '' for none. */
+  function alertLine(budget) {
+    const alerts = budget?.alerts ?? [];
+    if (!alerts.length) return '';
+    const parts = alerts.map((alert) => {
+      const name = alert.window === 'session' ? 'Session'
+        : `${alert.scope[0].toUpperCase()}${alert.scope.slice(1)} ${alert.window}`;
+      return `${name} budget at ${alert.pct}%`;
+    });
+    return `⚠ ${parts.join(' · ')}`;
   }
 
   function headerDetail(viewer, budget) {
@@ -169,14 +194,15 @@
     if (!isClient(viewer)) return `${globalFigures(budget)} · all sessions`;
     const value = allowance(budget);
     if (!isNumber(value.cap)) return 'Your allowance —';
-    return value.state === 'held'
+    return (value.state === 'held'
       ? `Allowance: ${money(0)} available of ${money(value.cap)}`
-      : `Your allowance ${leftOfCap(value)} left`;
+      : `Your allowance ${leftOfCap(value)} left`) + monthFigures(budget);
   }
 
   // How the server starts the reason of a model-block refusal (core/budget_store.py).
   const BLOCK_PREFIX = 'Budget: model blocked after a charge above its reservation';
-  const CAP_REASON = /^Budget cap: (?:the|this call could exceed the) (session|client|global) cap/;
+  const CAP_REASON = new RegExp('^Budget cap: (?:the|this call could exceed the)'
+    + ' (session|client(?: daily| monthly)?|global(?: daily| monthly)?) cap');
 
   /* Why the server refused: 'block', the cap that it names, or 'cap' when it names
      none, as for a client when another caller's spend is the cause. Never a guess. */
@@ -213,6 +239,27 @@
   }
 
   const breakerWord = (breaker) => (breaker === 'block' ? 'MODEL BLOCKED' : 'BREAKER OPEN');
+
+  /* ---------- Budget limits (admins) ---------- */
+
+  /* A limit field as the API takes it: '' clears the override (null). undefined:
+     not a valid value, which is not sent. */
+  function limitValue(text, whole = false) {
+    const trimmed = String(text ?? '').trim();
+    if (trimmed === '') return null;
+    const value = Number(trimmed);
+    if (!Number.isFinite(value)) return undefined;
+    if (whole) return Number.isInteger(value) && value >= 0 && value <= 99 ? value : undefined;
+    return value > 0 ? value : undefined;
+  }
+
+  /* What an override field shows: its value if an admin set it, else empty. */
+  const limitField = (limit) => (limit?.source === 'override' ? String(limit.cap_gbp) : '');
+
+  const limitUse = (limit) => (limit && isNumber(limit.spent_gbp)
+    ? `${money(limit.spent_gbp)} spent, ${money(limit.reserved_gbp ?? 0)} reserved`
+      + ` of ${money(limit.cap_gbp)}${limit.source === 'override' ? '' : ' (default)'}`
+    : '');
 
   /* ---------- View selector and ledger ---------- */
 
@@ -361,6 +408,7 @@
     SIGN_OUT_UNCONFIRMED,
     allowance,
     allowanceAnnouncement,
+    alertLine,
     available,
     breakerWord,
     canResetClient,
@@ -381,6 +429,9 @@
     isNumber,
     isPrivileged,
     ledgerSession,
+    limitField,
+    limitUse,
+    limitValue,
     ledgerTitle,
     meter,
     money,

@@ -142,12 +142,12 @@ def test_v3_upgrades_to_v4_with_data_unchanged(tmp_path):
     conn.close()
     storage.prepare_database(path)
     conn = connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
     row = conn.execute(
         "SELECT entry, created_at, request_id, stage, input_truncated FROM entries"
     ).fetchone()
     assert row == ('{"a": 1}', 5.0, None, None, 0)
-    assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (4,)
+    assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (5,)
     assert (tmp_path / "ledger.db.v3.bak").exists()
     assert not storage._triggers_to_create(conn)
 
@@ -171,7 +171,7 @@ def test_a_crashed_upgrade_changes_nothing_and_can_be_retried(tmp_path, monkeypa
     storage.prepare_database(path)
     storage.prepare_database(path)  # idempotent
     conn = connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
     assert sorted(
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
     ) == sorted(storage._TRIGGERS)
@@ -206,7 +206,7 @@ def test_a_v4_backup_restores(db, tmp_path):
     storage.restore_database(backup, target)
     storage.prepare_database(target)
     conn = connect(target)
-    assert conn.execute("PRAGMA user_version").fetchone() == (4,)
+    assert conn.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 # --- AC1 and AC2: what each decision records ---
@@ -775,7 +775,7 @@ def test_cli_audit_export_matches_and_protects_output(tmp_path):
         [sys.executable, "-m", "core.storage", "audit-export", "--db", str(v3_path)],
         capture_output=True, text=True,
     )
-    assert v3_res.returncode == 1 and "schema version 4" in v3_res.stderr
+    assert v3_res.returncode == 1 and "schema version 5" in v3_res.stderr
 
 
 def test_source_has_no_unwanted_entry_mutations():

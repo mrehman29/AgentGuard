@@ -20,6 +20,7 @@ from core.config import ConfigError, Settings, aget_settings, amount_nano, token
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
 from core.schemas import (
+    BudgetStatus,
     CommitCancelled,
     Decision,
     GuardEvaluation,
@@ -95,6 +96,25 @@ async def default_model_caller(
 model_caller: Callable[
     [str, Settings], Any
 ] = default_model_caller
+
+
+def _alert_event(run_id: str, data: tuple[BudgetStatus, str]) -> RunEvent:
+    """A budget_alert event from what guard_core.forward_alerts passes on."""
+    status, message = data
+    return RunEvent(type="budget_alert", run_id=run_id, budget=status, message=message)
+
+
+def _forward_alerts(
+    queue: asyncio.Queue[RunEvent | None],
+    run_id: str,
+    tracker: budget_store.SessionBudgetTracker,
+    session_id: str,
+) -> None:
+    """The session's new budget alerts onto the stream. The queue is unbounded."""
+    guard_core.forward_alerts(
+        tracker, session_id,
+        lambda _type, data: queue.put_nowait(_alert_event(run_id, data)),
+    )
 
 
 def _turn_entry(
@@ -239,6 +259,8 @@ async def _run_loop_workflow(
                         budget=data,
                     )
                 )
+            elif ev_type == "budget_alert":
+                queue.put_nowait(_alert_event(run_id, data))
 
         step_result = await execute_guarded(
             intent=intent,
@@ -325,6 +347,8 @@ async def _run_standard_workflow(
                     budget=data,
                 )
             )
+        elif ev_type == "budget_alert":
+            queue.put_nowait(_alert_event(run_id, data))
 
     try:
         screen_trace = audit.trace(request_id, "agent_prompt", prompt_args)
@@ -427,6 +451,7 @@ async def _run_standard_workflow(
         except BaseException:  # a ledger error or a cancellation: nothing was reserved
             await _record_turn(tracker, request_id, active_session, "ERROR", 0.0)
             raise
+        _forward_alerts(queue, run_id, tracker, active_session)
 
         if isinstance(found, budget_store.Refusal):
             # Already exceeded (gates=[]), or this call refused (gates=[REGEX])
@@ -510,6 +535,9 @@ async def _run_standard_workflow(
             )
             await queue.put(failed)
             return
+        finally:
+            # Raised by the settlement, however it ended.
+            _forward_alerts(queue, run_id, tracker, active_session)
 
         charge = settled.charge
         if settled.error is None:
@@ -633,6 +661,8 @@ async def _run_standard_workflow(
                     budget=data,
                 )
             )
+        elif ev_type == "budget_alert":
+            queue.put_nowait(_alert_event(run_id, data))
 
     tool_result = await execute_guarded(
         intent=intent,

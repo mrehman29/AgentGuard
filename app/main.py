@@ -95,8 +95,16 @@ def _target_client(request: Request, client: str | None) -> str | None:
     return target
 
 
-def _public_event(event: RunEvent, principal: auth.Principal) -> RunEvent:
-    """A run event as the caller may see it."""
+def _public_event(event: RunEvent, principal: auth.Principal) -> RunEvent | None:
+    """A run event as the caller may see it, or None if it may not see it at all:
+    an alert of the global cap, for anyone but an admin.
+    """
+    if (
+        event.type == "budget_alert"
+        and not principal.is_admin
+        and budget_store.is_global_alert(event.message or "")
+    ):
+        return None
     changes: dict[str, Any] = {}
     if event.session_id is not None:
         changes["session_id"] = split_session_key(event.session_id)[1]
@@ -794,6 +802,30 @@ def _mcp_config(
     return config
 
 
+async def _config_limits(principal: auth.Principal, settings: Settings) -> dict[str, Any]:
+    """The caps in force, admins' overrides included. Global caps for admins only."""
+    found: dict[str, Any] = {
+        "session_cap_gbp": settings.session_budget_cap_gbp,
+        "global_cap_gbp": settings.global_budget_cap_gbp,
+        "global_monthly_cap_gbp": settings.global_monthly_budget_cap_gbp,
+        "alert_threshold_pct": settings.budget_alert_threshold_pct,
+    }
+    try:
+        limits_now = await budget_store.get_tracker().aget_budget_limits([])
+    except Exception:
+        logger.exception("could not read budget limits; showing the environment's")
+    else:
+        found |= {
+            "session_cap_gbp": limits_now["session"]["cap_gbp"],
+            "global_cap_gbp": limits_now["global"]["daily"]["cap_gbp"],
+            "global_monthly_cap_gbp": limits_now["global"]["monthly"]["cap_gbp"],
+            "alert_threshold_pct": limits_now["alert_threshold_pct"],
+        }
+    if not principal.is_admin:
+        found |= {"global_cap_gbp": None, "global_monthly_cap_gbp": None}
+    return found
+
+
 @app.get("/api/config")
 async def get_config(request: Request, response: Response) -> dict[str, Any]:
     principal = _principal(request)
@@ -833,8 +865,7 @@ async def get_config(request: Request, response: Response) -> dict[str, Any]:
                 "max_steps": settings.preset3_max_steps,
             },
         ],
-        "session_cap_gbp": settings.session_budget_cap_gbp,
-        "global_cap_gbp": settings.global_budget_cap_gbp if principal.is_admin else None,
+        **(await _config_limits(principal, settings)),
         "providers": list(PROVIDERS.keys()),
         "default_provider": settings.sandbox_provider,
         "mcp": _mcp_config(principal, f"{base_url}/mcp", script_path, settings),
@@ -1262,6 +1293,86 @@ async def test_model_provider(
     return {"ok": ok, "latency_ms": latency_ms, "detail": detail}
 
 
+async def _client_names(request: Request) -> list[str]:
+    """Every client an admin can see: those with keys and those in the ledger."""
+    try:
+        keyed = await auth.key_names()
+    except Exception as exc:
+        raise _unavailable(request, exc) from None
+    used = await budget_store.get_tracker().aclient_ids()
+    return sorted({*filter(auth.is_client_name, keyed), *filter(auth.is_client_name, used)})
+
+
+async def _limits_body(request: Request, names: Any) -> dict[str, Any]:
+    """A JSON object naming some of names. NaN and Infinity parse, to be refused."""
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=422, detail="Invalid JSON body.") from None
+    if not isinstance(body, dict) or not body:
+        raise HTTPException(status_code=422, detail="Name at least one limit to change.")
+    unknown = sorted(set(body) - set(names))
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown limit: {unknown[0]}"[:100])
+    return body
+
+
+def _log_limits(principal: auth.Principal, summary: list[str]) -> None:
+    """The ledger's audit entry was written with the change; this is the log line."""
+    logger.info(
+        "budget limits changed by %s: %s", principal.name, "; ".join(summary) or "no change"
+    )
+
+
+@app.get("/api/budget/limits")
+async def get_budget_limits(request: Request, response: Response) -> dict[str, Any]:
+    """The caps in force, which an admin set, and this period's use. Admins only."""
+    _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    names = await _client_names(request)
+    return await budget_store.get_tracker().aget_budget_limits(names)
+
+
+@app.put("/api/budget/limits")
+async def put_budget_limits(request: Request, response: Response) -> dict[str, Any]:
+    """Raise, lower or clear (null) the global, default client and session caps and
+    the alert threshold. Spend and history are kept.
+    """
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    body = await _limits_body(request, budget_store.LIMIT_NAMES)
+    tracker = budget_store.get_tracker()
+    try:
+        summary = await tracker.aset_budget_limits(
+            body, updated_by=principal.name,
+            audit_session_id=session_key(principal.namespace, "limits"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    _log_limits(principal, summary)
+    return await tracker.aget_budget_limits(await _client_names(request))
+
+
+@app.put("/api/clients/{name}/limits")
+async def put_client_limits(name: str, request: Request, response: Response) -> dict[str, Any]:
+    """Set or clear (null) one client's own daily_cap_gbp and monthly_cap_gbp."""
+    principal = _admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    if not auth.is_client_name(name):
+        raise HTTPException(status_code=422, detail="Invalid client.")
+    body = await _limits_body(request, budget_store.CLIENT_LIMIT_NAMES)
+    tracker = budget_store.get_tracker()
+    try:
+        summary = await tracker.aset_client_limits(
+            name, body, updated_by=principal.name,
+            audit_session_id=session_key(principal.namespace, "limits"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    _log_limits(principal, [f"{name} {change}" for change in summary])
+    return await tracker.aget_budget_limits(await _client_names(request))
+
+
 @app.get("/api/budget/{session_id}", response_model=BudgetStatus)
 async def get_budget(
     session_id: str, request: Request, response: Response, client: str | None = None
@@ -1541,7 +1652,10 @@ async def run_agent(req: RunRequest, request: Request) -> Response:
         try:
             async for event in gen:
                 try:
-                    line = _public_event(event, principal).to_ndjson()
+                    public = _public_event(event, principal)
+                    if public is None:
+                        continue
+                    line = public.to_ndjson()
                     line.encode("utf-8")
                     yield line
                 except Exception:

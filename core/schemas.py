@@ -103,6 +103,16 @@ class ModelRates(Frozen):
         return self
 
 
+class BudgetAlert(Frozen):
+    """A cap whose use (spent and reserved) is at or above the alert threshold."""
+
+    scope: Literal["session", "client", "global"]
+    window: Literal["session", "daily", "monthly"]
+    used_gbp: float
+    cap_gbp: float
+    pct: int  # of the cap used, at most 100
+
+
 class BudgetStatus(Frozen):
     session_id: str
     prompt_tokens: int
@@ -124,6 +134,22 @@ class BudgetStatus(Frozen):
     estimated_gbp: float = 0.0  # the part of spent_gbp that is estimated
     # As provider/model. None where the caller may not see them, as above.
     blocked_models: list[str] | None = Field(default_factory=list)
+    # Budget periods (#39), UTC. global_spent_gbp, global_cap_gbp and the client_*
+    # figures above are the daily window's. Global figures: None as above.
+    global_daily_spent_gbp: float | None = None
+    global_daily_reserved_gbp: float | None = None
+    global_daily_cap_gbp: float | None = None
+    global_monthly_spent_gbp: float | None = None
+    global_monthly_reserved_gbp: float | None = None
+    global_monthly_cap_gbp: float | None = None
+    client_daily_spent_gbp: float | None = None
+    client_daily_reserved_gbp: float | None = None
+    client_daily_cap_gbp: float | None = None
+    client_monthly_spent_gbp: float | None = None
+    client_monthly_reserved_gbp: float | None = None
+    client_monthly_cap_gbp: float | None = None
+    alert_threshold_pct: int = 80
+    alerts: list[BudgetAlert] = Field(default_factory=list)  # active now
 
 
 class CommitResult(Frozen):
@@ -225,6 +251,7 @@ RunEventType = Literal[
     "agent_reply",
     "run_finished",
     "run_error",
+    "budget_alert",
 ]
 
 # Fields each event type must set (PLAN.md section 9).
@@ -236,6 +263,7 @@ RUN_EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     "agent_reply": ("text",),
     "run_finished": ("budget",),
     "run_error": ("message",),
+    "budget_alert": ("budget", "message"),
 }
 
 

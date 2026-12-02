@@ -74,6 +74,8 @@
       <button id="btn-reset-client" class="btn btn-secondary btn-small" type="button" disabled>Reset client…</button>
       <button id="btn-model-settings" class="btn btn-secondary btn-small" type="button"
               aria-haspopup="dialog" aria-expanded="false" aria-controls="model-settings-dialog">Model settings…</button>
+      <button id="btn-budget-limits" class="btn btn-secondary btn-small" type="button"
+              aria-haspopup="dialog" aria-expanded="false" aria-controls="budget-limits-dialog">Budget limits…</button>
       <div id="allowance-meter" class="allowance-meter unknown" role="meter" aria-label="Allowance left"
            aria-valuemin="0" aria-valuemax="0" aria-valuetext="—"><div></div></div>
       <button id="btn-signout" class="btn btn-secondary btn-small" type="button">Sign out</button>
@@ -181,6 +183,7 @@
               <div class="metric"><span class="metric-label">Total tokens</span><span id="c4-total" class="metric-value">—</span></div>
             </div>
             <p id="c4-line" class="global-line">—</p>
+            <p id="c4-alert" class="budget-alert" role="status" hidden></p>
             <p id="c4-note" class="budget-note">Loading budget…</p>
           </div>
         </article>
@@ -316,6 +319,54 @@
           <button id="btn-ms-save" class="btn btn-primary btn-small" type="button">Save profile</button>
         </div>
       </form>
+    </div>
+  </div>
+  <div id="budget-limits-dialog" class="scrim" hidden>
+    <div class="dialog dialog-wide ms-dialog" role="dialog" aria-modal="true" aria-labelledby="bl-title">
+      <h2 id="bl-title">Budget limits</h2>
+      <p id="bl-status" class="ms-status" role="status" hidden></p>
+      <p class="ms-note bl-help">Days and months are UTC. Leave a field empty to use the
+        server's default. Spend and history are kept.</p>
+      <form id="bl-form" class="ms-form" novalidate>
+        <div class="ms-grid">
+          <label class="ms-field">
+            <span>Global daily cap (£)</span>
+            <input id="bl-global-daily" type="number" step="any" min="0" autocomplete="off">
+            <small id="bl-global-daily-use" class="bl-use"></small>
+          </label>
+          <label class="ms-field">
+            <span>Global monthly cap (£)</span>
+            <input id="bl-global-monthly" type="number" step="any" min="0" autocomplete="off">
+            <small id="bl-global-monthly-use" class="bl-use"></small>
+          </label>
+          <label class="ms-field">
+            <span>Client daily cap, default (£)</span>
+            <input id="bl-client-daily" type="number" step="any" min="0" autocomplete="off">
+          </label>
+          <label class="ms-field">
+            <span>Client monthly cap, default (£)</span>
+            <input id="bl-client-monthly" type="number" step="any" min="0" autocomplete="off">
+          </label>
+          <label class="ms-field">
+            <span>Session cap (£)</span>
+            <input id="bl-session" type="number" step="any" min="0" autocomplete="off">
+          </label>
+          <label class="ms-field">
+            <span>Alert threshold (%, 0 = off)</span>
+            <input id="bl-alert" type="number" step="1" min="0" max="99" autocomplete="off">
+          </label>
+        </div>
+        <div class="dialog-actions">
+          <button id="btn-bl-save" class="btn btn-primary btn-small" type="button">Save limits</button>
+        </div>
+      </form>
+      <section class="ms-section" aria-label="Client limits">
+        <h3 class="caps">Client limits</h3>
+        <ul id="bl-client-list" class="ms-profile-list"></ul>
+      </section>
+      <div class="dialog-actions">
+        <button id="btn-bl-close" class="btn btn-secondary btn-small" type="button">Close</button>
+      </div>
     </div>
   </div>
   </template>

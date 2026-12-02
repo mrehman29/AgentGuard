@@ -26,7 +26,7 @@ def _node_version() -> int:
 needs_node = pytest.mark.skipif(_node_version() < 20, reason="needs Node 20 or later")
 
 # Tests that must pass in each file. Raise a number when tests are added.
-SCRIPT_TESTS = {"access.test.js": 17, "console.test.js": 51}
+SCRIPT_TESTS = {"access.test.js": 20, "console.test.js": 54}
 
 
 def _run_node_tests(path: Path) -> subprocess.CompletedProcess:

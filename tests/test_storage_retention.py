@@ -5,10 +5,11 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
-from core import budget_store
+from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from core.schemas import LedgerEntry
 from storage_helpers import RATES, USAGE, query, reserve, use_database
@@ -19,6 +20,8 @@ OLD = 10 * 86400
 @pytest.fixture(autouse=True)
 def database(monkeypatch, tmp_path):
     for name in ("SESSION_BUDGET_CAP_GBP", "GLOBAL_BUDGET_CAP_GBP", "CLIENT_BUDGET_CAP_GBP",
+                 "GLOBAL_DAILY_BUDGET_CAP_GBP", "GLOBAL_MONTHLY_BUDGET_CAP_GBP",
+                 "CLIENT_DAILY_BUDGET_CAP_GBP", "CLIENT_MONTHLY_BUDGET_CAP_GBP",
                  "LEDGER_RETENTION_DAYS"):
         monkeypatch.delenv(name, raising=False)
     # Pauses between transactions are tested in test_storage_retention_batches.py.
@@ -33,15 +36,30 @@ def tracker():
     return budget_store.get_tracker()
 
 
+@pytest.fixture
+def mid_month(monkeypatch):
+    """The 20th of a UTC month: OLD ago is in the same month, so it counts against
+    the monthly caps (#39), and in no daily one."""
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(budget_store, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(storage, "time", SimpleNamespace(
+        time=lambda: now, monotonic=time.monotonic, sleep=time.sleep, time_ns=time.time_ns,
+    ))
+    monkeypatch.setattr(time, "time", lambda: now)  # the tests' own readings
+    return now
+
+
 def spend(tracker, session_id, amount=0.001):
     return tracker.commit(reserve(tracker, session_id, amount), USAGE)
 
 
 def age(path, seconds=OLD):
     conn = sqlite3.connect(path)
-    for table in ("usage", "entries"):
+    # Not summaries: they carry the start of their month (#39).
+    for table, where in (("usage", " AND summary = 0"), ("entries", "")):
         conn.execute(
-            f"UPDATE {table} SET created_at = created_at - ? WHERE created_at > 0", (seconds,)
+            f"UPDATE {table} SET created_at = created_at - ? WHERE created_at > 0{where}",
+            (seconds,),
         )
     conn.commit()
     conn.close()
@@ -75,10 +93,15 @@ def test_an_expired_reservation_survives_pruning_and_a_late_commit(tracker, monk
     assert tracker.check_budget("late").spent_gbp > 0
 
 
-def test_caps_are_unchanged_across_three_thousand_sessions(tracker, database, monkeypatch):
-    monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.0001")
+def test_caps_are_unchanged_across_three_thousand_sessions(
+    mid_month, tracker, database, monkeypatch
+):
+    # Spend of ten days ago: within this month's client and global caps (#39).
+    monkeypatch.setenv("CLIENT_MONTHLY_BUDGET_CAP_GBP", "0.0001")
+    monkeypatch.setenv("CLIENT_DAILY_BUDGET_CAP_GBP", "1000")
     monkeypatch.setenv("SESSION_BUDGET_CAP_GBP", "0.3")
-    monkeypatch.setenv("GLOBAL_BUDGET_CAP_GBP", "1000")
+    monkeypatch.setenv("GLOBAL_DAILY_BUDGET_CAP_GBP", "1000")
+    monkeypatch.setenv("GLOBAL_MONTHLY_BUDGET_CAP_GBP", "1000")
     old = time.time() - OLD
     costs = [0.0000137, 0.0000091, 0.0000203]
     rows = []
@@ -95,8 +118,8 @@ def test_caps_are_unchanged_across_three_thousand_sessions(tracker, database, mo
     def results():
         return [
             (s.is_exceeded, *(None if v is None else budget_store.to_nano(v) for v in (
-                s.spent_gbp, s.remaining_gbp, s.client_spent_gbp, s.client_cap_gbp,
-                s.global_spent_gbp)))
+                s.spent_gbp, s.remaining_gbp, s.client_monthly_spent_gbp,
+                s.client_monthly_cap_gbp, s.global_monthly_spent_gbp, s.global_spent_gbp)))
             for s in map(tracker.check_budget, sessions)
         ]
 
@@ -107,9 +130,12 @@ def test_caps_are_unchanged_across_three_thousand_sessions(tracker, database, mo
     assert stats.usage_pruned == 9002
     assert query(database, "SELECT COUNT(*) FROM usage") == [(3001,)]
     assert results() == before
+    assert before[1][6] == 0 and before[1][5] > 0  # none of it today, all this month
 
 
-def test_repeated_pruning_keeps_one_summary_per_group_and_legacy_rows(tracker, database):
+def test_repeated_pruning_keeps_one_summary_per_group_and_legacy_rows(
+    mid_month, tracker, database
+):
     add_usage(database, [("s", None, 0.01, 0.0)])  # a legacy row
     for _ in range(4):
         spend(tracker, "s")
@@ -140,11 +166,11 @@ def test_old_entries_are_pruned_and_recent_ones_kept(tracker):
     assert [e.label for e in tracker.recent_entries()] == ["new"]
 
 
-def test_retention_keeps_the_client_cap(tracker, database, monkeypatch):
-    monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.002")
+def test_retention_keeps_the_client_cap(mid_month, tracker, database, monkeypatch):
+    monkeypatch.setenv("CLIENT_MONTHLY_BUDGET_CAP_GBP", "0.002")
     add_usage(database, [("k:a", "k", 0.001, time.time() - OLD), ("k:b", "k", 0.001, time.time() - OLD)])
     before = tracker.check_budget("k:new")
-    assert before.is_exceeded and before.client_spent_gbp == 0.002
+    assert before.is_exceeded and before.client_monthly_spent_gbp == 0.002
     tracker.apply_retention(5)
     assert tracker.check_budget("k:new") == before
     assert reserve(tracker, "k:new", 0.0001) is None

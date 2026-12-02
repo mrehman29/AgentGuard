@@ -22,7 +22,7 @@ from core.schemas import OwaspTag, Stage
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 # An upgrade needs the ledger to itself. A starting process refuses after this long
 # if others keep the ledger open, and waits this long for another one's upgrade
@@ -153,10 +153,12 @@ _V3_INDEXES = (
     "CREATE INDEX IF NOT EXISTS reservations_session ON reservations (session_id)",
     "CREATE INDEX IF NOT EXISTS reservations_client_id ON reservations (client_id)",
     "CREATE INDEX IF NOT EXISTS reservations_expires_at ON reservations (expires_at)",
-    # Finds a group's summary row without reading the group's other rows.
+    # Finds a group's summary row without reading the group's other rows. A group
+    # is a month (created_at) since schema v5; v3 and v4 named the same index
+    # without it, and the upgrade replaces it.
     "CREATE INDEX IF NOT EXISTS usage_summary"
     # (written_off_at only so that the index alone answers the search for doubles.)
-    " ON usage (session_id, cleared, client_id, estimated, written_off_at)"
+    " ON usage (session_id, cleared, client_id, estimated, created_at, written_off_at)"
     " WHERE summary = 1 AND written_off_at IS NULL",
     # The global total, read for every status: summed from this narrow index.
     "CREATE INDEX IF NOT EXISTS usage_counted ON usage (cost_nano)"
@@ -223,6 +225,46 @@ _BASE_COLUMNS = {
     "reservations": {"id", "session_id", "amount_gbp", "expires_at"},
     "session_caps": {"session_id", "cap_gbp"},
     "entries": {"id", "entry"},
+}
+
+# Schema v5: budget periods (#39). A reservation's creation time places its spend,
+# once expired, in a UTC day and month. Older reservations get 0.0: in no period.
+_V5_RESERVATION_COLUMN = ("created_at", "REAL NOT NULL DEFAULT 0.0")
+_V5_INDEXES = (
+    # The global total of a period, summed from this narrow index.
+    "CREATE INDEX IF NOT EXISTS usage_counted_created ON usage (created_at, cost_nano)"
+    " WHERE written_off_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS usage_client_created ON usage (client_id, cleared, created_at)",
+    "CREATE INDEX IF NOT EXISTS reservations_created_at ON reservations (created_at)",
+    # What retention may fold. Since summaries carry their month (created_at > 0),
+    # usage_created_at holds them too, and a prune would read past all of them.
+    "CREATE INDEX IF NOT EXISTS usage_prunable ON usage (created_at)"
+    " WHERE written_off_at IS NULL AND summary = 0",
+)
+# Admin overrides of the caps, and of the alert threshold (cap_nano holds the
+# percentage for scope 'alert'). No row: the environment's value.
+_BUDGET_LIMITS = """CREATE TABLE IF NOT EXISTS budget_limits (
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    period TEXT NOT NULL,
+    cap_nano INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    updated_by TEXT,
+    PRIMARY KEY (scope, target, period)
+)"""
+# One row per alert raised: a cap's alert is recorded once per period and threshold.
+_BUDGET_ALERTS = """CREATE TABLE IF NOT EXISTS budget_alerts (
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    window TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    threshold_pct INTEGER NOT NULL,
+    triggered_at REAL NOT NULL,
+    PRIMARY KEY (scope, target, window, period_key, threshold_pct)
+)"""
+_V5_TABLES = {
+    "budget_limits": {"scope", "target", "period", "cap_nano", "updated_at", "updated_by"},
+    "budget_alerts": {"scope", "target", "window", "period_key", "threshold_pct", "triggered_at"},
 }
 
 _SIDECARS = ("-wal", "-shm", "-journal")
@@ -415,10 +457,10 @@ def _snapshot(source: sqlite3.Connection, dest: Path, *, overwrite: bool) -> Non
 
 
 def _backup_before_upgrade(db_file: Path, version: int) -> Path:
-    """Copy the database to <db>.v3.bak or .v2.bak (.v1.bak for an older ledger), or
-    to a new name if that one is taken.
+    """Copy the database to <db>.v4.bak, .v3.bak or .v2.bak (.v1.bak for an older
+    ledger), or to a new name if that one is taken.
     """
-    bak_path = db_file.with_name(f"{db_file.name}.v{version if version in (2, 3) else 1}.bak")
+    bak_path = db_file.with_name(f"{db_file.name}.v{version if version in (2, 3, 4) else 1}.bak")
     # A second connection: backing up from the one holding BEGIN IMMEDIATE deadlocks.
     source = sqlite3.connect(db_file, timeout=10.0)
     try:
@@ -468,14 +510,18 @@ def _is_current(conn: sqlite3.Connection) -> bool:
         return False
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
     wanted = (
-        {statement.split()[5] for statement in _V3_INDEXES}
-        | {"model_blocks", "retention_window", "entries_request_id"}
+        {statement.split()[5] for statement in (*_V3_INDEXES, *_V5_INDEXES)}
+        | {"model_blocks", "retention_window", "entries_request_id", *_V5_TABLES}
     )
     if not wanted <= names or any(
         not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
     ):
         return False
     if not {name for name, _ in _V4_ENTRY_COLUMNS} <= _columns(conn, "entries"):
+        return False
+    if _V5_RESERVATION_COLUMN[0] not in _columns(conn, "reservations"):
+        return False
+    if not _summary_index_current(conn):
         return False
     _check_rate_columns(conn)
     return not _triggers_to_create(conn)
@@ -520,6 +566,24 @@ def _add_v4(conn: sqlite3.Connection, *, upgrading: bool) -> None:
         if not upgrading:
             logger.error("the audit trigger %s was missing; it is created again", name)
         conn.execute(_TRIGGERS[name])
+
+
+def _summary_index_current(conn: sqlite3.Connection) -> bool:
+    return any(row[2] == "created_at" for row in conn.execute("PRAGMA index_info(usage_summary)"))
+
+
+def _add_v5(conn: sqlite3.Connection) -> None:
+    """Idempotent: budget periods, limits and alerts."""
+    column, definition = _V5_RESERVATION_COLUMN
+    if column not in _columns(conn, "reservations"):
+        conn.execute(f"ALTER TABLE reservations ADD COLUMN {column} {definition}")
+    if not _summary_index_current(conn):
+        conn.execute("DROP INDEX IF EXISTS usage_summary")
+        conn.execute(next(s for s in _V3_INDEXES if " usage_summary" in s))
+    for statement in _V5_INDEXES:
+        conn.execute(statement)
+    conn.execute(_BUDGET_LIMITS)
+    conn.execute(_BUDGET_ALERTS)
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -591,9 +655,9 @@ def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> No
 
 
 def migrate_database(conn: sqlite3.Connection) -> int:
-    """Migrate the database to schema v4 in a single atomic transaction.
+    """Migrate the database to schema v5 in a single atomic transaction.
 
-    Before altering an existing ledger, copies it to <db>.v3.bak, .v2.bak or .v1.bak
+    Before altering an existing ledger, copies it to <db>.v4.bak, .v3.bak, .v2.bak or .v1.bak
     (mode 0600), or to a new name if that exists. Refuses
     user_version > CURRENT_SCHEMA_VERSION. Existing rows get no client: client
     names are never read out of old keys. They get no audit data either.
@@ -614,6 +678,7 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             _add_v3_indexes(conn)  # no change unless something is missing
             _check_rate_columns(conn)
             _add_v4(conn, upgrading=False)
+            _add_v5(conn)
             return version
 
         db_file = _get_db_file_path(conn)
@@ -646,11 +711,13 @@ def migrate_database(conn: sqlite3.Connection) -> int:
         if version < 3:
             expired = _upgrade_to_v3(conn, now)
         _add_v4(conn, upgrading=True)
+        _add_v5(conn)
         applied = (
             (1, "Baseline v1.0 schema"),
             (2, "Schema v2: client accounting, timestamps, rate storage"),
             (3, "Schema v3: integer money, estimated spend, model blocks"),
             (4, "Schema v4: audit trail columns, append-only entries"),
+            (5, "Schema v5: budget periods, limits and alerts"),
         )
         conn.executemany(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
@@ -744,19 +811,27 @@ def open_current_ledger(db_path: Path | str, *, timeout: float = 5.0) -> int:
         time.sleep(random.uniform(0.02, 0.06))
 
 
-# A summary group is (session_id, client_id, cleared, estimated): measured and
-# estimated spend are never added together, and written-off rows are never folded.
+# A summary group is (session_id, client_id, cleared, estimated, month): measured
+# and estimated spend are never added together, and written-off rows are never
+# folded. month is the start of the row's UTC month (the summary's created_at), so
+# a month's total survives a prune; summaries made before schema v5 have 0.0.
 # Rows below are (id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano).
 
 
+def month_start(timestamp: float) -> float:
+    """The start of timestamp's UTC month."""
+    moment = datetime.fromtimestamp(timestamp, UTC)
+    return datetime(moment.year, moment.month, 1, tzinfo=UTC).timestamp()
+
+
 def _summary_rows(conn: sqlite3.Connection, group: tuple, limit: int) -> list[tuple]:
-    session_id, client_id, cleared, estimated = group
+    session_id, client_id, cleared, estimated, created_at = group
     return conn.execute(
         "SELECT id, prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano"
         " FROM usage INDEXED BY usage_summary"
         " WHERE summary = 1 AND written_off_at IS NULL AND session_id = ? AND client_id IS ?"
-        " AND cleared = ? AND estimated = ? LIMIT ?",
-        (session_id, client_id, cleared, estimated, limit),
+        " AND cleared = ? AND estimated = ? AND created_at = ? LIMIT ?",
+        (session_id, client_id, cleared, estimated, created_at, limit),
     ).fetchall()
 
 
@@ -785,9 +860,9 @@ def _fold(
         )
         return [part[0] for part in parts[1:]]
     conn.execute(
-        "INSERT INTO usage (session_id, client_id, cleared, estimated, prompt_tokens,"
-        " candidates_tokens, thoughts_tokens, cost_nano, created_at, summary)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 1)",
+        "INSERT INTO usage (session_id, client_id, cleared, estimated, created_at,"
+        " prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano, summary)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
         (*group, *totals),
     )
     return [part[0] for part in parts]
@@ -796,15 +871,15 @@ def _fold(
 def _prune_usage_batch(conn: sqlite3.Connection, cutoff: float, limit: int) -> list[int]:
     """Move up to limit old usage rows into their summaries. Returns their costs."""
     found = conn.execute(
-        "SELECT session_id, client_id, cleared, estimated, id, prompt_tokens,"
-        " candidates_tokens, thoughts_tokens, cost_nano FROM usage INDEXED BY usage_created_at"
+        "SELECT session_id, client_id, cleared, estimated, created_at, id, prompt_tokens,"
+        " candidates_tokens, thoughts_tokens, cost_nano FROM usage INDEXED BY usage_prunable"
         " WHERE written_off_at IS NULL AND created_at > 0 AND created_at < ? AND summary = 0"
         " ORDER BY created_at LIMIT ?",
         (cutoff, limit),
     ).fetchall()
     groups: dict[tuple, list[tuple]] = {}
     for row in found:
-        groups.setdefault(row[:4], []).append(row[4:])
+        groups.setdefault((*row[:4], month_start(row[4])), []).append(row[5:])
     counted: list[int] = []
     for group, rows in groups.items():
         counted += _fold(conn, group, _summary_rows(conn, group, 1), rows)
@@ -816,9 +891,9 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
     """Leave one summary per group. A reset can bring two summaries into one group."""
     # Read without the write lock: this looks at every summary.
     groups = conn.execute(
-        "SELECT session_id, client_id, cleared, estimated FROM usage INDEXED BY usage_summary"
-        " WHERE summary = 1 AND written_off_at IS NULL"
-        " GROUP BY session_id, cleared, client_id, estimated HAVING COUNT(*) > 1"
+        "SELECT session_id, client_id, cleared, estimated, created_at"
+        " FROM usage INDEXED BY usage_summary WHERE summary = 1 AND written_off_at IS NULL"
+        " GROUP BY session_id, cleared, client_id, estimated, created_at HAVING COUNT(*) > 1"
     ).fetchall()
     while groups:
         _let_writers_in(stop)
@@ -870,7 +945,8 @@ def apply_retention(
     """Prune entries and usage older than retention_days.
 
     Pruned usage is added to one summary row per (session_id, client_id, cleared,
-    estimated), with created_at = 0. Written-off rows are left as they are. Other rows with created_at = 0 (legacy v1) are never
+    estimated, UTC month), whose created_at is the start of that month, so that a
+    month's total is kept. Written-off rows are left as they are. Other rows with created_at = 0 (legacy v1) are never
     deleted, and neither is any reservation: an expired one can still be committed
     by a late call.
 
@@ -971,7 +1047,7 @@ def write_off_estimated(
     Measured spend and live reservations are never touched. Rows are kept and
     marked with the time. Without apply nothing is changed. before limits it to
     usage settled, and reservations expired, before that time; retention
-    summaries carry no time, so they are then left out.
+    summaries carry only their month, so they are then left out.
 
     The operator does this after checking the provider's bill.
     """
@@ -986,12 +1062,16 @@ def write_off_estimated(
         )
         held_args: tuple = (now,)
         if before is not None:
-            usage += " AND created_at > 0 AND created_at < ?"
+            # Summaries are left out: since v5 they carry their month, not a time.
+            usage += " AND summary = 0 AND created_at > 0 AND created_at < ?"
             usage_args = (before,)
             held += " AND expires_at < ?"
             held_args = (now, before)
+        # Named: the period indexes of v5 match these rows too, and hold all the others.
         rows, row_nano = conn.execute(
-            f"SELECT COUNT(*), COALESCE(SUM(cost_nano), 0) FROM usage WHERE {usage}", usage_args
+            "SELECT COUNT(*), COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
+            f" WHERE {usage}",
+            usage_args,
         ).fetchone()
         reservations, held_nano = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
@@ -999,7 +1079,10 @@ def write_off_estimated(
             held_args,
         ).fetchone()
         if apply:
-            conn.execute(f"UPDATE usage SET written_off_at = ? WHERE {usage}", (now, *usage_args))
+            conn.execute(
+                f"UPDATE usage INDEXED BY usage_estimated SET written_off_at = ? WHERE {usage}",
+                (now, *usage_args),
+            )
             conn.execute(
                 f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *held_args)
             )
@@ -1372,6 +1455,9 @@ def _verify_backup(backup: Path) -> None:
         if version >= 4:
             tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
             tables["retention_window"] = {"id", "cutoff"}
+        if version >= 5:
+            tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
+            tables |= _V5_TABLES
         for table, base in tables.items():
             if not _table_exists(conn, table):
                 raise ValueError(f"Backup file missing required table: {table}")
@@ -1434,7 +1520,7 @@ def restore_database(
 
     Checks:
     - Backup exists, passes PRAGMA integrity_check and has the required tables and
-      columns for its version, with user_version in (0, 1, 2, 3, 4).
+      columns for its version, with user_version in (0, 1, 2, 3, 4, 5).
     - If target exists, requires force=True.
     - No process holds the ledger's lock file and no SQLite connection holds the
       database; both stay locked until the restore ends.
@@ -1553,9 +1639,9 @@ def _print_write_off(result: WriteOff, before: float | None) -> None:
     else:
         print(f"Would write off {amount}. Nothing was changed.")
     if before is not None:
-        print("Retention summaries carry no time and are not included with --before.")
+        print("Retention summaries carry no exact time and are not included with --before.")
     else:
-        print("This includes retention summaries, which carry no time.")
+        print("This includes retention summaries, which carry no exact time.")
         if not result.applied:
             print(
                 "To write off no more than was shown, add: --apply --before"

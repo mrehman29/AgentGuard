@@ -85,7 +85,9 @@ A name is `a-z`, `0-9`, `_`, `.` or `-`, up to 32 characters; `local` and `inval
 
 No API changes settings: they are changed only in `.env` on the server.
 
-**Identity and budgets.** The key's name is the client. A name is 1 to 32 of `a-z 0-9 _ . -`, and a session id 1 to 64 of those or capital letters; neither may be only dots, which a URL cannot carry. Ledger entries stored under such a session id are still listed. The ledger stores each of its sessions as `<name>:<session id>`, so two clients using `demo` have separate budgets and neither can name the other's. Responses show the bare id. Keys with one name share one identity, so a key can be rotated; they must have the same role, and a name created again after revocation gets its old history and spend. Besides the session and global caps, each client, admins included, has `CLIENT_BUDGET_CAP_GBP` across all its sessions, so new session ids do not raise its allowance. It lasts until an admin resets the client (or, for an admin's own client, resets the session that holds the spend). A refused call can show that the global cap is used up, although a client cannot see the figures.
+**Identity and budgets.** The key's name is the client. A name is 1 to 32 of `a-z 0-9 _ . -`, and a session id 1 to 64 of those or capital letters; neither may be only dots, which a URL cannot carry. Ledger entries stored under such a session id are still listed. The ledger stores each of its sessions as `<name>:<session id>`, so two clients using `demo` have separate budgets and neither can name the other's. Responses show the bare id. Keys with one name share one identity, so a key can be rotated; they must have the same role, and a name created again after revocation gets its old history and spend. Besides the session and global caps, each client, admins included, has a daily and a monthly allowance across all its sessions, so new session ids do not raise it. It opens again at the next UTC day or month, or when an admin resets the client (or, for an admin's own client, resets the session that holds the spend). A refused call can show that a global cap is used up, although a client cannot see the figures.
+
+**Budget periods, limits and alerts.** The global and client caps count what was spent in the current UTC day and month (`GLOBAL_DAILY_…`, `GLOBAL_MONTHLY_…`, `CLIENT_DAILY_…`, `CLIENT_MONTHLY_…`), so a reached cap opens again at the next period and the ledger is never deleted to start again. Every call must fit the session cap, its client's daily and monthly caps (local callers have none), and the global daily and monthly caps; the strictest decides. A live reservation counts in every period; settled spend counts in the period it was settled in. An admin can view and change the caps while the server runs: **Budget limits…** in the console, or `GET`/`PUT /api/budget/limits` (global daily and monthly, every client's default daily and monthly, the session cap and `alert_threshold_pct`) and `PUT /api/clients/<name>/limits` (`daily_cap_gbp`, `monthly_cap_gbp`). A value sets an override in the ledger, `null` clears it back to the environment's value; spend and history are kept, and each change is an audit entry. When spend and reservations reach `BUDGET_ALERT_THRESHOLD_PCT` of a cap, the budget lists the alert, the console shows it on card 4, `/api/run` sends a `budget_alert` event, and an audit entry and a warning log record it once per cap, period and threshold (a session's alert again after a reset). Clients never see global figures or global alerts.
 
 ### Upgrading from a version without authentication
 
@@ -219,8 +221,13 @@ Settings come from `.env` in the project root; real environment variables overri
 | `OUTPUT_COST_PER_1M_USD` | `2.50` | Output and thought token rate. |
 | `USD_TO_GBP` | `0.80` | Exchange rate. |
 | `SESSION_BUDGET_CAP_GBP` | `0.05` | Spend cap for each session. |
-| `GLOBAL_BUDGET_CAP_GBP` | `0.50` | Spend cap across all sessions in the database. Reset does not clear it. |
-| `CLIENT_BUDGET_CAP_GBP` | `0.10` | Spend cap for each client across its sessions, until an admin reset. |
+| `GLOBAL_DAILY_BUDGET_CAP_GBP` | `GLOBAL_BUDGET_CAP_GBP`, else `0.50` | Spend cap across all sessions in each UTC day. Reset does not clear it. |
+| `GLOBAL_MONTHLY_BUDGET_CAP_GBP` | `5.00` | Spend cap across all sessions in each UTC month. |
+| `GLOBAL_BUDGET_CAP_GBP` | `0.50` | Older name of the global daily cap, used when that is unset. |
+| `CLIENT_DAILY_BUDGET_CAP_GBP` | `CLIENT_BUDGET_CAP_GBP`, else `0.10` | Spend cap for each client across its sessions in each UTC day. |
+| `CLIENT_MONTHLY_BUDGET_CAP_GBP` | `1.00` | Spend cap for each client in each UTC month. |
+| `CLIENT_BUDGET_CAP_GBP` | `0.10` | Older name of the client daily cap, used when that is unset. |
+| `BUDGET_ALERT_THRESHOLD_PCT` | `80` | Alert when a cap is this % used (spent and reserved): 0 to 99, `0` off. |
 | `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
 | `AUDIT_STORE_INPUT` | `0` | Store full screened input in the audit ledger (`1`) or SHA-256 hash only (`0`). |
 | `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
@@ -374,10 +381,10 @@ An operator's act, **after checking the provider's bill**. It needs access to th
 - Only estimated spend, including that of expired reservations, in every session and client. Never measured spend or live reservations.
 - Rows are kept and marked with the time. They stop counting against every cap.
 - `--apply` selects again, so during an outage it can find more than the dry run showed. To write off no more than you saw, pass `--before` with the time the dry run printed. It prints and logs what it actually wrote off.
-- `--before` takes usage settled, and reservations expired, before that time. Spend that [retention](docs/backup_and_restore.md) has summarised carries no time and is included **only without** `--before`.
+- `--before` takes usage settled, and reservations expired, before that time. Spend that [retention](docs/backup_and_restore.md) has summarised carries only its month and is included **only without** `--before`.
 - Writing off spend that was billed makes the ledger lower than the bill.
 
-The alternative is to raise `GLOBAL_BUDGET_CAP_GBP` (or the other caps) and restart. **Do not delete the ledger to start again:** that erases recorded spend and model blocks.
+The alternative is to raise the cap in **Budget limits…** (or `PUT /api/budget/limits`), which needs no restart, or to wait for the next UTC day or month. **Do not delete the ledger to start again:** that erases recorded spend and model blocks.
 
 ### Model blocks
 
@@ -412,7 +419,7 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3050 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3136 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
 With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2977 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
