@@ -122,7 +122,8 @@ test('a budget refusal names the cause that the server names, and no other', () 
     'Budget cap: the call was not made. Available now £0.00080.');
   assert.deepEqual(View.cardNote('cap', value),
     { text: 'Budget cap: the call was not made', alert: true });
-  for (const kind of ['session', 'client', 'global']) {
+  for (const kind of ['session', 'client', 'global', 'client daily', 'client monthly',
+    'global daily', 'global monthly']) {
     const reached = `Budget cap: the ${kind} cap is reached.`;
     const passed = `Budget cap: this call could exceed the ${kind} cap, so it was not made.`;
     for (const reason of [reached, passed]) {
@@ -242,4 +243,40 @@ test('the disabled-mode banner has a short form', () => {
   assert.match(View.disabledBanner(false), /^⚠ Sign-in is off: .*Local use only\.$/);
   assert.equal(View.disabledBanner(true),
     '⚠ Sign-in is off: anyone on this computer is administrator.');
+});
+
+test('daily and monthly figures: global for admins, the allowance for clients (#39)', () => {
+  const periods = budget(0.02, 0.01, {
+    global_monthly_spent_gbp: 1.5, global_monthly_cap_gbp: 5,
+    client_monthly_spent_gbp: 0.3, client_monthly_reserved_gbp: 0.1, client_monthly_cap_gbp: 1,
+  });
+  assert.equal(View.headerDetail(admin, periods),
+    'Available now £0.05000 · Global today £0.00111 / £0.50 · month £1.50000 / £5.00');
+  const theirs = { ...asClient(periods), global_monthly_spent_gbp: null, global_monthly_cap_gbp: null };
+  assert.equal(View.cardLine(client, theirs),
+    'Your allowance £0.07000 of £0.10000 left · month £0.60000 of £1.00000 left');
+  assert.doesNotMatch(View.headerDetail(client, theirs), /global|month/i);
+});
+
+test('active budget alerts are one line, and none is nothing (#39)', () => {
+  assert.equal(View.alertLine(null), '');
+  assert.equal(View.alertLine(budget()), '');
+  assert.equal(View.alertLine(budget(0, 0, { alerts: [
+    { scope: 'session', window: 'session', used_gbp: 0.04, cap_gbp: 0.05, pct: 80 },
+    { scope: 'client', window: 'monthly', used_gbp: 0.9, cap_gbp: 1, pct: 90 },
+  ] })), '⚠ Session budget at 80% · Client monthly budget at 90%');
+});
+
+test('budget limit fields: empty clears, and only valid values are sent (#39)', () => {
+  assert.equal(View.limitValue(''), null);
+  assert.equal(View.limitValue('  '), null);
+  assert.equal(View.limitValue('0.5'), 0.5);
+  for (const bad of ['0', '-1', 'x', 'Infinity', 'NaN']) assert.equal(View.limitValue(bad), undefined);
+  assert.equal(View.limitValue('0', true), 0);
+  assert.equal(View.limitValue('99', true), 99);
+  for (const bad of ['100', '-1', '5.5']) assert.equal(View.limitValue(bad, true), undefined);
+  assert.equal(View.limitField({ cap_gbp: 1, source: 'override' }), '1');
+  assert.equal(View.limitField({ cap_gbp: 1, source: 'default' }), '');
+  assert.equal(View.limitUse({ cap_gbp: 1, source: 'default', spent_gbp: 0.25, reserved_gbp: 0 }),
+    '£0.25000 spent, £0.00000 reserved of £1.00000 (default)');
 });
