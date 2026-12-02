@@ -978,6 +978,9 @@ def test_the_route_list_is_known_and_none_changes_settings():
         ("/api/model-settings/providers/{provider_id}", "DELETE"),
         ("/api/model-settings/roles", "PUT"),
         ("/api/model-settings/test", "POST"),
+        # Budget limits (#39): admins only.
+        ("/api/budget/limits", "GET"), ("/api/budget/limits", "PUT"),
+        ("/api/clients/{name}/limits", "PUT"),
     }
     assert auth.PUBLIC_PATHS == {"/", "/health"} and auth.PUBLIC_PREFIX == "/static/"
 
@@ -2528,7 +2531,7 @@ def test_a_client_is_not_told_what_it_would_pass_besides_its_own_caps(
         assert "0.02" not in text and "estimated spend" not in text
         [guard] = guards_in(run(web, keys["root"]))
         assert guard["reason"].startswith("Budget cap: ")
-        assert "Global cap" in guard["reason"]
+        assert "Global daily cap" in guard["reason"]
         assert f"£0.02 of £{cap} is estimated spend." in guard["reason"], cap
 
 
@@ -2550,7 +2553,7 @@ def test_a_refused_agent_turn_is_also_withheld(web, keys, model, monkeypatch):
         if name == "alice":
             assert guard["reason"] == WITHHELD
         else:
-            assert "Global cap: £0.02 of" in guard["reason"]
+            assert "Global daily cap: £0.02 of" in guard["reason"]
 
 
 def test_a_client_is_told_about_its_own_caps_and_estimates(web, keys, model, monkeypatch):
@@ -2565,31 +2568,34 @@ def test_a_client_is_told_about_its_own_caps_and_estimates(web, keys, model, mon
     monkeypatch.setenv("CLIENT_BUDGET_CAP_GBP", "0.05")
     [guard] = guards_in(run(web, keys["alice"], "other"))
     assert guard["reason"] == (
-        "Budget cap: the client cap is reached."
-        " Client cap reached: £0.05 of £0.05 is estimated spend."
+        "Budget cap: the client daily cap is reached."
+        " Client daily cap reached: £0.05 of £0.05 is estimated spend."
     )
 
 
 def test_only_known_refusals_of_a_callers_own_caps_reach_a_client(keys, monkeypatch):
     """Every message the ledger can make, and some it cannot."""
-    totals, position = budget_store._Totals, budget_store._Position
+    totals, limit = budget_store._Totals, budget_store._Limit
     none = totals(0, 0, 0, (0, 0, 0))
+    windows = [("session", "session"), ("client", "daily"), ("client", "monthly"),
+               ("global", "daily"), ("global", "monthly")]
     checked = 0
-    for kind in ("session", "client", "global"):
+    for scope, window in windows:
         for estimated in (0, 1, 1_700_800, 10**15):
             for spent, estimate in ((10, None), (9, 5)):
-                full = {"session": none, "client": none, "ledger": none}
-                caps = {"session_cap": 10**9, "client_cap": 10**9, "global_cap": 10**9}
-                full["ledger" if kind == "global" else kind] = totals(
-                    spent, estimated, 0, (0, 0, 0)
-                )
-                caps[f"{kind}_cap"] = 10
-                refusal = budget_store._cap_refusal(position(**full, **caps), estimate)
+                limits = [
+                    limit(s, w, "t", "k", totals(spent, estimated, 0, (0, 0, 0)), 10)
+                    if (s, w) == (scope, window) else limit(s, w, "t", "k", none, 10**9)
+                    for s, w in windows
+                ]
+                position = budget_store._Position(limits, 80)
+                refusal = budget_store._cap_refusal(position, estimate)
+                kind = "session" if scope == "session" else f"{scope} {window}"
                 assert refusal.kind == kind
                 shown = budget_store.client_refusal(refusal.message)
-                assert shown == (WITHHELD if kind == "global" else refusal.message)
+                assert shown == (WITHHELD if scope == "global" else refusal.message)
                 checked += 1
-    assert checked == 24
+    assert checked == 40
     tracker = budget_store.get_tracker()
     largest = tracker.try_reserve("alice:a", 2e6, rates=RATES, ttl_sec=60)
     assert budget_store.client_refusal(largest.message) == largest.message
@@ -2748,7 +2754,7 @@ def test_the_client_cap_is_exact_in_nano_pounds(keys, monkeypatch):
     held = [tracker.reserve(f"alice:s{n}", 0.01, rates=RATES, ttl_sec=60) for n in range(3)]
     assert None not in held
     refused = tracker.try_reserve("alice:s4", 1e-9, rates=RATES, ttl_sec=60)
-    assert refused.kind == "client"
+    assert refused.kind == "client daily"
     assert isinstance(tracker.try_reserve("bob:s4", 1e-9, rates=RATES, ttl_sec=60), str)
     for reservation in held:
         tracker.charge_estimated(reservation)
