@@ -25,7 +25,7 @@ ALLOWED_SKIPS = {
 
 # Number of tests that ran (skips not counted) on the head that introduced or last
 # changed this value. Raise it when tests are added. Lowering it needs a reason that a reviewer accepts.
-FLOOR = 3135
+FLOOR = 3167
 
 # Docker tests that must be there, and the tests of the workflow itself.
 REQUIRED = (
@@ -40,6 +40,11 @@ REQUIRED = (
     "tests.test_console::test_console_scripts[console.test.js]",
     "tests.test_ci_workflow::test_workflow_triggers",
     "tests.test_ci_workflow::test_no_forbidden_tracked_files",
+    # The deployment's invariants (issue #45).
+    "tests.test_ci_workflow::test_docker_installs_use_hashes_and_wheels[Dockerfile-requirements-runtime.lock]",
+    "tests.test_ci_workflow::test_docker_installs_use_hashes_and_wheels[sandbox/Dockerfile-requirements.lock]",
+    "tests.test_ci_workflow::test_the_service_definition",
+    "tests.test_ci_workflow::test_the_release_version_agrees",
     # Must be in the report, run or skipped as above.
     "tests.test_sandboxes::test_the_guest_is_gvisor",
 )
