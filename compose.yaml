@@ -1,0 +1,64 @@
+# The supported deployment of the AgentGuard web service: one container, one data
+# directory. Deploy and roll back with scripts/deploy.sh (README.md, "Deployment"),
+# which sets AGENTGUARD_IMAGE to an immutable release tag, never "latest".
+#
+# Host settings, from the shell or deploy/.env (see deploy/.env.example):
+#   AGENTGUARD_IMAGE     image and release tag, e.g. agentguard:v0.1.0 (set by deploy.sh)
+#   AGENTGUARD_DATA_DIR  absolute host directory owned by 10001:10001, mode 0700
+#   AGENTGUARD_ENV_FILE  absolute host path of the service settings, no keys in it
+#   AGENTGUARD_SECRETS_DIR  absolute host directory of key files, owned by 10001, 0700
+#   AGENTGUARD_PORT      host port on 127.0.0.1 (default 8000); put TLS in front
+name: agentguard
+
+services:
+  agentguard:
+    image: ${AGENTGUARD_IMAGE:?set AGENTGUARD_IMAGE to a release tag, or use scripts/deploy.sh}
+    # The image's own account; never root.
+    user: "10001:10001"
+    restart: unless-stopped
+    # One instance: the SQLite databases are on one local volume.
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1g
+          pids: 256
+    env_file:
+      - path: ${AGENTGUARD_ENV_FILE:?set AGENTGUARD_ENV_FILE to the service settings file}
+        required: true
+    # Set last, so the settings file cannot move the data or turn keys off.
+    environment:
+      SQLITE_DB_PATH: /var/lib/agentguard/guard_state.db
+      AUTH_DB_PATH: /var/lib/agentguard/auth.db
+      LIMITS_DB_PATH: /var/lib/agentguard/limits.db
+      MODEL_SETTINGS_PATH: /var/lib/agentguard/model_settings.json
+      AUTH_MODE: required
+      SECRET_PERMISSIONS_MODE: refuse
+    ports:
+      - "127.0.0.1:${AGENTGUARD_PORT:-8000}:8000"
+    volumes:
+      - type: bind
+        source: ${AGENTGUARD_DATA_DIR:?set AGENTGUARD_DATA_DIR to the data directory}
+        target: /var/lib/agentguard
+      - type: bind
+        source: ${AGENTGUARD_SECRETS_DIR:?set AGENTGUARD_SECRETS_DIR to the key file directory}
+        target: /run/secrets/agentguard
+        read_only: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # Liveness only, without a key: anonymous /health checks no provider.
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import sys, urllib.request; sys.exit(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status != 200)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

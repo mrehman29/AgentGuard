@@ -229,3 +229,48 @@ Schema version 4 adds audit trail columns (`request_id`, `stage`, `risk_score`, 
 - **Trigger checks**: Opening the ledger through the application checks the triggers against the canonical DDL; missing triggers are re-created with an error log, and altered triggers refuse startup. Pre-upgrade `.bak` files and restored copies need not carry triggers until opened by the application.
 - **Full input storage**: `AUDIT_STORE_INPUT=1` stores the screened input (up to 131,072 characters) in `screened_input`, which is also included in backups and `.bak` copies (mode `0600`). Note that `reason` (capped at 500 characters) can still quote a small amount of input even when `AUDIT_STORE_INPUT=0`.
 - **Export**: Admins can export filtered entries via `GET /api/audit/export` or `python -m core.storage audit-export`. Passing `include_input=1` / `--include-input` returns whatever `screened_input` was stored even if `AUDIT_STORE_INPUT` is now `0`.
+
+---
+
+## 7. Deployment data directory
+
+In the [Compose deployment](../README.md#deployment) every mutable file lives in one host directory, `AGENTGUARD_DATA_DIR`, mounted at `/var/lib/agentguard` in the container. It is owned by the service account (UID and GID 10001), mode `0700`, and must be on a local POSIX filesystem: SQLite's locks and WAL side files stay beside each database, so NFS and other shared filesystems can break them. Nothing mutable is in the image; recreating or replacing the container keeps all of it.
+
+| File in the data directory | Setting | What it holds | Restoring an older copy |
+|---|---|---|---|
+| `guard_state.db` (+ `-wal`, `-shm`, `.lock`, `.prune.lock`, `.vN.bak`) | `SQLITE_DB_PATH` | The ledger: spend, reservations, caps, model blocks, audit trail | Spend, write-offs, blocks and audit entries recorded since are lost; caps can reopen (section 3) |
+| `auth.db` (+ `-wal`, `-shm`) | `AUTH_DB_PATH` | Hashed API keys and console sessions | Revoked keys and unexpired sessions come back; follow section 4 |
+| `limits.db`, `sandbox_slots/` | `LIMITS_DB_PATH` | Rate-limit and concurrency state, short-lived | Need not be backed up: stop the service and move them aside to start empty |
+| `model_settings.json` | `MODEL_SETTINGS_PATH` | Model settings saved from the console (mode `0600`) | Settings saved since are lost; copy it with the service stopped or not writing |
+
+Backups are made with the commands of sections 2 and 4, run **inside the container** so that they use its paths and account. Write them to the data directory, then move them off it to storage that only the operator can read:
+
+```bash
+set -a; . deploy/.env; set +a
+export AGENTGUARD_IMAGE=$(cat "${AGENTGUARD_DEPLOY_STATE_DIR:-$HOME/.local/state/agentguard}/current")
+docker compose exec -T agentguard python -m core.storage backup \
+    /var/lib/agentguard/guard_state.db /var/lib/agentguard/guard_state-$(date +%F).bak
+docker compose exec -T agentguard python -m core.storage backup \
+    /var/lib/agentguard/auth.db /var/lib/agentguard/auth-$(date +%F).bak
+sudo mv "$AGENTGUARD_DATA_DIR"/guard_state-*.bak "$AGENTGUARD_DATA_DIR"/auth-*.bak /path/to/backups/
+```
+
+Never copy a live `.db` file with `cp` or `rsync`. The backups are mode `0600`, owned by UID 10001: keep them in a directory that no one else can read. The image holds no backup.
+
+### Restoring with Compose
+
+A restore needs every process that uses the database stopped, which in this deployment means the service. The storage command runs in a one-off container of the same image, on the same data directory:
+
+```bash
+docker compose stop agentguard
+sudo install -o 10001 -g 10001 -m 0600 /path/to/backups/guard_state-<date>.bak "$AGENTGUARD_DATA_DIR"/restore.bak
+docker compose run --rm --no-deps agentguard python -m core.storage restore \
+    /var/lib/agentguard/restore.bak /var/lib/agentguard/guard_state.db --force
+docker compose start agentguard
+```
+
+`restore` first makes `guard_state.db.pre-restore.bak`, and refuses if that file exists. For the key database follow section 4 with the service stopped, running its `core.auth` commands the same way (`docker compose run --rm --no-deps agentguard python -m core.auth ...`) and working on the files in `$AGENTGUARD_DATA_DIR` with `sudo`, keeping their owner and mode.
+
+### Rolling back a release
+
+`scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy. Then, **accepting that everything recorded since the upgrade is lost**: stop the service, restore the pre-upgrade copy that the upgrade made (`guard_state.db.vN.bak`, section 2) as above, and run the rollback again. Restore the key database only if the release notes say its layout changed. `CHANGELOG.md` states, for each release, whether a rollback needs this.
