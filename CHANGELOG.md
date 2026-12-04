@@ -1,0 +1,38 @@
+# Changelog
+
+AgentGuard follows [Semantic Versioning](https://semver.org/). The release tag
+(`vX.Y.Z`), the `VERSION` file, the heading below and the application image's
+`org.opencontainers.image.version` label must agree: `scripts/deploy.sh --check-version
+vX.Y.Z` checks the first three, and the deploy checks the label.
+
+Every release that changes a database schema states here whether the previous release
+can still run on the upgraded data. If it cannot, rolling back means restoring the
+pre-upgrade copy and losing what was recorded since: see README.md, "Deployment".
+
+## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0]
+
+The first packaged release (#45). The date is set when it is tagged.
+
+### Added
+
+- Production application image (`Dockerfile`): pinned Python 3.11 slim base, non-root
+  account (UID 10001), read-only code, installs only `requirements-runtime.lock`.
+- Docker Compose service (`compose.yaml`) with a persistent data directory, a liveness
+  health check, a read-only root filesystem, no capabilities and a loopback-only port.
+- `scripts/deploy.sh vX.Y.Z` and `scripts/deploy.sh rollback`, which record the current
+  and previous release outside the checkout and wait until the service is healthy.
+- Hash locks for the application image (`requirements-runtime.lock`) and the sandbox
+  image (`sandbox/requirements.lock`), both checked by `ci/check_lock.sh` and audited in
+  CI, with the packages installed in both images.
+
+### Changed
+
+- The sandbox image installs its dependencies from the hashed lock, wheels only.
+
+### Rollback compatibility
+
+- No database schema change. A rollback from this release needs no restore.

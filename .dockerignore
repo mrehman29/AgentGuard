@@ -1,0 +1,22 @@
+# The application image build context (Dockerfile). Everything is left out but what
+# the Dockerfile copies, so that no .env file, database, backup or report can enter it.
+*
+!Dockerfile
+!VERSION
+!LICENSE
+!requirements-runtime.lock
+!app/
+!core/
+!sandbox/
+# Inside those: caches and files that the service does not need.
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.bak
+sandbox/Dockerfile
+sandbox/.dockerignore
+sandbox/requirements.*
+app/static/.gitkeep

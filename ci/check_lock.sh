@@ -28,7 +28,7 @@ hashes() { # lock: one "name==version hash" line for each hash
 
 check() { # source lock [extra constraint]
     local source=$1 lock=$2 name pins
-    name=$(basename "$lock")
+    name=${lock//\//_}
     pins="$work/$name.pins"
     grep -oE '^[A-Za-z0-9_.-]+==[^ ;\\]+' "$lock" >"$pins"
     local extra=()
@@ -57,4 +57,7 @@ check() { # source lock [extra constraint]
 check requirements.txt ci/requirements.lock
 check ci/tools.in ci/tools.lock ci/requirements.lock
 check ci/bootstrap.in ci/bootstrap.lock
+# The images' locks, held to the versions that the tests ran with.
+check requirements-runtime.in requirements-runtime.lock ci/requirements.lock
+check sandbox/requirements.txt sandbox/requirements.lock ci/requirements.lock
 exit "$status"

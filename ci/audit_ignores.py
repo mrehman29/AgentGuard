@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 IGNORES = Path(__file__).with_name("audit-ignores.txt")
-TARGETS = ("requirements", "tools", "bootstrap", "image")
+TARGETS = ("requirements", "tools", "bootstrap", "runtime", "sandbox", "image")
 ADVISORY = re.compile(r"(PYSEC-\d{4}-\d+|GHSA(-[0-9a-z]{4}){3}|CVE-\d{4}-\d+)")
 
 

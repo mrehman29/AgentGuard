@@ -1,0 +1,12 @@
+# Direct runtime dependencies of the production image (Dockerfile). Keep each pin the
+# same as in requirements.txt, which adds the test tools. Compile to
+# requirements-runtime.lock: see README.md, "Change a dependency".
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+google-genai==3.6.1
+google-auth==2.63.1
+mcp==1.30.0
+httpx==0.29.0
+httpx2==2.16.2
+pydantic==2.14.4
+python-dotenv==1.2.4
