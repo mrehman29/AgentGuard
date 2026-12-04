@@ -76,10 +76,15 @@ node --check app/static/access.js
     "audit": [
         'bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"',
         r'''
-for target in requirements tools bootstrap; do
+for target in requirements tools bootstrap runtime sandbox; do
   ignores=$(.venv/bin/python ci/audit_ignores.py "$target")
   read -ra flags <<<"$ignores"
-  .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
+  lock="ci/$target.lock"
+  case "$target" in
+    runtime) lock=requirements-runtime.lock ;;
+    sandbox) lock=sandbox/requirements.lock ;;
+  esac
+  .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "$lock"
 done
 ''',
         r'''
@@ -104,6 +109,29 @@ done <<<"$pins"
 ignores=$(.venv/bin/python ci/audit_ignores.py image)
 read -ra flags <<<"$ignores"
 .venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
+''',
+        r'''
+docker build -t agentguard-app:audit .
+docker run --rm --name agentguard-audit-app-freeze --network none --entrypoint python3 agentguard-app:audit \
+  -m pip freeze --all >"$RUNNER_TEMP/app-image.txt"
+''',
+        r'''
+# As pip compares them: comments, extras and spaces dropped, names in one spelling.
+normal() {
+  awk '{ sub(/(^|[ \t]+)#.*/, ""); gsub(/[ \t\r]/, ""); sub(/\[.*\]/, "") }
+    $0 != "" { split($0, p, "=="); name = tolower(p[1]); gsub(/[-_.]+/, "-", name); print name "==" p[2] }' "$1"
+}
+pins=$(normal requirements-runtime.in)
+listed=$(normal "$RUNNER_TEMP/app-image.txt")
+[ -n "$pins" ]
+while read -r pin; do
+  grep -qxF -- "$pin" <<<"$listed" || { echo "missing from the application image list: $pin" >&2; exit 1; }
+done <<<"$pins"
+''',
+        r'''
+ignores=$(.venv/bin/python ci/audit_ignores.py image)
+read -ra flags <<<"$ignores"
+.venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/app-image.txt"
 ''',
     ],
 }
@@ -326,6 +354,14 @@ def test_workflow_keeps_every_rule():
             "          check() {\n            node --check app/static/console.js\n          }",
         ),
         ('grep -qxF -- "$pin" <<<"$listed" ||', "true ||"),
+        (
+            'grep -qxF -- "$pin" <<<"$listed" || { echo "missing from the application',
+            'true || { echo "missing from the application',
+        ),
+        ("bootstrap runtime sandbox; do", "bootstrap; do"),
+        ("              runtime) lock=requirements-runtime.lock ;;\n", ""),
+        ("docker build -t agentguard-app:audit .", "true"),
+        ('-r "$RUNNER_TEMP/app-image.txt"', '-r "$RUNNER_TEMP/image.txt"'),
         (" --strict --require-hashes", " --require-hashes"),
         (" --strict --no-deps", " --no-deps"),
         ("      - name: Lint\n", "      - name: Lint\n        continue-on-error: true\n"),
@@ -624,6 +660,11 @@ def test_the_secret_scan_reads_binary_files_and_its_own_config(tmp_path, case):
 # --- the lock check ---
 
 HASH = "    --hash=sha256:" + "{}" * 64
+# Every lock that ci/check_lock.sh checks.
+LOCKS = (
+    "ci/requirements.lock", "ci/tools.lock", "ci/bootstrap.lock", "requirements-runtime.lock",
+    "sandbox/requirements.lock",
+)  # fmt: skip
 ONE, TWO, THREE = (HASH.replace("{}" * 64, digit * 64) for digit in "123")
 
 
@@ -653,9 +694,10 @@ def lock_text(*hash_lines: str, pin: str = "demo==1.0") -> str:
 )  # fmt: skip
 def test_the_lock_check(tmp_path, committed, fresh, passes):
     (tmp_path / "ci").mkdir()
+    (tmp_path / "sandbox").mkdir()
     shutil.copy(ROOT / "ci" / "check_lock.sh", tmp_path / "ci")
-    for name in ("requirements", "tools", "bootstrap"):
-        (tmp_path / "ci" / f"{name}.lock").write_text(committed)
+    for lock in LOCKS:
+        (tmp_path / lock).write_text(committed)
     (tmp_path / "fresh").write_text(fresh)
     # Stands in for uv: writes the fresh compilation to the output file, its last argument.
     fake = tmp_path / "uv"
@@ -886,8 +928,8 @@ def test_annotations_cannot_carry_commands_or_environment_values(tmp_path, capsy
     assert "\r" not in line
 
 
-@pytest.mark.parametrize("value", ["supersecretvalue", "super\u200bsecret\tvalue"])
-@pytest.mark.parametrize("printed", ["supersecretvalue", "super\u200bsecretvalue", "super\u200bsecret\tvalue"])
+@pytest.mark.parametrize("value", ["supersecretvalue", "super​secret\tvalue"])
+@pytest.mark.parametrize("printed", ["supersecretvalue", "super​secretvalue", "super​secret\tvalue"])
 def test_unprintable_characters_do_not_hide_an_environment_value(monkeypatch, value, printed):
     monkeypatch.setenv("SAMPLE_VALUE", value)
     assert check_junit.clean(f"a {printed} b", 100) == "a *** b"
@@ -976,8 +1018,164 @@ def test_the_committed_audit_exceptions_are_well_formed():
     text = audit_ignores.IGNORES.read_text(encoding="utf-8")
     # Expiry is the audit job's concern, so this does not start failing on a date.
     assert len(audit_ignores.flags("image", text, date.min)) == 16
-    for target in ("requirements", "tools", "bootstrap"):
+    for target in ("requirements", "tools", "bootstrap", "runtime", "sandbox"):
         assert audit_ignores.flags(target, text, date.min) == []
+
+
+@pytest.mark.parametrize("target", ["runtime", "sandbox"])
+def test_the_image_lock_targets_are_accepted(target):
+    assert target in audit_ignores.TARGETS
+    row = f"{target} | PYSEC-2026-1 | x | 2027-02-28 | reason\n"
+    assert audit_ignores.flags(target, row, date(2027, 2, 28)) == ["--ignore-vuln", "PYSEC-2026-1"]
+
+
+# --- packaging (issue #45) ---
+
+DOCKERFILES = {"Dockerfile": "requirements-runtime.lock", "sandbox/Dockerfile": "requirements.lock"}
+DATA = "/var/lib/agentguard"
+
+
+def requirement_pins(path: Path) -> list[str]:
+    lines = (line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return sorted(line for line in lines if line)
+
+
+def app_pins_script() -> str:
+    steps = yaml.safe_load(CI_YML)["jobs"]["audit"]["steps"]
+    [script] = [s["run"] for s in steps if s.get("name") == "Check that the application list holds the runtime pins"]
+    return script
+
+
+@pytest.mark.parametrize(
+    "change,passes",
+    [("none", True), ("extras", True), ("drop", False), ("version", False), ("longer-name", False)],
+)
+def test_the_app_image_list_must_hold_every_runtime_pin(tmp_path, change, passes):
+    source = ["fastapi==1.0", "uvicorn[standard]==2.0  # a reason", "Demo_.Name == 3.0"]
+    listed = {
+        "none": ["fastapi==1.0", "uvicorn==2.0", "demo-name==3.0", "pip==24.0"],
+        "extras": ["FastAPI==1.0", "uvicorn==2.0", "demo.name==3.0"],
+        "drop": ["fastapi==1.0", "demo-name==3.0"],
+        "version": ["fastapi==1.0", "uvicorn==2.1", "demo-name==3.0"],
+        "longer-name": ["xfastapi==1.0", "uvicorn==2.0", "demo-name==3.0"],
+    }[change]
+    (tmp_path / "requirements-runtime.in").write_text("# comment\n" + "".join(f"{x}\n" for x in source))
+    (tmp_path / "app-image.txt").write_text("".join(f"{x}\n" for x in listed))
+    assert (bash(app_pins_script(), cwd=tmp_path, RUNNER_TEMP=str(tmp_path)).returncode == 0) is passes
+
+
+def test_the_runtime_pins_are_those_of_the_tests():
+    tested = requirement_pins(ROOT / "requirements.txt")
+    runtime = requirement_pins(ROOT / "requirements-runtime.in")
+    assert runtime == [pin for pin in tested if not pin.startswith("pytest")]
+    # The sandbox image's direct pins are tested versions too.
+    assert set(requirement_pins(ROOT / "sandbox" / "requirements.txt")) <= {
+        pin.replace("[standard]", "") for pin in tested
+    } | set(tested)
+
+
+@pytest.mark.parametrize("lock", ["requirements-runtime.lock", "sandbox/requirements.lock"])
+def test_the_image_locks_hold_no_test_tools(lock):
+    text = (ROOT / lock).read_text(encoding="utf-8")
+    pins = re.findall(r"^([A-Za-z0-9_.-]+)==", text, flags=re.MULTILINE)
+    assert pins and not {"pytest", "pytest-asyncio", "pluggy", "iniconfig"} & {p.lower() for p in pins}
+    assert text.count("--hash=sha256:") >= len(pins)
+
+
+@pytest.mark.parametrize("dockerfile,lock", DOCKERFILES.items())
+def test_docker_installs_use_hashes_and_wheels(dockerfile, lock):
+    lines = (ROOT / dockerfile).read_text(encoding="utf-8").splitlines()
+    installs = [line for line in lines if "pip install" in line]
+    assert installs == [
+        f"RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r {lock}"
+    ]
+    # One base for both images, pinned by digest.
+    bases = {line.split()[1] for line in lines if line.startswith("FROM ")}
+    assert len(bases) == 1 and re.fullmatch(r"python:3\.11-slim@sha256:[0-9a-f]{64}", bases.pop())
+    assert re.search(r"^USER (?!0\b|root\b)\S+", "\n".join(lines), flags=re.MULTILINE)
+    assert "ARG " not in "\n".join(line for line in lines if "KEY" in line or "SECRET" in line)
+
+
+def test_both_images_share_the_base():
+    def bases(path: str) -> set[str]:
+        lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+        return {line.split()[1] for line in lines if line.startswith("FROM ")}
+
+    assert bases("Dockerfile") == bases("sandbox/Dockerfile")
+
+
+def test_the_app_image_runs_the_service_as_its_own_account():
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "useradd --system --uid 10001" in text
+    assert "\nUSER agentguard:agentguard\n" in text
+    assert text.rstrip().endswith('CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]')
+    assert "ENTRYPOINT" not in text and "http://127.0.0.1:8000/health" in text
+    for copied in re.findall(r"^COPY (?:--\S+ )*(.+) \S+$", text, flags=re.MULTILINE):
+        for path in copied.split():
+            assert path.rstrip("/") in {"requirements-runtime.lock", "VERSION", "LICENSE", "app", "core", "sandbox"}
+
+
+def test_the_build_context_leaves_out_local_files():
+    lines = [x for x in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines() if x and x[0] != "#"]
+    # Everything is left out first; only what the image needs is let back in.
+    assert lines[0] == "*"
+    allowed = {x[1:].rstrip("/") for x in lines if x.startswith("!")}
+    assert allowed == {"Dockerfile", "VERSION", "LICENSE", "requirements-runtime.lock", "app", "core", "sandbox"}
+    for pattern in ("**/.env", "**/.env.*", "**/*.db", "**/*.db-*", "**/__pycache__"):
+        assert pattern in lines
+
+
+def test_the_service_definition():
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    assert set(compose["services"]) == {"agentguard"}
+    service = compose["services"]["agentguard"]
+    assert service["image"].startswith("${AGENTGUARD_IMAGE:?") and "latest" not in service["image"]
+    assert "build" not in service
+    uid, gid = service["user"].split(":")
+    assert int(uid) > 0 and int(gid) > 0
+    assert service["deploy"]["replicas"] == 1
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert "privileged" not in service and "network_mode" not in service
+    assert service["ports"] == ["127.0.0.1:${AGENTGUARD_PORT:-8000}:8000"]
+    environment = service["environment"]
+    assert environment["AUTH_MODE"] == "required"
+    for name in ("SQLITE_DB_PATH", "AUTH_DB_PATH", "LIMITS_DB_PATH", "MODEL_SETTINGS_PATH"):
+        assert PurePosixPath(environment[name]).parent == PurePosixPath(DATA)
+    mounts = {volume["target"]: volume for volume in service["volumes"]}
+    assert set(mounts) == {DATA, "/run/secrets/agentguard"}
+    assert mounts[DATA]["source"].startswith("${AGENTGUARD_DATA_DIR:?")
+    assert mounts["/run/secrets/agentguard"]["read_only"] is True
+    assert "docker.sock" not in (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    check = service["healthcheck"]["test"]
+    assert check[0] == "CMD" and "http://127.0.0.1:8000/health" in check[-1]
+    assert not re.search(r"(?i)authorization|bearer|api_key", " ".join(check))
+
+
+def deploy(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(ROOT / "scripts" / "deploy.sh"), *args],
+        cwd=ROOT, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+
+
+def test_the_release_version_agrees():
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+    done = deploy("--check-version", f"v{version}")
+    assert done.returncode == 0, done.stderr
+    assert re.search(rf"^## \[{re.escape(version)}\]", (ROOT / "CHANGELOG.md").read_text(), flags=re.MULTILINE)
+
+
+@pytest.mark.parametrize("tag", ["v99.0.0", "0.1.0", "v1.2", "v01.2.3", "v1.2.3;id", "latest"])
+def test_another_version_is_refused(tag):
+    assert deploy("--check-version", tag).returncode == 1
+
+
+@pytest.mark.parametrize("args", [[], ["deploy"], ["rollback", "extra"], ["--check-version"]])
+def test_the_deploy_script_shows_its_usage(args):
+    done = deploy(*args)
+    assert done.returncode == 2 and "scripts/deploy.sh rollback" in done.stderr
 
 
 # --- timing scale ---
