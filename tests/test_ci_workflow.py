@@ -928,8 +928,8 @@ def test_annotations_cannot_carry_commands_or_environment_values(tmp_path, capsy
     assert "\r" not in line
 
 
-@pytest.mark.parametrize("value", ["supersecretvalue", "super​secret\tvalue"])
-@pytest.mark.parametrize("printed", ["supersecretvalue", "super​secretvalue", "super​secret\tvalue"])
+@pytest.mark.parametrize("value", ["supersecretvalue", "super\u200bsecret\tvalue"])
+@pytest.mark.parametrize("printed", ["supersecretvalue", "super\u200bsecretvalue", "super\u200bsecret\tvalue"])
 def test_unprintable_characters_do_not_hide_an_environment_value(monkeypatch, value, printed):
     monkeypatch.setenv("SAMPLE_VALUE", value)
     assert check_junit.clean(f"a {printed} b", 100) == "a *** b"
