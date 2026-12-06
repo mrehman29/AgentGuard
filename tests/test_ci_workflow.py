@@ -1300,6 +1300,28 @@ def test_an_interrupted_record_is_completed(host):
     assert not (host.state / "settle").exists()
 
 
+def test_a_rollback_interrupted_after_its_settle_is_not_reversed(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    # Rolled back to v1 and stopped after writing settle, before applying it.
+    (host.fake / "running").write_text("agentguard:v1.0.0\n")
+    (host.state / "rollback").write_text("agentguard:v1.0.0\n")
+    (host.state / "settle").write_text("agentguard:v1.0.0\nagentguard:v2.0.0\n")
+    done = host.run("rollback")
+    assert done.returncode == 0 and "now complete" in done.stdout and "starting" not in done.stdout
+    assert host.records() == ("agentguard:v1.0.0", "agentguard:v2.0.0", "", "agentguard:v1.0.0")
+
+
+def test_a_failed_recovery_keeps_its_target(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    host.fail("v3.0.0", "v2.0.0")  # v3 migrated the ledger; v2 cannot read it either
+    assert host.run("v3.0.0").returncode == 1
+    assert host.run("rollback").returncode == 1
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "agentguard:v2.0.0", "agentguard:v2.0.0")
+    host.fail()  # the operator restored the pre-upgrade copy
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "", "agentguard:v2.0.0")
+
+
 def test_a_failed_deploy_is_recovered(host):
     assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
     host.fail("v3.0.0")

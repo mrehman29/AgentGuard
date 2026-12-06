@@ -21,6 +21,7 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 service=agentguard
 data_uid=${AGENTGUARD_DATA_UID:-10001}
 wait_timeout=${AGENTGUARD_WAIT_TIMEOUT:-120}
+replayed_rollback="" # set by finish_settle when it completes an interrupted rollback
 # What the application image copies (Dockerfile, .dockerignore).
 build_inputs=(Dockerfile VERSION LICENSE requirements-runtime.lock app core sandbox)
 semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
@@ -131,6 +132,9 @@ finish_settle() { # apply a recorded switch; it also ends an unfinished rollback
     local current previous
     [ -s "$state/settle" ] || return 0
     { IFS= read -r current; IFS= read -r previous; } <"$state/settle"
+    # A rollback's switch is complete once its settle is written: tell rollback() so a
+    # retry stops here instead of rolling back again.
+    if [ -s "$state/rollback" ]; then replayed_rollback=$current; fi
     if [ -n "$previous" ]; then record previous "$previous"; fi
     record current "$current"
     rm -f -- "$state/rollback" "$state/settle"
@@ -224,6 +228,10 @@ rollback() {
     local previous current running target
     load_host_settings
     check_host
+    if [ -n "$replayed_rollback" ]; then
+        echo "deploy: the interrupted rollback to $replayed_rollback is now complete"
+        return 0
+    fi
     previous=$(recorded previous)
     current=$(recorded current)
     running=$(running_image)
@@ -242,19 +250,18 @@ rollback() {
     [ "$mode" != rollback ] || [ "$target" != "$running" ] || die "$target is already deployed"
     docker image inspect "$target" >/dev/null 2>&1 || die "$target is no longer available"
     check_label "$target"
-    # Recorded before the switch: a retry after a failure or an interruption goes on to
-    # $target, instead of taking the mismatch for a failed deploy and going back.
-    if [ "$mode" = rollback ]; then record rollback "$target"; fi
+    # Recorded before every switch: a retry after a failure or an interruption goes on
+    # to $target, instead of reading the running image as a new starting point.
+    record rollback "$target"
     echo "deploy: rolling back to $target; the data directory is not changed"
     if ! switch_to "$target"; then
-        die "$target did not become healthy. If ${current:-the newer release} migrated a database, see README.md, \"Deployment\", then run the rollback again"
+        die "$target did not become healthy. If the newer release migrated a database, see docs/backup_and_restore.md, \"Rolling back a release\", then run the rollback again"
     fi
-    # A recovery keeps both records; a rollback swaps them, so a second one goes forward.
-    if [ "$mode" != recover ]; then
-        local previous_now=""
-        if [ -n "$current" ] && [ "$current" != "$target" ]; then previous_now=$current; fi
-        settle "$target" "$previous_now"
-    fi
+    # A rollback swaps the records, so a second one goes forward. A recovery (the target
+    # is already current) keeps previous; both clear the pending target.
+    local previous_now=""
+    if [ -n "$current" ] && [ "$current" != "$target" ]; then previous_now=$current; fi
+    settle "$target" "$previous_now"
 }
 
 case ${1:-} in

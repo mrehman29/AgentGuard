@@ -250,13 +250,13 @@ set -a; . deploy/.env; set +a
 export AGENTGUARD_IMAGE=$(cat "${AGENTGUARD_DEPLOY_STATE_DIR:-$HOME/.local/state/agentguard}/current")
 day=$(date +%F)
 docker compose exec -T agentguard python -m core.storage backup \
-    /var/lib/agentguard/guard_state.db "/var/lib/agentguard/guard_state-$day.bak"
+    /var/lib/agentguard/guard_state.db "/var/lib/agentguard/guard_state-$day.bak" &&
 docker compose exec -T agentguard python -m core.storage backup \
-    /var/lib/agentguard/auth.db "/var/lib/agentguard/auth-$day.bak"
+    /var/lib/agentguard/auth.db "/var/lib/agentguard/auth-$day.bak" &&
 sudo mv "$AGENTGUARD_DATA_DIR/guard_state-$day.bak" "$AGENTGUARD_DATA_DIR/auth-$day.bak" /path/to/backups/
 ```
 
-Never copy a live `.db` file with `cp` or `rsync`. The backups are mode `0600`, owned by UID 10001: keep them in a directory that no one else can read. The image holds no backup.
+The `&&` stops at the first failure, so nothing is moved unless both backups were just made: a backup refuses to overwrite a file of the same name, and a stale one left by an earlier run must not be archived as today's. If either fails, find out why before moving anything. Never copy a live `.db` file with `cp` or `rsync`. The backups are mode `0600`, owned by UID 10001: keep them in a directory that no one else can read. The image holds no backup.
 
 ### Restoring with Compose
 
@@ -274,4 +274,18 @@ docker compose start agentguard
 
 ### Rolling back a release
 
-`bash scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy. Then, **accepting that everything recorded since the upgrade is lost**: stop the service, restore the pre-upgrade copy that the upgrade made (`guard_state.db.vN.bak`, section 2) as above, and run the rollback again. Restore the key database only if the release notes say its layout changed. `CHANGELOG.md` states, for each release, whether a rollback needs this.
+`bash scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy; `CHANGELOG.md` states, for each release, whether a rollback needs a restore. Then, **accepting that everything recorded since the upgrade is lost**, restore the copy that the upgrade made and let the rollback start the older release:
+
+```bash
+set -a; . deploy/.env; set +a
+state=${AGENTGUARD_DEPLOY_STATE_DIR:-$HOME/.local/state/agentguard}
+# The older release: the target of the rollback that failed, else the previous one.
+export AGENTGUARD_IMAGE=$(cat "$state/rollback" 2>/dev/null || cat "$state/previous")
+docker compose stop agentguard
+sudo ls -lt "$AGENTGUARD_DATA_DIR" | grep 'guard_state\.db\.v'   # the copies made by upgrades
+docker compose run --rm --no-deps agentguard python -m core.storage restore \
+    /var/lib/agentguard/<the latest upgrade's copy> /var/lib/agentguard/guard_state.db --force
+bash scripts/deploy.sh rollback
+```
+
+The latest upgrade's copy is the path in its log line `backed up the ledger to … before upgrading it`, and the newest `guard_state.db.v<N>.bak*` in the list. It is `guard_state.db.v<N>.bak` only if that name was free: otherwise the upgrade adds a suffix (`guard_state.db.v<N>.bak.<nanoseconds>`), and the unsuffixed file is an older copy whose restore would also lose what was recorded before the latest upgrade. The restore runs the older image and makes `guard_state.db.pre-restore.bak` as above. **Do not run `docker compose start` before the rollback:** it would start the stopped newer release, which migrates the restored ledger again. Restore the key database only if the release notes say its layout changed.
