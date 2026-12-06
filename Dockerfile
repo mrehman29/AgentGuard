@@ -2,6 +2,8 @@
 # Separate from sandbox/Dockerfile, the worker that runs untrusted code. Never add a
 # secret, an .env file or data to this image: settings and keys come from the process
 # environment and key files given at run time. x86_64 only, like the locks.
+# No Docker CLI or gcloud: neither sandbox provider can run code from this image
+# (README.md, "Known limits").
 # Same pinned base as sandbox/Dockerfile: update both pins together, then rebuild
 # (docs/sandbox_hardening.md). A pin gets no security fixes until it is updated.
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34

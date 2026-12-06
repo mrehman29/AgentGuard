@@ -420,7 +420,7 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3168 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3182 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
 With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2977 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
@@ -505,7 +505,7 @@ The supported production deployment is one Docker Compose service (`compose.yaml
 
 **What the application image is:** the pinned Python 3.11 slim base that the sandbox image also uses, the packages of `requirements-runtime.lock` only (hash-checked wheels, no test tools), and the code of `app/`, `core/` and `sandbox/`, read-only. It runs Uvicorn as the `agentguard` account, UID and GID 10001, never root. The image and its lock are **x86_64 only**; arm64 hosts are out of scope. It holds no `.env` file, key, database or backup (`.dockerignore` lets in only what it copies).
 
-**What the service is:** one instance (`replicas: 1`, the databases are SQLite), restarted unless stopped, with a read-only root filesystem, `/tmp` in memory, no capabilities, `no-new-privileges`, CPU, memory and process limits, and no Docker socket. It publishes `127.0.0.1:${AGENTGUARD_PORT:-8000}` only: put a [TLS reverse proxy](docs/tls_reverse_proxy.md) in front for other hosts. `AUTH_MODE=required` is fixed. The container cannot start sandboxes: see [Known limits](#known-limits).
+**What the service is:** one instance (`replicas: 1`, the databases are SQLite), restarted unless stopped, with a read-only root filesystem, `/tmp` in memory, no capabilities, `no-new-privileges`, CPU, memory and process limits, and no Docker socket. It publishes `127.0.0.1:${AGENTGUARD_PORT:-8000}` only: put a [TLS reverse proxy](docs/tls_reverse_proxy.md) in front for other hosts. `AUTH_MODE=required` is fixed. The container cannot run code in a sandbox, with either provider: see [Known limits](#known-limits).
 
 ### Prerequisites
 
@@ -531,13 +531,14 @@ Linux on x86_64, Docker Engine with the Compose plugin (2.24 or later), `git`, `
 ### First deployment
 
 ```bash
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /srv/agentguard   # the operator's
 sudo install -d -o 10001 -g 10001 -m 0700 /srv/agentguard/data /srv/agentguard/secrets
 sudo install -o 10001 -g 10001 -m 0600 /dev/null /srv/agentguard/secrets/gemini_api_key
 sudo sh -c 'cat >/srv/agentguard/secrets/gemini_api_key'   # paste the key, then Ctrl-D
 install -m 0600 /dev/null /srv/agentguard/agentguard.env   # then add the service settings
 cp deploy/.env.example deploy/.env                          # then set the paths above
 git checkout v0.1.0
-./scripts/deploy.sh v0.1.0
+bash scripts/deploy.sh v0.1.0
 ```
 
 The settings file needs at least `GEMINI_API_KEY_FILE=/run/secrets/agentguard/gemini_api_key`, the [cost rates and caps](#configuration) for your model and, behind a proxy, `ALLOWED_HOSTS` and `ALLOWED_ORIGINS`.
@@ -553,13 +554,13 @@ docker compose exec agentguard python -m core.auth create admin --role admin   #
 ### Deploy and roll back
 
 ```bash
-./scripts/deploy.sh vX.Y.Z      # deploy release vX.Y.Z and wait until it is healthy
-./scripts/deploy.sh rollback    # go back to the release deployed before it
+bash scripts/deploy.sh vX.Y.Z      # deploy release vX.Y.Z and wait until it is healthy
+bash scripts/deploy.sh rollback    # go back to the release deployed before it
 ```
 
-A deploy uses the image `AGENTGUARD_REPOSITORY:vX.Y.Z` if it is present, pulls it from a registry repository, or else builds it from this checkout, but only when `HEAD` is tagged `vX.Y.Z`, nothing is modified, and `VERSION` and `CHANGELOG.md` agree with the tag. The image's version label must equal the tag. The last healthy release is recorded before it is replaced; the previous one is recorded only when the new release is healthy. If the new release does not become healthy within the timeout the script prints its logs and exits non-zero, and `rollback` returns to the last healthy release. Otherwise `rollback` switches to the previous release, and a second `rollback` goes forward again. Two deploys never run at once (a lock in the state directory). Tags are immutable releases: never deploy `latest`.
+A deploy uses the image `AGENTGUARD_REPOSITORY:vX.Y.Z` if it is present, pulls it from a registry repository, or else builds it from this checkout, but only when `HEAD` is tagged `vX.Y.Z`, nothing is modified, no untracked file is in what the image copies, and `VERSION` and `CHANGELOG.md` agree with the tag. The image's version label must equal the tag. The last healthy release is recorded before it is replaced; the previous one is recorded only when the new release is healthy. If the new release does not become healthy within the timeout the script prints its logs and exits non-zero, and `rollback` returns to the last healthy release. Otherwise `rollback` switches to the previous release, and a second `rollback` goes forward again. A rollback records its target before it switches: if it fails or is interrupted, running `rollback` again finishes it to the same release (a new deploy replaces it). Before the first record, only a running, healthy container counts as the release to return to. Two deploys never run at once (a lock in the state directory). Tags are immutable releases: never deploy `latest`.
 
-**A rollback switches only the image.** It runs the older release against the same data directory. It never restores a database and never reverses a migration. A release that upgrades a database schema (the ledger migrates at its first start, copying itself to `<db>.vN.bak`) can make the older release refuse to start: `CHANGELOG.md` says, for each release, whether a rollback is compatible. When it is not: stop the service (`docker compose stop agentguard`), restore the pre-upgrade copy as the [backup and restore guide](docs/backup_and_restore.md#7-deployment-data-directory) describes, accepting that spend, keys and sessions recorded since are lost, then run `./scripts/deploy.sh rollback`.
+**A rollback switches only the image.** It runs the older release against the same data directory. It never restores a database and never reverses a migration. A release that upgrades a database schema (the ledger migrates at its first start, copying itself to `<db>.vN.bak`) can make the older release refuse to start: `CHANGELOG.md` says, for each release, whether a rollback is compatible. When it is not: stop the service (`docker compose stop agentguard`), restore the pre-upgrade copy as the [backup and restore guide](docs/backup_and_restore.md#7-deployment-data-directory) describes, accepting that spend, keys and sessions recorded since are lost, then run `bash scripts/deploy.sh rollback`.
 
 ### Check a deployment
 
@@ -578,9 +579,9 @@ The health check and the anonymous `/health` show only that the server answers (
 AgentGuard uses [Semantic Versioning](https://semver.org/). `VERSION` holds the current version; the release tag `vX.Y.Z`, the `CHANGELOG.md` heading, the image tag and the image's `org.opencontainers.image.version` label must agree.
 
 1. Merge the tested change, lock updates included.
-2. Set `VERSION` and move the `Unreleased` entries of `CHANGELOG.md` under the new version's heading, with the rollback compatibility of any schema change. Check: `./scripts/deploy.sh --check-version vX.Y.Z`.
+2. Set `VERSION` and move the `Unreleased` entries of `CHANGELOG.md` under the new version's heading, with the rollback compatibility of any schema change. Check: `bash scripts/deploy.sh --check-version vX.Y.Z`.
 3. Run every CI check on that commit, then tag it: `git tag -a vX.Y.Z -m vX.Y.Z`.
-4. Build the image from the tagged, clean checkout (`./scripts/deploy.sh vX.Y.Z` does it, or `docker build --build-arg AGENTGUARD_VERSION=vX.Y.Z -t agentguard:vX.Y.Z .`) and record its ID: `docker image inspect --format '{{.Id}}' agentguard:vX.Y.Z`.
+4. Build the image from the tagged, clean checkout (`bash scripts/deploy.sh vX.Y.Z` does it, or `docker build --build-arg AGENTGUARD_VERSION=vX.Y.Z -t agentguard:vX.Y.Z .`) and record its ID: `docker image inspect --format '{{.Id}}' agentguard:vX.Y.Z`.
 5. Smoke-test it on disposable data: a new empty data directory, a separate project and port (`COMPOSE_PROJECT_NAME=agentguard-smoke AGENTGUARD_PORT=18000`, its own `AGENTGUARD_DEPLOY_STATE_DIR`), deploy, check as above, recreate the container (`docker compose up -d --force-recreate`) and check the data is still there, roll back to the previous release and forward again.
 6. Push the tag and publish the release notes with the image ID. Deploy that exact image to production.
 
@@ -658,7 +659,7 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 - The worker's isolation is weaker than Docker's: code shares the instance and user id with the worker, there is no read-only filesystem, and it can stop the worker with a signal (observed in local Docker). Shared memory is bounded only by the instance's memory limit. Its network block (a system call filter) and per-request cleanup are tested in local Docker only; platform egress rules are yours to set.
 - Rootless Docker and gVisor can be configured but have **not been verified** here. By default the daemon is rootful, and access to it is equivalent to root on the host.
 - Both images install fully hashed locks, wheels only; a local install from `requirements.txt` pins direct dependencies only. The pinned base image gets no security fixes until its digest is updated.
-- The [deployed application container](#deployment) has no Docker daemon access, so with `SANDBOX_PROVIDER=docker` every `ALLOW` that would run code fails closed; Cloud Run is the only provider it can reach, and that is not deployed.
+- The [deployed application container](#deployment) cannot run code with either provider: every `ALLOW` that would run code fails closed. It has no Docker daemon access (`SANDBOX_PROVIDER=docker`), and no `gcloud`, which the Cloud Run provider runs for every identity token (`SANDBOX_PROVIDER=cloudrun` reports the provider unavailable even with a valid `CLOUDRUN_SANDBOX_URL`). Cloud Run is not deployed either.
 - Containers share the host kernel.
 
 See [Sandbox hardening](docs/sandbox_hardening.md).

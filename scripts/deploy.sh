@@ -2,14 +2,15 @@
 # Deploy a release of the AgentGuard web service with Docker Compose, or roll back.
 #
 # usage:
-#   scripts/deploy.sh vX.Y.Z                  deploy that release and wait until healthy
-#   scripts/deploy.sh rollback                go back to the previously deployed release
-#   scripts/deploy.sh --check-version vX.Y.Z  check the tag against VERSION and CHANGELOG.md
+#   bash scripts/deploy.sh vX.Y.Z                  deploy that release and wait until healthy
+#   bash scripts/deploy.sh rollback                go back to the previously deployed release
+#   bash scripts/deploy.sh --check-version vX.Y.Z  check the tag against VERSION and CHANGELOG.md
 #
 # Host settings come from the environment or deploy/.env (see deploy/.env.example).
 # The release image is AGENTGUARD_REPOSITORY:vX.Y.Z. It is used if present, pulled if the
 # repository is a registry path, or else built from this checkout when HEAD carries
-# that tag and nothing is modified. Its version label must equal the tag.
+# that tag, nothing is modified and nothing it copies is untracked. Its version label
+# must equal the tag.
 #
 # The current and previous images are recorded in AGENTGUARD_DEPLOY_STATE_DIR, outside
 # the checkout. A rollback switches only the image: it never restores a database or
@@ -20,6 +21,8 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 service=agentguard
 data_uid=${AGENTGUARD_DATA_UID:-10001}
 wait_timeout=${AGENTGUARD_WAIT_TIMEOUT:-120}
+# What the application image copies (Dockerfile, .dockerignore).
+build_inputs=(Dockerfile VERSION LICENSE requirements-runtime.lock app core sandbox)
 semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
 
 die() {
@@ -47,13 +50,16 @@ check_version() { # tag: VERSION and the CHANGELOG.md heading agree with it
 }
 
 load_host_settings() { # deploy/.env: KEY=VALUE lines only, never run; the environment wins
-    local file="$root/deploy/.env" line key
+    local file="$root/deploy/.env" line key value
     [ -f "$file" ] || return 0
     while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'} # a file saved with CRLF line ends
         [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
         [[ $line =~ ^(AGENTGUARD_[A-Z_]+)=(.*)$ ]] || die "deploy/.env: not KEY=VALUE: $line"
-        key=${BASH_REMATCH[1]}
-        [ -n "${!key+set}" ] || export "$key=${BASH_REMATCH[2]}"
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        # One pair of quotes around the whole value is removed, as the shell would.
+        if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+        [ -n "${!key+set}" ] || export "$key=$value"
     done <"$file"
 }
 
@@ -87,7 +93,7 @@ check_host() {
         die "AGENTGUARD_DATA_DIR must be accessible to its owner only (chmod 700)"
     # Keys go in files under AGENTGUARD_SECRETS_DIR (*_API_KEY_FILE), not in the settings,
     # which docker inspect shows to anyone who may use Docker.
-    if grep -qE '^[[:space:]]*(export[[:space:]]+)?[A-Z_]*API_KEY[[:space:]]*=[[:space:]]*[^[:space:]#]' \
+    if grep -iqE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*API_KEY[[:space:]]*=[[:space:]]*[^[:space:]#]' \
         "$AGENTGUARD_ENV_FILE"; then
         die "AGENTGUARD_ENV_FILE sets an API key: put it in a key file and set <KEY>_FILE"
     fi
@@ -97,6 +103,7 @@ check_host() {
     mkdir -p -m 0700 "$state"
     exec 9>"$state/lock"
     flock -n 9 || die "another deploy is running (lock $state/lock)"
+    finish_settle
 }
 
 compose() {
@@ -110,6 +117,31 @@ record() { # name image: replace the state file in one step
 
 recorded() { # name: the image recorded, or nothing
     if [ -s "$state/$1" ]; then head -n 1 "$state/$1"; fi
+}
+
+settle() { # current previous: record a healthy switch; an empty previous is kept
+    # Written in one step, then applied, so an interruption between the two records is
+    # finished by the next run (finish_settle) instead of losing the fallback.
+    printf '%s\n%s\n' "$1" "$2" >"$state/settle.tmp"
+    mv -f "$state/settle.tmp" "$state/settle"
+    finish_settle
+}
+
+finish_settle() { # apply a recorded switch; it also ends an unfinished rollback
+    local current previous
+    [ -s "$state/settle" ] || return 0
+    { IFS= read -r current; IFS= read -r previous; } <"$state/settle"
+    if [ -n "$previous" ]; then record previous "$previous"; fi
+    record current "$current"
+    rm -f -- "$state/rollback" "$state/settle"
+}
+
+healthy_image() { # the image of the service container if it is running and healthy
+    local id health
+    id=$(AGENTGUARD_IMAGE=unset compose ps -q "$service" | head -n 1) || id=""
+    [ -n "$id" ] || return 0
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id")
+    if [ "$health" = healthy ]; then docker inspect --format '{{.Config.Image}}' "$id"; fi
 }
 
 running_image() { # the image of the service container, or nothing
@@ -129,13 +161,20 @@ obtain() { # tag image: make the release image available locally
             die "$image is not available, and HEAD is not tagged $tag to build it"
         [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ] ||
             die "the checkout has changes: build $tag from a clean checkout"
+        # Untracked files in what the image copies would enter it but not the tag.
+        [ -z "$(git -C "$root" status --porcelain --untracked-files=all -- "${build_inputs[@]}")" ] ||
+            die "the checkout has untracked files in ${build_inputs[*]}: build $tag from a clean checkout"
         check_version "$tag"
         docker build --build-arg "AGENTGUARD_VERSION=$tag" -t "$image" "$root"
     fi
+    check_label "$image"
+}
+
+check_label() { # image: its version label must equal its tag
     local label
     label=$(docker image inspect --format \
-        '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")
-    [ "$label" = "$tag" ] || die "$image is labelled version '$label', not $tag"
+        '{{index .Config.Labels "org.opencontainers.image.version"}}' "$1")
+    [ "$label" = "${1##*:}" ] || die "$1 is labelled version '$label', not ${1##*:}"
 }
 
 switch_to() { # image: start the service on it and wait until it is healthy
@@ -162,19 +201,23 @@ deploy() { # tag
     check_host
     image="${AGENTGUARD_REPOSITORY:-agentguard}:$tag"
     obtain "$tag" "$image"
-    # The last release that became healthy, recorded before it is replaced. A container
-    # that is running without a record (the first use of this script) counts as it.
+    # A deploy replaces a rollback that did not finish.
+    rm -f -- "$state/rollback"
+    # The last release that became healthy, recorded before it is replaced. A healthy
+    # container without a record (the first use of this script) counts as it.
     current=$(recorded current)
     if [ -z "$current" ]; then
-        current=$(running_image)
+        current=$(healthy_image)
         if [ -n "$current" ]; then record current "$current"; fi
     fi
     # On failure the records stay as they were, so a rollback returns to $current.
     if ! switch_to "$image"; then
-        die "$image did not become healthy. To go back to ${current:-nothing}: scripts/deploy.sh rollback"
+        [ -n "$current" ] || die "$image did not become healthy, and no earlier release is recorded to roll back to"
+        die "$image did not become healthy. To go back to $current: bash scripts/deploy.sh rollback"
     fi
-    if [ -n "$current" ] && [ "$current" != "$image" ]; then record previous "$current"; fi
-    record current "$image"
+    local previous=""
+    if [ -n "$current" ] && [ "$current" != "$image" ]; then previous=$current; fi
+    settle "$image" "$previous"
 }
 
 rollback() {
@@ -184,20 +227,33 @@ rollback() {
     previous=$(recorded previous)
     current=$(recorded current)
     running=$(running_image)
-    # After a failed deploy, back to the last healthy release; otherwise to the one before.
-    local recover=0
-    if [ -n "$current" ] && [ "$running" != "$current" ]; then target=$current recover=1; else target=$previous; fi
+    # A rollback that did not finish is finished first. After a failed deploy, back to
+    # the last healthy release; otherwise to the one before.
+    local mode pending
+    pending=$(recorded rollback)
+    if [ -n "$pending" ]; then
+        target=$pending mode=finish
+    elif [ -n "$current" ] && [ "$running" != "$current" ]; then
+        target=$current mode=recover
+    else
+        target=$previous mode=rollback
+    fi
     [ -n "$target" ] || die "no previous release is recorded in $state"
-    [ "$target" != "$running" ] || die "$target is already deployed"
+    [ "$mode" != rollback ] || [ "$target" != "$running" ] || die "$target is already deployed"
     docker image inspect "$target" >/dev/null 2>&1 || die "$target is no longer available"
+    check_label "$target"
+    # Recorded before the switch: a retry after a failure or an interruption goes on to
+    # $target, instead of taking the mismatch for a failed deploy and going back.
+    if [ "$mode" = rollback ]; then record rollback "$target"; fi
     echo "deploy: rolling back to $target; the data directory is not changed"
     if ! switch_to "$target"; then
-        die "$target did not become healthy. If ${running:-the newer release} migrated a database, see README.md, \"Deployment\""
+        die "$target did not become healthy. If ${current:-the newer release} migrated a database, see README.md, \"Deployment\", then run the rollback again"
     fi
     # A recovery keeps both records; a rollback swaps them, so a second one goes forward.
-    if [ "$recover" = 0 ]; then
-        if [ -n "$current" ]; then record previous "$current"; fi
-        record current "$target"
+    if [ "$mode" != recover ]; then
+        local previous_now=""
+        if [ -n "$current" ] && [ "$current" != "$target" ]; then previous_now=$current; fi
+        settle "$target" "$previous_now"
     fi
 }
 

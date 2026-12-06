@@ -248,11 +248,12 @@ Backups are made with the commands of sections 2 and 4, run **inside the contain
 ```bash
 set -a; . deploy/.env; set +a
 export AGENTGUARD_IMAGE=$(cat "${AGENTGUARD_DEPLOY_STATE_DIR:-$HOME/.local/state/agentguard}/current")
+day=$(date +%F)
 docker compose exec -T agentguard python -m core.storage backup \
-    /var/lib/agentguard/guard_state.db /var/lib/agentguard/guard_state-$(date +%F).bak
+    /var/lib/agentguard/guard_state.db "/var/lib/agentguard/guard_state-$day.bak"
 docker compose exec -T agentguard python -m core.storage backup \
-    /var/lib/agentguard/auth.db /var/lib/agentguard/auth-$(date +%F).bak
-sudo mv "$AGENTGUARD_DATA_DIR"/guard_state-*.bak "$AGENTGUARD_DATA_DIR"/auth-*.bak /path/to/backups/
+    /var/lib/agentguard/auth.db "/var/lib/agentguard/auth-$day.bak"
+sudo mv "$AGENTGUARD_DATA_DIR/guard_state-$day.bak" "$AGENTGUARD_DATA_DIR/auth-$day.bak" /path/to/backups/
 ```
 
 Never copy a live `.db` file with `cp` or `rsync`. The backups are mode `0600`, owned by UID 10001: keep them in a directory that no one else can read. The image holds no backup.
@@ -273,4 +274,4 @@ docker compose start agentguard
 
 ### Rolling back a release
 
-`scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy. Then, **accepting that everything recorded since the upgrade is lost**: stop the service, restore the pre-upgrade copy that the upgrade made (`guard_state.db.vN.bak`, section 2) as above, and run the rollback again. Restore the key database only if the release notes say its layout changed. `CHANGELOG.md` states, for each release, whether a rollback needs this.
+`bash scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy. Then, **accepting that everything recorded since the upgrade is lost**: stop the service, restore the pre-upgrade copy that the upgrade made (`guard_state.db.vN.bak`, section 2) as above, and run the rollback again. Restore the key database only if the release notes say its layout changed. `CHANGELOG.md` states, for each release, whether a rollback needs this.

@@ -1175,7 +1175,171 @@ def test_another_version_is_refused(tag):
 @pytest.mark.parametrize("args", [[], ["deploy"], ["rollback", "extra"], ["--check-version"]])
 def test_the_deploy_script_shows_its_usage(args):
     done = deploy(*args)
-    assert done.returncode == 2 and "scripts/deploy.sh rollback" in done.stderr
+    assert done.returncode == 2 and "bash scripts/deploy.sh rollback" in done.stderr
+
+
+def test_the_deploy_script_checks_every_build_input_for_untracked_files():
+    lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    allowed = {x[1:].rstrip("/") for x in lines if x.startswith("!")}
+    script = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+    found = re.search(r"^build_inputs=\(([^)]*)\)$", script, flags=re.MULTILINE)
+    assert found and set(found.group(1).split()) == allowed
+    assert '--untracked-files=all -- "${build_inputs[@]}"' in script
+
+
+def test_the_deploy_script_is_run_with_bash():
+    # The branch may reach GitHub without its executable bit, so every documented call
+    # names bash, and the file is committed as a plain file.
+    mode = subprocess.run(
+        ["git", "ls-files", "-s", "scripts/deploy.sh"], cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()[0]  # fmt: skip
+    assert mode == "100644"
+    for name in ("README.md", "CHANGELOG.md", "docs/backup_and_restore.md", "scripts/deploy.sh"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert re.findall(r"scripts/deploy\.sh (?:v|rollback|--check)", text), name
+        assert not re.search(r"(?<!bash )(?:\./)?scripts/deploy\.sh (?:v|rollback|--check)", text), name
+
+
+# A stand-in for docker: one service container whose image is the file "running", and
+# an image that fails to become healthy for each line of "fail".
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+set -eu
+cd "$FAKE_DOCKER_DIR"
+args=" $* "
+case $args in
+*" compose version "*) exit 0 ;;
+*" image inspect "*"org.opencontainers.image.version"*) echo "${@: -1}" | sed 's/.*://' ;;
+*" image inspect "*) exit 0 ;;
+*" inspect "*"State.Health"*) cat health 2>/dev/null || echo healthy ;;
+*" inspect "*"Config.Image"*) cat running ;;
+*" compose "*" up "*)
+    printf '%s\n' "$AGENTGUARD_IMAGE" >running
+    echo healthy >health
+    if grep -qxF "$AGENTGUARD_IMAGE" fail 2>/dev/null; then echo unhealthy >health; exit 1; fi ;;
+*" compose "*" ps "*"-q "*) if [ -s running ]; then echo cid; fi ;;
+*" compose "*) exit 0 ;;
+*) echo "fake docker: $*" >&2; exit 3 ;;
+esac
+"""
+
+
+@pytest.fixture
+def host(tmp_path):
+    bin_dir, fake, state, data, secrets = (tmp_path / x for x in ("bin", "docker", "state", "data", "secrets"))
+    for directory in (bin_dir, fake, data, secrets):
+        directory.mkdir()
+    data.chmod(0o700)
+    (bin_dir / "docker").write_text(FAKE_DOCKER)
+    (bin_dir / "curl").write_text("#!/bin/sh\nexit 0\n")
+    for tool in ("docker", "curl"):
+        (bin_dir / tool).chmod(0o755)
+    (tmp_path / "service.env").write_text("GEMINI_API_KEY_FILE=/run/secrets/agentguard/gemini_api_key\n")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "FAKE_DOCKER_DIR": str(fake),
+        "AGENTGUARD_DATA_DIR": str(data), "AGENTGUARD_DATA_UID": str(os.getuid()),
+        "AGENTGUARD_ENV_FILE": str(tmp_path / "service.env"), "AGENTGUARD_SECRETS_DIR": str(secrets),
+        "AGENTGUARD_DEPLOY_STATE_DIR": str(state), "AGENTGUARD_WAIT_TIMEOUT": "5",
+    }  # fmt: skip
+
+    class Host:
+        def run(self, *args: str, root: Path = ROOT) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["bash", str(root / "scripts" / "deploy.sh"), *args],
+                cwd=root, env=env, capture_output=True, text=True, timeout=60,
+            )  # fmt: skip
+
+        def records(self) -> tuple[str, ...]:
+            def read(path: Path) -> str:
+                return path.read_text().strip() if path.exists() else ""
+
+            return tuple(read(state / name) for name in ("current", "previous", "rollback")) + (read(fake / "running"),)
+
+        def fail(self, *images: str) -> None:
+            (fake / "fail").write_text("".join(f"agentguard:{x}\n" for x in images))
+
+    host = Host()
+    host.state, host.fake, host.env, host.tmp = state, fake, env, tmp_path
+    return host
+
+
+def test_deploy_and_roll_back_and_forward(host):
+    assert host.run("v1.0.0").returncode == 0
+    assert host.run("v2.0.0").returncode == 0
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "", "agentguard:v2.0.0")
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v1.0.0", "agentguard:v2.0.0", "", "agentguard:v1.0.0")
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "", "agentguard:v2.0.0")
+
+
+def test_a_failed_rollback_is_finished_by_the_retry(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    host.fail("v1.0.0")  # e.g. v1 cannot read the schema v2 upgraded
+    done = host.run("rollback")
+    assert done.returncode == 1 and "run the rollback again" in done.stderr
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "agentguard:v1.0.0", "agentguard:v1.0.0")
+    host.fail()  # the operator restored v1's database
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v1.0.0", "agentguard:v2.0.0", "", "agentguard:v1.0.0")
+
+
+def test_a_rollback_interrupted_after_the_switch_is_finished(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    (host.state / "rollback").write_text("agentguard:v1.0.0\n")
+    (host.fake / "running").write_text("agentguard:v1.0.0\n")
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v1.0.0", "agentguard:v2.0.0", "", "agentguard:v1.0.0")
+
+
+def test_an_interrupted_record_is_completed(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    (host.fake / "running").write_text("agentguard:v3.0.0\n")
+    (host.state / "settle").write_text("agentguard:v3.0.0\nagentguard:v2.0.0\n")  # stopped before applying
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v3.0.0", "", "agentguard:v2.0.0")
+    assert not (host.state / "settle").exists()
+
+
+def test_a_failed_deploy_is_recovered(host):
+    assert host.run("v1.0.0").returncode == 0 and host.run("v2.0.0").returncode == 0
+    host.fail("v3.0.0")
+    done = host.run("v3.0.0")
+    assert done.returncode == 1 and "To go back to agentguard:v2.0.0" in done.stderr
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "", "agentguard:v3.0.0")
+    assert host.run("rollback").returncode == 0
+    assert host.records() == ("agentguard:v2.0.0", "agentguard:v1.0.0", "", "agentguard:v2.0.0")
+
+
+@pytest.mark.parametrize("line", ["GEMINI_API_KEY=abc", "gemini_api_key=abc", "export Openai_Api_Key = abc"])
+def test_a_key_in_the_service_settings_is_refused(host, line):
+    Path(host.env["AGENTGUARD_ENV_FILE"]).write_text(line + "\n")
+    done = host.run("v1.0.0")
+    assert done.returncode == 1 and "sets an API key" in done.stderr
+
+
+@pytest.mark.parametrize("value", ['"{}"', "'{}'", "{}"])
+def test_host_settings_may_be_quoted_and_end_in_crlf(host, value):
+    checkout = host.tmp / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    (checkout / "deploy").mkdir()
+    shutil.copy(ROOT / "scripts" / "deploy.sh", checkout / "scripts" / "deploy.sh")
+    state = host.tmp / "from-env-file"
+    (checkout / "deploy" / ".env").write_bytes(
+        f"# comment\r\nAGENTGUARD_DEPLOY_STATE_DIR={value.format(state)}\r\n".encode()
+    )
+    del host.env["AGENTGUARD_DEPLOY_STATE_DIR"]
+    done = host.run("v1.0.0", root=checkout)
+    assert done.returncode == 0, done.stderr
+    assert (state / "current").read_text() == "agentguard:v1.0.0\n"
+
+
+def test_only_a_healthy_container_is_adopted(host):
+    (host.fake / "running").write_text("agentguard:v0.9.0\n")
+    (host.fake / "health").write_text("unhealthy\n")
+    host.fail("v1.0.0")
+    done = host.run("v1.0.0")
+    assert done.returncode == 1 and "no earlier release is recorded" in done.stderr
+    assert host.records()[:3] == ("", "", "")
 
 
 # --- timing scale ---

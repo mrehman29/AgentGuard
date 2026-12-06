@@ -2,8 +2,8 @@
 
 AgentGuard follows [Semantic Versioning](https://semver.org/). The release tag
 (`vX.Y.Z`), the `VERSION` file, the heading below and the application image's
-`org.opencontainers.image.version` label must agree: `scripts/deploy.sh --check-version
-vX.Y.Z` checks the first three, and the deploy checks the label.
+`org.opencontainers.image.version` label must agree: `bash scripts/deploy.sh
+--check-version vX.Y.Z` checks the first three, and the deploy checks the label.
 
 Every release that changes a database schema states here whether the previous release
 can still run on the upgraded data. If it cannot, rolling back means restoring the
@@ -23,8 +23,9 @@ The first packaged release (#45). The date is set when it is tagged.
   account (UID 10001), read-only code, installs only `requirements-runtime.lock`.
 - Docker Compose service (`compose.yaml`) with a persistent data directory, a liveness
   health check, a read-only root filesystem, no capabilities and a loopback-only port.
-- `scripts/deploy.sh vX.Y.Z` and `scripts/deploy.sh rollback`, which record the current
-  and previous release outside the checkout and wait until the service is healthy.
+- `bash scripts/deploy.sh vX.Y.Z` and `bash scripts/deploy.sh rollback`, which record
+  the current and previous release outside the checkout and wait until the service is
+  healthy.
 - Hash locks for the application image (`requirements-runtime.lock`) and the sandbox
   image (`sandbox/requirements.lock`), both checked by `ci/check_lock.sh` and audited in
   CI, with the packages installed in both images.
