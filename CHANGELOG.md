@@ -24,8 +24,14 @@ The first packaged release (#45). The date is set when it is tagged.
 - Docker Compose service (`compose.yaml`) with a persistent data directory, a liveness
   health check, a read-only root filesystem, no capabilities and a loopback-only port.
 - `bash scripts/deploy.sh vX.Y.Z` and `bash scripts/deploy.sh rollback`, which record
-  the current and previous release outside the checkout and wait until the service is
-  healthy.
+  the current and previous release, each with its image ID, and wait until the service
+  is healthy; `rollback --restore` and `restore`, which restore the ledger under the
+  same lock and record each phase, so that a retry never applies a copy again once the
+  release may have written to it, and a completed one run again is refused; `hold`, for
+  manual maintenance under it; and `status`, which shows the records, the last change
+  that completed and the release a rollback would start. Every run of a Compose project
+  holds one lock in `/var/lib/agentguard-deploy/<project>`, which must be private to
+  the deploying account; a data directory is claimed by one project, by device and inode.
 - Hash locks for the application image (`requirements-runtime.lock`) and the sandbox
   image (`sandbox/requirements.lock`), both checked by `ci/check_lock.sh` and audited in
   CI, with the packages installed in both images.
