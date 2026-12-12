@@ -229,3 +229,77 @@ Schema version 4 adds audit trail columns (`request_id`, `stage`, `risk_score`, 
 - **Trigger checks**: Opening the ledger through the application checks the triggers against the canonical DDL; missing triggers are re-created with an error log, and altered triggers refuse startup. Pre-upgrade `.bak` files and restored copies need not carry triggers until opened by the application.
 - **Full input storage**: `AUDIT_STORE_INPUT=1` stores the screened input (up to 131,072 characters) in `screened_input`, which is also included in backups and `.bak` copies (mode `0600`). Note that `reason` (capped at 500 characters) can still quote a small amount of input even when `AUDIT_STORE_INPUT=0`.
 - **Export**: Admins can export filtered entries via `GET /api/audit/export` or `python -m core.storage audit-export`. Passing `include_input=1` / `--include-input` returns whatever `screened_input` was stored even if `AUDIT_STORE_INPUT` is now `0`.
+
+---
+
+## 7. Deployment data directory
+
+In the [Compose deployment](../README.md#deployment) every mutable file lives in one host directory, `AGENTGUARD_DATA_DIR`, mounted at `/var/lib/agentguard` in the container. It is owned by the service account (UID and GID 10001), mode `0700`, and must be on a local POSIX filesystem: SQLite's locks and WAL side files stay beside each database, so NFS and other shared filesystems can break them. Nothing mutable is in the image; recreating or replacing the container keeps all of it.
+
+| File in the data directory | Setting | What it holds | Restoring an older copy |
+|---|---|---|---|
+| `guard_state.db` (+ `-wal`, `-shm`, `.lock`, `.prune.lock`, `.vN.bak`) | `SQLITE_DB_PATH` | The ledger: spend, reservations, caps, model blocks, audit trail | Spend, write-offs, blocks and audit entries recorded since are lost; caps can reopen (section 3) |
+| `auth.db` (+ `-wal`, `-shm`) | `AUTH_DB_PATH` | Hashed API keys and console sessions | Revoked keys and unexpired sessions come back; follow section 4 |
+| `limits.db`, `sandbox_slots/` | `LIMITS_DB_PATH` | Rate-limit and concurrency state, short-lived | Need not be backed up: stop the service and move them aside to start empty |
+| `model_settings.json` | `MODEL_SETTINGS_PATH` | Model settings saved from the console (mode `0600`) | Settings saved since are lost; copy it with the service stopped or not writing |
+
+Backups are made with the commands of sections 2 and 4, run **inside the container** so that they use its paths and account. Write them to the data directory, then move them off it to storage that only the operator can read. Run this from the checkout; `status --env` loads the host settings and the deployed release as `scripts/deploy.sh` uses them:
+
+```bash
+eval "$(bash scripts/deploy.sh status --env)"
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+names="guard_state-$stamp.bak auth-$stamp.bak"
+dest=/path/to/backups
+docker compose exec -T agentguard sh -c 'cd /var/lib/agentguard && for f; do test ! -e "$f" || exit 1; done' sh $names &&
+sudo sh -c 'cd "$1" && shift && for f; do test ! -e "$f" || exit 1; done' sh "$dest" $names &&
+docker compose exec -T agentguard python -m core.storage backup \
+    /var/lib/agentguard/guard_state.db "/var/lib/agentguard/guard_state-$stamp.bak" &&
+docker compose exec -T agentguard python -m core.storage backup \
+    /var/lib/agentguard/auth.db "/var/lib/agentguard/auth-$stamp.bak" &&
+sudo mv -n "$AGENTGUARD_DATA_DIR/guard_state-$stamp.bak" "$AGENTGUARD_DATA_DIR/auth-$stamp.bak" "$dest/" ||
+{ echo "backup FAILED at the step that printed an error above: find out why before running it again" >&2; false; }
+```
+
+`core.storage backup` replaces a file of the same name, so each run uses new names, to the second, and the first two commands stop it if either name is already taken in the data directory or in the destination (`/path/to/backups` must exist), so a rerun does not overwrite an earlier backup. Run one backup at a time, since the names are checked before the backups are made, not locked: for example, run each inside `bash scripts/deploy.sh hold`, which refuses a second holder (and any deploy) while it runs, until every process started in it has exited. The `&&` chain stops at the first failure, so nothing is moved unless both backups were just made, and the block then ends with a non-zero exit status (it uses `false`, not `exit`, so that a pasted block does not close the shell), so a script or scheduler that runs it sees the failure. If it stops, find out why before moving anything: the backups may have been made but not moved. Never copy a live `.db` file with `cp` or `rsync`. The backups are mode `0600`, owned by UID 10001: keep them in a directory that no one else can read. The image holds no backup.
+
+### Restoring with Compose
+
+A restore needs every process that uses the database stopped, which in this deployment means the service. Copy the backup into the data directory under a new name, then let the script restore it:
+
+```bash
+eval "$(bash scripts/deploy.sh status --env)"
+sudo install -o 10001 -g 10001 -m 0600 /path/to/backups/guard_state-<stamp>.bak "$AGENTGUARD_DATA_DIR/restore-<stamp>.bak"
+bash scripts/deploy.sh restore restore-<stamp>.bak
+```
+
+`restore` holds the project's lock throughout, so no deploy, rollback or other restore can start meanwhile. It stops the service, runs `core.storage restore` in a one-off container of the current release, as the service account, and starts that release again. The restore runs the image by its recorded ID, never by its tag, and the started release is checked against that ID: if the tag was changed meanwhile (`docker build`, `docker tag` or `docker pull`), a tag changed before the start is refused before anything starts, and one changed in the instant between that check and the start is stopped as soon as it is found; the run records nothing as completed and says how to tag the recorded image back. `core.storage restore` first copies the ledger it replaces to `guard_state.db.pre-restore.bak`; an earlier file of that name, with any `-wal` or `-shm` file of it, is renamed to `guard_state.db.pre-restore.bak.<time>` (and `.<time>-wal`, `.<time>-shm`) first, never overwritten. It records each phase in one step: replacing the ledger (once the service is stopped, before the ledger is touched), then the ledger replaced (before the release starts), then, once the release is healthy, `last change`. If you do not know whether a run finished, read `bash scripts/deploy.sh status`:
+
+- **Completed:** `last change: restore of <copy> into <release>, completed <time>` and `pending restore:  none`. Do not run it again: it would replace everything written since with the copy again. The script refuses the same restore of the same copy then, naming when it completed. Only if you mean to lose what was written since, run it with `AGENTGUARD_RESTORE_AGAIN=1 bash scripts/deploy.sh restore <copy>`.
+- **Ledger replaced, not finished:** `pending restore:  <copy> into <release>, ledger replaced; …`. The release may already have started and written to the ledger. Run the same restore (`bash scripts/deploy.sh restore <copy>`): it only starts the release and records the change, and never applies the copy again. Another copy is refused until it is finished; a deploy is allowed and replaces it.
+- **Replacing the ledger:** `pending restore:  <copy> into <release>, replacing the ledger; the service is stopped …`. Run the same restore again: the service has not run since it stopped, so restoring again loses nothing. Deploys and rollbacks are refused until it is finished, because the ledger may be half replaced.
+- **Stopped before changing anything:** `pending restore:  none`, and `last change` still names the change before it (for example `deploy of <release>`). The service may be stopped, if the run stopped just after stopping it, but the ledger is as it was. Run it again.
+
+If the restore fails, the service stays stopped and the message says so: run it again with the right copy, or deploy a release. If the release does not become healthy on the restored ledger, run the same restore again (it only starts the release) or deploy a release. It refuses to run while a deploy or rollback is unfinished (`bash scripts/deploy.sh status` shows it), or when the service has no container, and says which.
+
+For the key database, follow section 4 inside `bash scripts/deploy.sh hold`, which opens a shell holding the project's lock until you leave it and every process started in it has exited, so that nothing starts the service meanwhile. In that shell, load the settings (`eval "$(bash scripts/deploy.sh status --env)"`), stop the service (`docker compose stop agentguard`), run section 4's `core.auth` commands as `docker compose run --rm --no-deps agentguard python -m core.auth ...`, work on the files in `$AGENTGUARD_DATA_DIR` with `sudo`, keeping their owner and mode, start the service (`docker compose start agentguard`), then leave the shell. Inside it, deploys, rollbacks and restores are refused: the lock is taken. Every process started from the shell inherits the lock, so one left in the background keeps it after you leave: end background jobs first (`jobs`, then `kill %N`). `fuser -v /var/lib/agentguard-deploy/<project>/lock` lists the processes that still hold it.
+
+### Rolling back a release
+
+`bash scripts/deploy.sh rollback` switches only the image and never touches this directory. If the newer release upgraded the ledger's schema, the older release refuses it and stays unhealthy; `CHANGELOG.md` states, for each release, whether a rollback needs a restore. Then, **accepting that everything recorded since the upgrade is lost**, roll back with a restore of the copy that the upgrade made:
+
+```bash
+bash scripts/deploy.sh status                                    # the release a rollback would start
+eval "$(bash scripts/deploy.sh status --env)"
+sudo ls -lt "$AGENTGUARD_DATA_DIR" | grep 'guard_state\.db\.v'   # the copies made by upgrades
+bash scripts/deploy.sh rollback --restore <the latest upgrade's copy>
+```
+
+The latest upgrade's copy is the path in its log line `backed up the ledger to … before upgrading it`, and the newest `guard_state.db.v<N>.bak*` in the list. It is `guard_state.db.v<N>.bak` only if that name was free: otherwise the upgrade adds a suffix (`guard_state.db.v<N>.bak.<nanoseconds>`), and the unsuffixed file is an older copy whose restore would also lose what was recorded before the latest upgrade. Give its file name only.
+
+`rollback --restore` holds the project's lock from start to end. It chooses the release as `rollback` does (a pending rollback's target, else after a failed deploy the last healthy release, else the previous one), refuses it if its tag no longer names the recorded image, records the target and the copy together in one step, stops the service, restores the copy with the older release's image as `restore` does, and starts the older release. The newer release is never started in between. If you do not know whether a run finished (it was interrupted, or its output was lost), read `bash scripts/deploy.sh status` before running anything again. It is in one of three states:
+
+- **Completed:** `last change: rollback to <older release>, with the ledger restored from <copy>, completed <time>`, or `rollback: none; the interrupted rollback to <older release> is complete` (its journal is applied by the next run). `current` is the older release and `rollback` says `would go back to <newer release>`. Do not run the command again: it would roll back to the newer release and restore the old copy under it, losing what was written since. The script refuses `rollback --restore` after a completed rollback with a restore, naming that change. Only if you mean that, run it with `AGENTGUARD_RESTORE_AGAIN=1`. A plain `rollback` still goes forward to the newer release, without any restore.
+- **Interrupted, pending:** `pending rollback: <older release>`. Run the same command again, or a plain `bash scripts/deploy.sh rollback`. With `pending restore:  <copy>, before the pending rollback; not restored yet`, it restores that copy before it switches. With `pending restore:  none; <copy> is already restored for the pending rollback, which only switches`, the older release may already run on the restored ledger and have written to it: neither command applies the copy again, they only switch and record. Another copy is refused while the older release runs healthy, and accepted while it does not (for example when the restored copy does not let it start).
+- **Stopped before changing anything:** `pending rollback: none`, `last change` still names the change before this one (for example `deploy of <newer release>`), `current` is the newer release and `rollback` says `would go back to <older release>`. Run the same command again (a plain rollback would not restore).
+
+A new deploy instead replaces a pending rollback, with its copy. A rollback is refused while a standalone `restore` is unfinished: finish it first. If the restore fails, the service stays stopped: run the command again with the right copy. Restore the key database only if the release notes say its layout changed.

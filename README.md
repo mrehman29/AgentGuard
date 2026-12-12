@@ -38,6 +38,7 @@ Request (web API or MCP client)
 | `app/` | Web API, demo agent, console (`app/static/`), MCP server |
 | `evals/` | [Classifier evaluation](docs/classifier_evaluation.md): labelled cases, limits and results |
 | `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
+| `Dockerfile`, `compose.yaml`, `scripts/deploy.sh`, `deploy/` | The application image and its [deployment](#deployment) |
 | `tests/` | Test suite |
 | `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md), [secrets management](docs/secrets_management.md) |
 
@@ -419,9 +420,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3136 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3283 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 2977 passed, 73 skipped. Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3210 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
@@ -436,7 +437,7 @@ With a Docker daemon and the image, one test is skipped: the gVisor test, unless
 | `test` | Builds the sandbox image and runs the suite. A skipped test, a missing Docker test or fewer tests than the floor in `ci/check_junit.py` fails the job. The one skip allowed is the gVisor test, for want of the runtime. Rejected tests are also listed as error annotations, readable without signing in |
 | `lint` | `ruff` and `mypy`, the console JavaScript syntax, `actionlint` and `zizmor` on the workflow |
 | `secrets` | `gitleaks` on the history of the checked-out commit and on the files, with its default rules and no path exempt (`ci/gitleaks.toml`). Files that git takes for binary are read as text; compressed archives and UTF-16 text are not scanned |
-| `audit` | The lock files match their sources; `pip-audit` on them and on the packages in the sandbox image |
+| `audit` | The lock files match their sources; `pip-audit` on them and on the packages installed in the sandbox and application images, which must hold their direct pins |
 | `ci-ok` | Succeeds only if the four jobs above did |
 
 The workflow reports a result; it does not by itself block a merge. That needs a repository rule that requires `ci-ok`. A pull request also runs its own copy of the checks, so read any change to `.github/`, `ci/`, `tests/`, the tool settings or ignore files before trusting a green run.
@@ -458,14 +459,18 @@ bash ci/scan_secrets.sh /path/to/gitleaks    # in a fresh clone without a .env f
 
 ### Change a dependency
 
-Edit `requirements.txt` (or `ci/tools.in`, `ci/bootstrap.in`), then recompile with uv 0.13.10, in this order. `uv` keeps the versions and hashes already in a lock. Add `--upgrade-package <name>` for a new version, or `--upgrade-package <name>==<version>` to read the hashes of that version again, for example when the `audit` job rejects one.
+Edit `requirements.txt` (or `ci/tools.in`, `ci/bootstrap.in`), then recompile with uv 0.13.10, in this order. A runtime dependency is pinned twice: give `requirements-runtime.in` (the application image) the same pin as `requirements.txt`, and `sandbox/requirements.txt` (the sandbox image) too if it lists the package. The image locks are held to the versions in `ci/requirements.lock`, which the tests ran with. `uv` keeps the versions and hashes already in a lock. Add `--upgrade-package <name>` for a new version, or `--upgrade-package <name>==<version>` to read the hashes of that version again, for example when the `audit` job rejects one.
 
 ```bash
 C="uv pip compile --no-config --generate-hashes --only-binary :all: --python-version 3.11 --python-platform x86_64-manylinux_2_28 --no-header"
 $C requirements.txt -o ci/requirements.lock
 $C ci/tools.in -c ci/requirements.lock -o ci/tools.lock
 $C ci/bootstrap.in -o ci/bootstrap.lock
+$C requirements-runtime.in -c ci/requirements.lock -o requirements-runtime.lock
+$C sandbox/requirements.txt -c ci/requirements.lock -o sandbox/requirements.lock
 ```
+
+Review the dependency diff, run `bash ci/check_lock.sh "$(command -v uv)"` and the audit, then commit each source with its lock. Never refresh hashes alone to hide a changed dependency graph. Rebuild both images afterwards.
 
 ### Lint baseline and exceptions
 
@@ -493,6 +498,112 @@ Without a key, presets 1 and 3 show a classifier error `BLOCK` and nothing runs.
 ### Rate limits
 
 In live runs, after about a dozen calls within seconds the API returned `429 RESOURCE_EXHAUSTED` and the guard blocked (fail closed). Use a billing-enabled key, or pause between demo runs.
+
+## Deployment
+
+The supported production deployment is one Docker Compose service (`compose.yaml`) running the application image (`Dockerfile`). Each release is deployed and rolled back with one script. The sandbox image (`sandbox/Dockerfile`) is separate: it runs untrusted code, never the service. No systemd unit is provided.
+
+**What the application image is:** the pinned Python 3.11 slim base that the sandbox image also uses, the packages of `requirements-runtime.lock` only (hash-checked wheels, no test tools), and the code of `app/`, `core/` and `sandbox/`, read-only. It runs Uvicorn as the `agentguard` account, UID and GID 10001, never root. The image and its lock are **x86_64 only**; arm64 hosts are out of scope. It holds no `.env` file, key, database or backup (`.dockerignore` lets in only what it copies).
+
+**What the service is:** one instance (`replicas: 1`, the databases are SQLite), restarted unless stopped, with a read-only root filesystem, `/tmp` in memory, no capabilities, `no-new-privileges`, CPU, memory and process limits, and no Docker socket. It publishes `127.0.0.1:${AGENTGUARD_PORT:-8000}` only: put a [TLS reverse proxy](docs/tls_reverse_proxy.md) in front for other hosts. `AUTH_MODE=required` is fixed. The container cannot run code in a sandbox, with either provider: see [Known limits](#known-limits).
+
+### Prerequisites
+
+Linux on x86_64, Docker Engine with the Compose plugin (2.24 or later) and an operator account that may use it, `git`, `curl`, `flock` (util-linux), and a local POSIX filesystem for the data (not NFS: SQLite's locks and WAL need local semantics).
+
+### Host settings and secrets
+
+`scripts/deploy.sh` and `compose.yaml` read these from the environment or from `deploy/.env` (copy `deploy/.env.example`; git-ignored; plain `KEY=VALUE` lines, never run as a script):
+
+| Setting | What it is |
+|---|---|
+| `AGENTGUARD_DATA_DIR` | Absolute host directory mounted at `/var/lib/agentguard`. Create it owned by `10001:10001`, mode `0700`. The script refuses it unless its owner is UID 10001 (`AGENTGUARD_DATA_UID`) and its mode gives group and others no access; it does not check the group, which mode `0700` makes irrelevant |
+| `AGENTGUARD_ENV_FILE` | Absolute path of the service settings (the variables of [Configuration](#configuration)), passed as the process environment. No file is copied into the container. Mode `0600`, owned by the operator |
+| `AGENTGUARD_SECRETS_DIR` | Absolute host directory of key files, mounted read-only at `/run/secrets/agentguard`. Owned by `10001:10001`, mode `0700`; each file `0600` and owned by `10001`, or startup refuses it |
+| `AGENTGUARD_PORT` | Host port on 127.0.0.1, default 8000 |
+| `AGENTGUARD_REPOSITORY` | Image repository, default `agentguard`. A registry path (with a `/`) is pulled |
+| `AGENTGUARD_DATA_UID` | The host UID that must own the data directory, default 10001 (for example with user namespace remapping) |
+| `AGENTGUARD_WAIT_TIMEOUT` | Seconds to wait for a healthy service, default 120 |
+
+**Records and lock.** The script records each project's releases, and holds its lock, in `/var/lib/agentguard-deploy/<project>` (the Compose project, `agentguard` unless `COMPOSE_PROJECT_NAME`, or a `.env` file of the checkout, names another). That directory is fixed in the script, not a setting, so every deploy, rollback, restore and `hold` of a project uses the same lock, from any checkout or shell. Create `/var/lib/agentguard-deploy` once, mode `0700`, for the account that deploys (below): run every deploy of this host from that account, and run it on the Docker host itself, not through a remote `DOCKER_HOST` or context: the lock is a file of the host it runs on. A deploy, rollback, restore or `hold` refuses to run unless that directory, the project's directory and the claims directory in it are owned by the account running the script, give group and others no access and are not symlinks, and the lock is a regular file of that account, not a symlink: otherwise another account could replace the lock while it is held. Root is held to the same rule, so a run with `sudo` is refused rather than creating files the deploying account cannot open. The first project to use a data directory claims it in `/var/lib/agentguard-deploy/data`, by the directory's device and inode: another project is refused it, through any path, symlink or bind mount of that directory, because two services on one ledger would corrupt it. The refusal names the claim's file: remove it only once the first project is removed for good. A copy of the data is a different directory and is not refused, and neither is the directory reached through a second mount of its filesystem that the kernel numbers separately (two NFS mounts of one export, or a FUSE mirror such as bindfs): give every project its own data directory, not an alias; and on a filesystem whose device numbers change across reboots (some network and FUSE filesystems) the directory's claim no longer matches after one, so the first project to run then claims it again: keep the data directory on a local filesystem.
+
+**Keys go in key files, never in the settings file.** Set `GEMINI_API_KEY_FILE=/run/secrets/agentguard/gemini_api_key` (and likewise any other `<KEY>_FILE`), or use `<KEY>_SECRET`: see [Secrets management](docs/secrets_management.md). The script refuses a settings file that sets an `..._API_KEY` value, because `docker inspect` shows the process environment to anyone who may use Docker. Compose sets these last, so the settings file cannot change them: `SQLITE_DB_PATH`, `AUTH_DB_PATH`, `LIMITS_DB_PATH` and `MODEL_SETTINGS_PATH` (all in `/var/lib/agentguard`), `AUTH_MODE=required` and `SECRET_PERMISSIONS_MODE=refuse`. Never mount an `.env` file into the container; if you do, at `/app/.env`, it must be mode `0600` and owned by UID 10001.
+
+### First deployment
+
+```bash
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /srv/agentguard   # the operator's
+sudo install -d -o 10001 -g 10001 -m 0700 /srv/agentguard/data /srv/agentguard/secrets
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /var/lib/agentguard-deploy   # records and lock
+sudo install -o 10001 -g 10001 -m 0600 /dev/null /srv/agentguard/secrets/gemini_api_key
+sudo sh -c 'cat >/srv/agentguard/secrets/gemini_api_key'   # paste the key, then Ctrl-D
+install -m 0600 /dev/null /srv/agentguard/agentguard.env   # then add the service settings
+cp deploy/.env.example deploy/.env                          # then set the paths above
+git checkout v0.1.0
+bash scripts/deploy.sh v0.1.0
+```
+
+The settings file needs at least `GEMINI_API_KEY_FILE=/run/secrets/agentguard/gemini_api_key` and the [cost rates and caps](#configuration) for your model.
+
+**Behind a TLS reverse proxy on the host**, the [proxy guide](docs/tls_reverse_proxy.md) applies with two differences, because its `ALLOWED_HOSTS` example and `--forwarded-allow-ips 127.0.0.1` are for Uvicorn run on the host:
+
+- Keep `127.0.0.1` in the list: `ALLOWED_HOSTS=guard.example.com,127.0.0.1`. The container's health check calls `http://127.0.0.1:8000/health`; without it every check gets HTTP 400 and the deploy never becomes healthy.
+- Trust the proxy's forwarded headers from the Compose network's gateway, the address the proxy's connections to the published port arrive from: `FORWARDED_ALLOW_IPS=<gateway>`, read with `docker network inspect agentguard_default --format '{{(index .IPAM.Config 0).Gateway}}'` (the network is `<project>_default`; it exists after the first deploy, so set this and deploy again). Without it the service sees plain HTTP and cannot set a `Secure`, `__Host-` session cookie. Sign-in may still succeed, for example when `ALLOWED_ORIGINS` lists the `https` origin, with a cookie that a browser also sends over plain HTTP. After configuring it, sign in through the proxy and check that the `Set-Cookie` header names `__Host-agentguard_session` and carries `Secure`. Never set `*`. Any local process that can connect to the published port is trusted the same way, as with a host-run Uvicorn trusting `127.0.0.1`. The gateway can change if the network is removed and created again (`docker compose down`, which the script never runs): check it after that.
+
+Compose itself does not read `deploy/.env`. Before any other `docker compose` command, load the host settings and the deployed release into the shell, from the checkout. `status --env` prints them as the script uses them (exported settings win over `deploy/.env`), with `AGENTGUARD_IMAGE` set to the deployed release:
+
+```bash
+eval "$(bash scripts/deploy.sh status --env)"
+docker compose exec agentguard python -m core.auth create admin --role admin   # the first key
+```
+
+### Deploy and roll back
+
+```bash
+bash scripts/deploy.sh vX.Y.Z      # deploy release vX.Y.Z and wait until it is healthy
+bash scripts/deploy.sh rollback    # go back to the release deployed before it
+bash scripts/deploy.sh status      # the records, the last change that completed, and what a rollback would start
+bash scripts/deploy.sh rollback --restore COPY   # restore the ledger with the older image, then roll back
+bash scripts/deploy.sh restore COPY               # restore the ledger and restart the same release
+bash scripts/deploy.sh hold                       # a shell that holds the lock, for manual maintenance
+```
+
+A deploy uses the image `AGENTGUARD_REPOSITORY:vX.Y.Z` if it is present, pulls it from a registry repository, or else builds it from this checkout, but only when `HEAD` is tagged `vX.Y.Z`, nothing is modified, no untracked file is in what the image copies, and `VERSION` and `CHANGELOG.md` agree with the tag. The image's version label must equal the tag. The last healthy release is recorded before it is replaced; the previous one is recorded only when the new release is healthy. If the new release does not become healthy within the timeout the script prints its logs and exits non-zero, and `rollback` returns to the last healthy release. Otherwise `rollback` switches to the previous release, and a second `rollback` goes forward again. A rollback records its target before it switches: if it fails or is interrupted, running `rollback` again finishes it to the same release (a new deploy replaces it). `status` tells the cases apart: `pending rollback: <release>` while it is unfinished, and `last change: rollback to <release>, completed <time>` once it is done. Run `rollback` again only in the first case: after a completed rollback, a second one goes forward again. A completed `restore <copy>`, or `rollback --restore` after a completed rollback with a restore, run again (for example after a dropped session) is refused, because it would replace what was written since. `AGENTGUARD_RESTORE_AGAIN=1` runs it deliberately. A healthy switch is written to a journal before the records change, and the next run finishes applying it, at whatever point the last one stopped; when that journal was a rollback's, that run of `rollback` stops there. Before the first record, only a running, healthy container counts as the release to return to. A deploy, a rollback or a restore of a project refuses to start while another holds the project's lock. `hold` runs its shell or command with the lock open, and every process started from it inherits the lock, including one left running in the background: the lock is released only when the last of them exits, not when the shell does. Before leaving the shell, end its background jobs (`jobs`, then `kill %N`). `fuser -v /var/lib/agentguard-deploy/<project>/lock` (or `lsof` on that file) lists the processes holding the lock at any time. `status` reads the records without changing them or taking the lock, so during a run it can show them part way.
+
+Each release is recorded with the ID of the image its tag named when it was deployed (`status` shows them). A rollback refuses a tag that now names another image, for example one rebuilt or retagged with the same version, and says how to tag the recorded image back. The image is started by its tag (so `docker compose ps` shows the release) and then checked against the recorded ID. If the tag was changed meanwhile (`docker build`, `docker tag` or `docker pull` during the run), a tag changed before the start is refused before anything starts; one changed in the instant between that check and the start is stopped as soon as it is found, and may have run briefly. Nothing is recorded as deployed in either case. A ledger restore runs the image by its ID. Records written by an earlier build of the script hold no ID: the running release's ID is taken from its container, and a rollback to any other such release is refused, with the advice to deploy it by its tag after checking it. Tags are immutable releases: never deploy `latest`.
+
+**A plain rollback switches only the image.** It runs the older release against the same data directory. It restores no database unless given `--restore`, and never reverses a migration. A release that upgrades a database schema (the ledger migrates at its first start, copying itself to `<db>.vN.bak`) can make the older release refuse to start: `CHANGELOG.md` says, for each release, whether a rollback is compatible. When it is not, follow [Rolling back a release](docs/backup_and_restore.md#rolling-back-a-release): `bash scripts/deploy.sh rollback --restore <copy>` stops the service, restores the ledger from the copy that the upgrade made with the older image, and starts the older release, all under the project's lock, accepting that the spend and audit entries recorded since the upgrade are lost.
+
+### Check a deployment
+
+In a shell that has loaded the host settings and the deployed release first (`eval "$(bash scripts/deploy.sh status --env)"`, above); without them Compose stops at an unset variable:
+
+```bash
+docker compose ps                                     # state: healthy
+docker inspect --format '{{.Config.User}} {{.State.Health.Status}}' "$(docker compose ps -q agentguard)"
+docker compose exec -T agentguard id -u               # 10001
+curl --fail "http://127.0.0.1:${AGENTGUARD_PORT:-8000}/health"   # {"status":"ok"}
+curl --fail -H "Authorization: Bearer $KEY" "http://127.0.0.1:${AGENTGUARD_PORT:-8000}/health"
+```
+
+The health check and the anonymous `/health` show only that the server answers (liveness). Provider readiness is shown only to an authenticated caller (the last command); in this container `"docker": false` is expected.
+
+### Releases
+
+AgentGuard uses [Semantic Versioning](https://semver.org/). `VERSION` holds the current version; the release tag `vX.Y.Z`, the `CHANGELOG.md` heading, the image tag and the image's `org.opencontainers.image.version` label must agree.
+
+1. Merge the tested change, lock updates included.
+2. Set `VERSION` and move the `Unreleased` entries of `CHANGELOG.md` under the new version's heading, with the rollback compatibility of any schema change. Check: `bash scripts/deploy.sh --check-version vX.Y.Z`.
+3. Run every CI check on that commit, then tag it: `git tag -a vX.Y.Z -m vX.Y.Z`.
+4. Build the image from the tagged, clean checkout, `docker build --build-arg AGENTGUARD_VERSION=vX.Y.Z -t agentguard:vX.Y.Z .`, and record its ID: `docker image inspect --format '{{.Id}}' agentguard:vX.Y.Z`. Do not use `deploy.sh` to build: it also deploys, with whatever host settings this shell and `deploy/.env` hold.
+5. Smoke-test it on disposable data, with every host setting exported for the smoke run (exported values win over `deploy/.env`): a new empty data directory, a separate project and port (`COMPOSE_PROJECT_NAME=agentguard-smoke AGENTGUARD_PORT=18000`), which has its own records and lock. Deploy the preceding release first (if there is one), so that there is a release to roll back to, then the new one; check as above, recreate the container (`docker compose up -d --force-recreate`) and check the data is still there, roll back to the preceding release and forward again.
+6. Push the tag and publish the release notes with the image ID. Deploy that exact image to production.
+
+Nothing in CI builds, publishes or deploys a release image, and CI holds no registry credential. Automated publishing, if approved later, belongs in a separate tag-only workflow with minimal permissions and a protected environment.
+
+### Updating the base image
+
+Both Dockerfiles pin `python:3.11-slim` by the digest of its multi-platform index. To take security fixes, read the new digest (`docker buildx imagetools inspect python:3.11-slim`), put it in **both** `Dockerfile` and `sandbox/Dockerfile`, rebuild both images, run the tests and the image audit, review the `image` rows of `ci/audit-ignores.txt`, and release.
 
 ## Storage Management
 
@@ -561,7 +672,8 @@ This is a small sample, **not an accuracy measurement**. Your latency, token use
 - **Cloud Run is not deployed**, so that provider has not run against a real service.
 - The worker's isolation is weaker than Docker's: code shares the instance and user id with the worker, there is no read-only filesystem, and it can stop the worker with a signal (observed in local Docker). Shared memory is bounded only by the instance's memory limit. Its network block (a system call filter) and per-request cleanup are tested in local Docker only; platform egress rules are yours to set.
 - Rootless Docker and gVisor can be configured but have **not been verified** here. By default the daemon is rootful, and access to it is equivalent to root on the host.
-- Only direct Python dependencies are pinned. The pinned base image gets no security fixes until its digest is updated.
+- Both images install fully hashed locks, wheels only; a local install from `requirements.txt` pins direct dependencies only. The pinned base image gets no security fixes until its digest is updated.
+- The [deployed application container](#deployment) cannot run code with either provider: every `ALLOW` that would run code fails closed. It has no Docker daemon access (`SANDBOX_PROVIDER=docker`), and no `gcloud`, which the Cloud Run provider runs for every identity token (`SANDBOX_PROVIDER=cloudrun` reports the provider unavailable even with a valid `CLOUDRUN_SANDBOX_URL`). Cloud Run is not deployed either.
 - Containers share the host kernel.
 
 See [Sandbox hardening](docs/sandbox_hardening.md).

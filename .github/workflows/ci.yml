@@ -142,7 +142,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -174,10 +174,15 @@ jobs:
         run: bash ci/check_lock.sh "$RUNNER_TEMP/boot/bin/uv"
       - name: Audit the locked packages
         run: |
-          for target in requirements tools bootstrap; do
+          for target in requirements tools bootstrap runtime sandbox; do
             ignores=$(.venv/bin/python ci/audit_ignores.py "$target")
             read -ra flags <<<"$ignores"
-            .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "ci/$target.lock"
+            lock="ci/$target.lock"
+            case "$target" in
+              runtime) lock=requirements-runtime.lock ;;
+              sandbox) lock=sandbox/requirements.lock ;;
+            esac
+            .venv/bin/pip-audit --strict --require-hashes --disable-pip "${flags[@]}" -r "$lock"
           done
       - name: List the packages in the sandbox image
         run: |
@@ -202,6 +207,29 @@ jobs:
           ignores=$(.venv/bin/python ci/audit_ignores.py image)
           read -ra flags <<<"$ignores"
           .venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/image.txt"
+      - name: List the packages in the application image
+        run: |
+          docker build -t agentguard-app:audit .
+          docker run --rm --name agentguard-audit-app-freeze --network none --entrypoint python3 agentguard-app:audit \
+            -m pip freeze --all >"$RUNNER_TEMP/app-image.txt"
+      - name: Check that the application list holds the runtime pins
+        run: |
+          # As pip compares them: comments, extras and spaces dropped, names in one spelling.
+          normal() {
+            awk '{ sub(/(^|[ \t]+)#.*/, ""); gsub(/[ \t\r]/, ""); sub(/\[.*\]/, "") }
+              $0 != "" { split($0, p, "=="); name = tolower(p[1]); gsub(/[-_.]+/, "-", name); print name "==" p[2] }' "$1"
+          }
+          pins=$(normal requirements-runtime.in)
+          listed=$(normal "$RUNNER_TEMP/app-image.txt")
+          [ -n "$pins" ]
+          while read -r pin; do
+            grep -qxF -- "$pin" <<<"$listed" || { echo "missing from the application image list: $pin" >&2; exit 1; }
+          done <<<"$pins"
+      - name: Audit the application image packages
+        run: |
+          ignores=$(.venv/bin/python ci/audit_ignores.py image)
+          read -ra flags <<<"$ignores"
+          .venv/bin/pip-audit --strict --no-deps --disable-pip "${flags[@]}" -r "$RUNNER_TEMP/app-image.txt"
 
   # The one check to require before merging. It must run even when a job above fails,
   # because a skipped required check counts as passed.
