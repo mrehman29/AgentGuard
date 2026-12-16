@@ -263,9 +263,9 @@ _OUTPUT_RULES = (
         "xss payload",
         OwaspTag.LLM05,
         (
-            _sig(r"<\s*script\b", "<script"),
+            _sig(r"<\s*script\b", "<"),
             _sig(r"\bon(?:error|load|click|mouseover)\s*=", "on"),
-            _sig(r"\bjavascript\s*:", "javascript:"),
+            _sig(r"\bjavascript\s*:", "javascript"),
         ),
     ),
     (
@@ -287,7 +287,8 @@ _OUTPUT_RULES = (
             _sig(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", "private key"),
             _sig(
                 r"\b(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|GEMINI_API_KEY|OPENAI_API_KEY|"
-                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*(?!\[REDACTED:)(?!\s*$)\S+",
+                # A redaction placeholder, quoted or not, is not an exposure.
+                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*(?!['\"]?\[REDACTED:)(?!\s*$)\S+",
                 "=",
             ),
             _sig(r"\broot:[x*]:0:0:", "root:"),

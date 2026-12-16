@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from core.config import ConfigError, Settings, get_settings_without_secrets
-from core.redaction import redact_secrets
+from core.redaction import redact_secrets, redact_value
 from core.schemas import (
     AuditDetail,
     GuardEvaluation,
@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 
 MAX_REASON_CHARS = 500
 MAX_INPUT_CHARS = 131_072
+# The most text of a stored input that redaction reads, across all its strings. An
+# input over it (a rejected oversized argument) is cut first, so it cannot drive
+# unbounded redaction work. At least MAX_INPUT_CHARS: the stored copy is cut there anyway.
+REDACT_BOUND_CHARS = 2 * MAX_INPUT_CHARS
 
 
 @dataclass
@@ -76,6 +80,53 @@ def _redact_audit_enabled() -> bool:
         return True
 
 
+def _bounded(value: Any, budget: list[int], cut: list[bool]) -> Any:
+    """A copy of the value whose strings, keys included, total at most budget[0]
+    characters, in serialization order. A string is cut at its last whitespace
+    before the limit, so a token is not kept as a fragment; with no whitespace in the
+    second half of what fits, at the limit. Such a fragment lies past MAX_INPUT_CHARS
+    of the stored text unless redaction shortened the text before it by more than
+    REDACT_BOUND_CHARS - MAX_INPUT_CHARS characters.
+    """
+    if isinstance(value, str):
+        if len(value) <= budget[0]:
+            budget[0] -= len(value)
+            return value
+        head = value[: budget[0]]
+        end = max(head.rfind(char) for char in " \t\r\n")
+        kept = head[:end] if end >= len(head) // 2 else head
+        budget[0] = 0
+        cut[0] = True
+        return kept
+    if isinstance(value, dict):
+        return {_bounded(k, budget, cut): _bounded(v, budget, cut) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bounded(item, budget, cut) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_bounded(item, budget, cut) for item in value)
+    return value
+
+
+def _redacted_text(tool_name: Any, args: Any, raw: str | None) -> tuple[str, bool]:
+    """The stored form of the input: its values bounded and redacted before they are
+    serialized, as JSON escaping hides quotes and line breaks from the patterns.
+    Returns the text and whether the bound cut it.
+    """
+    budget, cut = [REDACT_BOUND_CHARS], [False]
+    name = redact_value(_bounded(tool_name, budget, cut))
+    if raw is not None:
+        text = json.dumps(
+            {
+                "tool_name": name if isinstance(name, str) else None,
+                "raw": redact_value(_bounded(raw, budget, cut)),
+            },
+            ensure_ascii=False,
+        )
+    else:
+        text = classifier_payload(name, redact_value(_bounded(args, budget, cut)))
+    return text, cut[0]
+
+
 def trace(
     request_id: str,
     tool_name: Any,
@@ -102,9 +153,18 @@ def trace(
     kept = None
     truncated = False
     if store_input_enabled() if store_input is None else store_input:
-        stored = redact_secrets(text).text if _redact_audit_enabled() else text
-        truncated = len(stored) > MAX_INPUT_CHARS
-        kept = stored[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
+        stored: str | None = text
+        bound_cut = False
+        if _redact_audit_enabled():
+            try:
+                stored, bound_cut = _redacted_text(tool_name, args, raw)
+            except Exception as exc:
+                # Fail closed: keep the digest, store no text.
+                logger.warning("the screened input could not be redacted: %s", type(exc).__name__)
+                stored = None
+        if stored is not None:
+            truncated = bound_cut or len(stored) > MAX_INPUT_CHARS
+            kept = stored[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
     return DecisionTrace(request_id, digest, kept, truncated)
 
 
