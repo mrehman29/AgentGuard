@@ -62,7 +62,7 @@ def test_redact_secrets_all_pattern_families_and_benign_text():
     assert empty_res.count == 0
     assert empty_res.text == ""
 
-    surrogate_res = redact_secrets("bad\\ud800 " + "AIza" + "Z" * 35)
+    surrogate_res = redact_secrets("bad\ud800 " + "AIza" + "Z" * 35)
     assert surrogate_res.count == 1
     assert "[REDACTED:google_api_key]" in surrogate_res.text
 
