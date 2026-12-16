@@ -23,6 +23,7 @@ read the hash. The request id is made by the server; a caller's value is never r
 import hashlib
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -47,6 +48,9 @@ MAX_INPUT_CHARS = 131_072
 # input over it (a rejected oversized argument) is cut first, so it cannot drive
 # unbounded redaction work. At least MAX_INPUT_CHARS: the stored copy is cut there anyway.
 REDACT_BOUND_CHARS = 2 * MAX_INPUT_CHARS
+# A whole END line: a string cut inside a private key, or inside its END line, keeps
+# none of the key.
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]*KEY-----")
 
 
 @dataclass
@@ -82,19 +86,23 @@ def _redact_audit_enabled() -> bool:
 
 def _bounded(value: Any, budget: list[int], cut: list[bool]) -> Any:
     """A copy of the value whose strings, keys included, total at most budget[0]
-    characters, in serialization order. A string is cut at its last whitespace
-    before the limit, so a token is not kept as a fragment; with no whitespace in the
-    second half of what fits, at the limit. Such a fragment lies past MAX_INPUT_CHARS
-    of the stored text unless redaction shortened the text before it by more than
-    REDACT_BOUND_CHARS - MAX_INPUT_CHARS characters.
+    characters, in serialization order. A string over the limit keeps only what
+    precedes the last whitespace before it, and none of a private key whose whole
+    END line is not kept: the unfinished token at the cut is dropped, not kept as a
+    fragment, since redaction may not recognise a fragment, and redacting the text
+    before it can shorten it and pull a fragment kept past MAX_INPUT_CHARS into the
+    stored copy. No recognised secret value but a private key holds whitespace,
+    so each one kept is whole, and redacted as it would be uncut.
     """
     if isinstance(value, str):
         if len(value) <= budget[0]:
             budget[0] -= len(value)
             return value
         head = value[: budget[0]]
-        end = max(head.rfind(char) for char in " \t\r\n")
-        kept = head[:end] if end >= len(head) // 2 else head
+        kept = head[: max(head.rfind(char) for char in " \t\r\n") + 1]
+        begin = kept.rfind("-----BEGIN ")
+        if begin >= 0 and _PEM_END.search(kept, begin) is None:
+            kept = kept[:begin]
         budget[0] = 0
         cut[0] = True
         return kept

@@ -750,8 +750,15 @@ const handlers = {
       label: 'Agent reply',
       text: event.text,
     });
+    // Full output screening: the reply was classified and is shown, so the verdict
+    // card finishes here (no reply step_finished follows). A FLAG that is not set to
+    // withhold the reply keeps the text and says why, as showSandbox does.
+    const outputGuard = event.output_guard;
+    if (outputGuard) showGuard(outputGuard, null, false, null);
     setChip('sandbox', 'skipped');
-    showNoExecution('not run', TEXT.noTool);
+    const verdict = outputVerdict(outputGuard, false);
+    showNoExecution(verdict ? `not run · ${verdict.headline}` : 'not run', TEXT.noTool);
+    $('card-3').classList.toggle('alert', Boolean(verdict));
   },
 
   budget_alert(event) {
