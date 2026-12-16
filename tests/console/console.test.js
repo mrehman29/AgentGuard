@@ -833,6 +833,48 @@ test('a withheld agent reply says why on the execution card', async () => {
   assert.equal(shown.stdout, `Withheld by output screening: ${reason}`);
 });
 
+/* Full mode, a reply that is shown: the reply screen reserves (CHECKING), then
+   agent_reply carries the verdict and run_finished follows, with no reply step_finished. */
+async function shownReply(outputGuard) {
+  const app = load(signedIn(viewer('client')));
+  await settle();
+  app.run('state.run = { loop: false, totalSteps: 1, provider: "docker", ended: false };');
+  app.run(`handlers.budget_reserved(${JSON.stringify({ index: 1, budget })});`);
+  const checking = app.byId('c2-word').textContent;
+  app.run(`handlers.agent_reply(${JSON.stringify({ text: 'the reply', output_guard: outputGuard })});`);
+  app.run(`handlers.run_finished(${JSON.stringify({ budget })});`);
+  const text = (id) => app.byId(id).textContent;
+  return {
+    checking,
+    verdict: text('c2-word'),
+    tag: text('c2-tag'),
+    reason: text('c2-reason'),
+    chip: app.byId('chip-sandbox').dataset.state,
+    provider: text('c3-provider'),
+    reply: text('c1-code'),
+  };
+}
+
+test('a reply screened ALLOW in full mode finishes the verdict card', async () => {
+  const shown = await shownReply(allowed);
+  assert.equal(shown.checking, 'CHECKING');
+  assert.equal(shown.verdict, 'ALLOW');
+  assert.equal(shown.tag, 'SAFE: Compliant Action');
+  assert.equal(shown.chip, 'skipped');
+  assert.equal(shown.provider, 'not run');
+});
+
+test('a flagged reply that is not withheld stays shown with its warning and reason', async () => {
+  const shown = await shownReply(screened('FLAG', 'Odd reply.'));
+  assert.equal(shown.verdict, 'FLAG');
+  assert.equal(shown.tag, 'LLM05: Improper Output Handling');
+  assert.equal(shown.reason, 'Odd reply.');
+  assert.equal(shown.chip, 'skipped');
+  assert.equal(shown.provider,
+    'not run · OUTPUT FLAGGED: LLM05: Improper Output Handling · Odd reply.');
+  assert.equal(shown.reply, 'the reply');
+});
+
 test('sign-out: success gives the plain sign-in, failure stays signed in', async () => {
   const routes = signedIn(viewer('client'), { 'POST /api/auth/logout': reply(503, {}) });
   const app = load(routes);

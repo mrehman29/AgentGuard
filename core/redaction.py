@@ -4,11 +4,15 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import logging
 import re
-from typing import Any
+from typing import Any, Protocol
 
-# Each entry: (kind, compiled_pattern, replacement_builder)
+# Each entry: (kind, pattern (a compiled regex or a _RunScan), replacement_builder)
 # Ordered from most specific to most general to avoid partial/overlapping matches.
-_PatternEntry = tuple[str, re.Pattern[str], Callable[[re.Match[str]], str]]
+_PatternEntry = tuple[str, "_Substituter", Callable[[re.Match[str]], str]]
+
+
+class _Substituter(Protocol):
+    def subn(self, repl: Callable[[re.Match[str]], str], string: str) -> tuple[str, int]: ...
 
 
 def _replace_whole(kind: str) -> Callable[[re.Match[str]], str]:
@@ -41,9 +45,72 @@ def _replace_middle(kind: str) -> Callable[[re.Match[str]], str]:
 _END_DASHED = r"(?![A-Za-z0-9_-])"
 _END_SLACK = r"(?![0-9A-Za-z-])"
 _END_FIXED = r"(?!\w)"
-# Credential-URL schemes. A password stops before another such URL starts, so a run of
-# "scheme://user:" segments with no "@" is scanned once, not once per segment.
 _URL_SCHEMES = r"(?:https?|postgres(?:ql)?|mysql|mongodb|redis|amqp)://"
+
+
+class _RunScan:
+    """A pattern whose starts share one run: every start inside the run, from a
+    failed start to where the run ends, fails the same way. ``full`` is tried at
+    each match of ``start``; when it fails, ``skip(text, i)`` gives where the next
+    start may succeed, past the run, so the run is scanned once, not once per start
+    (repeated prefixes with no completion stay linear). The match itself is the
+    plain pattern: nothing it covers is left out.
+    """
+
+    def __init__(self, start: str, full: str, skip: Callable[[str, int], int]) -> None:
+        self._start = re.compile(start)
+        self._full = re.compile(full)
+        self._skip = skip
+
+    def subn(self, repl: Callable[[re.Match[str]], str], string: str) -> tuple[str, int]:
+        parts: list[str] = []
+        kept = pos = count = 0
+        while (start := self._start.search(string, pos)) is not None:
+            i = start.start()
+            match = self._full.match(string, i)
+            if match is None:
+                pos = max(self._skip(string, i), i + 1)
+                continue
+            parts += (string[kept:i], repl(match))
+            kept = pos = match.end()
+            count += 1
+        if not count:
+            return string, 0
+        parts.append(string[kept:])
+        return "".join(parts), count
+
+
+# Credential URLs: user, password and host may not hold whitespace or "@" (the
+# password may hold "/", ":" and other schemes), so every start before the first
+# whitespace or "@" ends its password there. If no "@" and host follow, none of
+# those starts matches. A start whose user part fails (a "/" or "@" before ":") is
+# retried from the next scheme: a user part never crosses one.
+_URL_USER = re.compile(_URL_SCHEMES + r"[^:\s/@]++:")
+_URL_PASSWORD_END = re.compile(r"[^@\s]+")
+
+
+def _run_end(run: re.Pattern[str], text: str, i: int) -> int:
+    match = run.match(text, i)
+    return match.end() if match else i
+
+
+def _url_skip(text: str, i: int) -> int:
+    user = _URL_USER.match(text, i)
+    if user is None:
+        return i + 1
+    end = _run_end(_URL_PASSWORD_END, text, user.end())
+    return end if end > user.end() else i + 1
+
+
+# JWT: the first segment is a run over the token alphabet, which "." ends. Every
+# start inside it ends its first segment where the run ends, and what follows is the
+# same for each, so a failed start fails for all of them.
+_JWT_RUN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _jwt_skip(text: str, i: int) -> int:
+    return _run_end(_JWT_RUN, text, i)
+
 
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
@@ -106,19 +173,16 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     ),
     (
         "jwt",
-        re.compile(
-            # Starts only where a segment run starts: inside a run ("-eyJ") a start
-            # would rescan the run up to a missing ".".
-            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-            + _END_DASHED
+        _RunScan(
+            r"\beyJ",
+            r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}" + _END_DASHED,
+            _jwt_skip,
         ),
         _replace_whole("jwt"),
     ),
     (
         "url_credentials",
-        re.compile(
-            _URL_SCHEMES + r"[^:\s/@]++:(?:(?!" + _URL_SCHEMES + r")[^@\s])++@\S+"
-        ),
+        _RunScan(_URL_SCHEMES, _URL_SCHEMES + r"[^:\s/@]++:[^@\s]++@\S+", _url_skip),
         _replace_whole("url_credentials"),
     ),
     (
