@@ -15,6 +15,8 @@ from pydantic import ValidationError
 
 from core import audit, budget_store, guard_core
 from core.audit import DecisionTrace
+from core.config import aget_settings, get_settings_without_secrets
+from core.redaction import redact_secrets, redact_value
 from core.schemas import (
     EXECUTABLE_TOOL,
     MAX_OUTPUT_CHARS,
@@ -214,6 +216,71 @@ async def execute_guarded(
                 timed_out=False,
             )
 
+    output_guard: GuardEvaluation | None = None
+    redacted_tool_args = tool_args
+    try:
+        redact_enabled = get_settings_without_secrets().output_redact_secrets
+    except Exception:
+        redact_enabled = True
+    if redact_enabled:
+        try:
+            redacted_tool_args = redact_value(tool_args)
+        except Exception:
+            redacted_tool_args = {}
+
+    if result is not None:
+        try:
+            settings = await aget_settings()
+            if settings.output_redact_secrets:
+                out_red = redact_secrets(result.stdout)
+                err_red = redact_secrets(result.stderr)
+                out_truncated = len(out_red.text) > MAX_OUTPUT_CHARS
+                err_truncated = len(err_red.text) > MAX_OUTPUT_CHARS
+                result = result.model_copy(
+                    update={
+                        "stdout": out_red.text[:MAX_OUTPUT_CHARS],
+                        "stderr": err_red.text[:MAX_OUTPUT_CHARS],
+                        "truncated": result.truncated or out_truncated or err_truncated,
+                        "secrets_redacted": out_red.count + err_red.count,
+                    }
+                )
+                redacted_tool_args = redact_value(tool_args)
+            else:
+                redacted_tool_args = tool_args
+
+            if settings.output_screening_mode != "off" and (result.stdout or result.stderr):
+                output_trace = audit.trace(
+                    audit.new_request_id(),
+                    "sandbox_output",
+                    {"stdout": result.stdout, "stderr": result.stderr},
+                )
+                combined_text = "\n".join(
+                    part for part in (result.stdout, result.stderr) if part
+                )
+                output_guard = await guard_core.evaluate_output(
+                    combined_text,
+                    session_id,
+                    source=source,
+                    label="output screen",
+                    on_event=on_event,
+                    record=True,
+                    trace=output_trace,
+                )
+                if output_guard.decision is Decision.BLOCK or (
+                    output_guard.decision is Decision.FLAG and settings.output_block_on_flag
+                ):
+                    result = result.model_copy(
+                        update={"stdout": "", "stderr": "", "truncated": False}
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("output screening failed")
+            result = result.model_copy(
+                update={"stdout": "", "stderr": "", "truncated": False}
+            )
+            output_guard = error_block("Guard error: output screening failed.")
+
     try:
         budget = await budget_store.get_tracker().acheck_budget(session_id)
     except Exception:
@@ -223,8 +290,9 @@ async def execute_guarded(
     return PipelineStepResult(
         intent=intent,
         tool_name=tool_name,
-        tool_args=tool_args,
+        tool_args=redacted_tool_args,
         guard=guard,
+        output_guard=output_guard,
         sandbox=result,
         budget=budget,
     )
