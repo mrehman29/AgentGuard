@@ -95,6 +95,7 @@ class ExecuteResponse(BaseModel):
     exit_code: int
     duration_ms: int = Field(ge=0)
     timed_out: bool
+    secrets_redacted: int = Field(default=0, ge=0)
 
 
 class _Capture:

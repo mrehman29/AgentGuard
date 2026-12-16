@@ -180,6 +180,7 @@ class SandboxResult(Frozen):
     exit_code: int
     duration_ms: int = Field(ge=0)
     timed_out: bool
+    secrets_redacted: int = Field(default=0, ge=0)
 
 
 class PipelineStepResult(Frozen):
@@ -187,6 +188,7 @@ class PipelineStepResult(Frozen):
     tool_name: str
     tool_args: dict[str, Any]
     guard: GuardEvaluation
+    output_guard: GuardEvaluation | None = None
     sandbox: SandboxResult | None = None
     budget: BudgetStatus
 
@@ -287,6 +289,7 @@ class RunEvent(Frozen):
     result: PipelineStepResult | None = None
     text: str | None = None
     message: str | None = None
+    output_guard: GuardEvaluation | None = None
 
     @model_validator(mode="after")
     def _required_fields(self) -> "RunEvent":
