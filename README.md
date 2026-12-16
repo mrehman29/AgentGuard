@@ -231,6 +231,9 @@ Settings come from `.env` in the project root; real environment variables overri
 | `BUDGET_ALERT_THRESHOLD_PCT` | `80` | Alert when a cap is this % used (spent and reserved): 0 to 99, `0` off. |
 | `LEDGER_RETENTION_DAYS` | `0` | Age at which `core.storage prune` summarises old rows. `0`: off. |
 | `AUDIT_STORE_INPUT` | `0` | Store full screened input in the audit ledger (`1`) or SHA-256 hash only (`0`). |
+| `OUTPUT_SCREENING_MODE` | `regex` | Output screening mode: `off`, `regex` (deterministic rules, zero model cost), or `full` (regex + metered OWASP classifier). See [Output screening](docs/output_screening.md). |
+| `OUTPUT_REDACT_SECRETS` | `1` | Redact recognised secret patterns from outputs, `tool_args`, classifier verdict reasons and audit records (`1` on, `0` off); the count is returned as `SandboxResult.secrets_redacted`. Logs are scrubbed whatever this is set to. |
+| `OUTPUT_BLOCK_ON_FLAG` | `0` | Withhold output on `FLAG` as well as `BLOCK` (`1`), or return redacted output with `output_guard.decision == "FLAG"` (`0`). |
 | `AUTH_MODE` | `required` | `required`, or `disabled` for direct loopback requests without keys. Used exactly as written; anything else, an empty value included, is an error. |
 | `AUTH_DB_PATH` | `data/auth.db` | Hashed keys and console sessions. Must differ from the ledger, also by a link, and neither may be the other's `-wal`, `-shm`, `-journal`, `.lock` or `.prune.lock` file. |
 | `CONSOLE_SESSION_HOURS` | `12` | How long a console sign-in lasts: 0.1 to 720. |
@@ -420,9 +423,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3283 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3323 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3210 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3250 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
@@ -633,6 +636,7 @@ The storage management CLI (`python -m core.storage`) handles migrations, backup
 For retention policy and server database scale analysis, see:
 - [Backup and Restore Guide](docs/backup_and_restore.md)
 - [Server Database Architecture Decision](docs/server_database_decision.md)
+- [Output Screening and Secret Redaction](docs/output_screening.md)
 
 ## Live measurements
 

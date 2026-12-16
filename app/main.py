@@ -47,6 +47,7 @@ from core.model_settings import (
     validate_profile,
 )
 from core.providers import ModelError, aclose_clients, get_provider
+from core.redaction import install_log_redaction
 from core.schemas import (
     BudgetStatus, LedgerEntry, LedgerView, Outcome, OwaspTag, RunEvent, Source, Stage,
     error_block,
@@ -112,6 +113,8 @@ def _public_event(event: RunEvent, principal: auth.Principal) -> RunEvent | None
         changes["budget"] = auth.public_budget(event.budget, principal)
     if event.result is not None:
         changes["result"] = auth.public_result(event.result, principal)
+    if event.output_guard is not None:
+        changes["output_guard"] = auth.public_guard(event.output_guard, principal)
     return event.model_copy(update=changes) if changes else event
 
 
@@ -209,6 +212,14 @@ _mcp_app = mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    install_log_redaction(
+        [
+            logging.getLogger(),
+            logging.getLogger("uvicorn"),
+            logging.getLogger("uvicorn.access"),
+            logging.getLogger("uvicorn.error"),
+        ]
+    )
     # A bad setting stops the server here, with its name. Keys are fetched ahead of use.
     await asyncio.to_thread(secrets.check_secret_permissions_at_startup)
     settings = await aget_settings()

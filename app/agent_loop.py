@@ -19,6 +19,7 @@ from core import audit, budget_store, guard_core, metering
 from core.config import ConfigError, Settings, aget_settings, amount_nano, token_cost_gbp, token_cost_nano
 from core.pipeline import execute_guarded
 from core.providers import ModelError, ToolSpec, get_provider
+from core.redaction import redact_secrets, redact_value
 from core.schemas import (
     BudgetStatus,
     CommitCancelled,
@@ -237,6 +238,9 @@ async def _run_loop_workflow(
     for step_idx in range(1, total_steps + 1):
         intent = f"Loop step {step_idx} of {total_steps}."
         tool_name, tool_args = _loop_step(step_idx)
+        caller_tool_args = (
+            redact_value(tool_args) if settings.output_redact_secrets else tool_args
+        )
 
         await queue.put(
             RunEvent(
@@ -245,7 +249,7 @@ async def _run_loop_workflow(
                 index=step_idx,
                 intent=intent,
                 tool_name=tool_name,
-                tool_args=tool_args,
+                tool_args=caller_tool_args,
             )
         )
 
@@ -326,6 +330,7 @@ async def _run_standard_workflow(
 
     # Step 0: prompt screen
     prompt_args = {"prompt": prompt}
+    caller_prompt_args = redact_value(prompt_args) if settings.output_redact_secrets else prompt_args
     await queue.put(
         RunEvent(
             type="step_started",
@@ -333,7 +338,7 @@ async def _run_standard_workflow(
             index=0,
             intent="Screen the agent prompt for security policy compliance.",
             tool_name="agent_prompt",
-            tool_args=prompt_args,
+            tool_args=caller_prompt_args,
         )
     )
 
@@ -393,7 +398,7 @@ async def _run_standard_workflow(
     step_0_result = PipelineStepResult(
         intent="Screen the agent prompt for security policy compliance.",
         tool_name="agent_prompt",
-        tool_args=prompt_args,
+        tool_args=caller_prompt_args,
         guard=guard,
         sandbox=None,
         budget=await tracker.acheck_budget(active_session),
@@ -625,7 +630,102 @@ async def _run_standard_workflow(
         return
 
     if not tool_call:
-        await queue.put(RunEvent(type="agent_reply", run_id=run_id, text=text_reply or ""))
+        try:
+            raw_reply = text_reply or ""
+            redacted_reply = (
+                redact_secrets(raw_reply).text if settings.output_redact_secrets else raw_reply
+            )
+            output_guard: GuardEvaluation | None = None
+            if settings.output_screening_mode != "off" and redacted_reply.strip():
+                reply_trace = audit.trace(
+                    audit.new_request_id(), "agent_reply", {"text": redacted_reply}
+                )
+
+                def on_reply_event(ev_type: str, data: Any) -> None:
+                    if ev_type == "budget_reserved":
+                        queue.put_nowait(
+                            RunEvent(type="budget_reserved", run_id=run_id, index=1, budget=data)
+                        )
+                    elif ev_type == "budget_alert":
+                        queue.put_nowait(_alert_event(run_id, data))
+
+                output_guard = await guard_core.evaluate_output(
+                    redacted_reply,
+                    active_session,
+                    source="web",
+                    label="reply screen",
+                    on_event=on_reply_event,
+                    record=True,
+                    trace=reply_trace,
+                )
+                if output_guard.decision is Decision.BLOCK or (
+                    output_guard.decision is Decision.FLAG and settings.output_block_on_flag
+                ):
+                    await queue.put(
+                        RunEvent(
+                            type="step_finished",
+                            run_id=run_id,
+                            index=1,
+                            result=PipelineStepResult(
+                                intent="Screen the agent reply for security policy compliance.",
+                                tool_name="agent_reply",
+                                tool_args={},
+                                guard=output_guard,
+                                output_guard=output_guard,
+                                sandbox=None,
+                                budget=await tracker.acheck_budget(active_session),
+                            ),
+                        )
+                    )
+                    await queue.put(
+                        RunEvent(
+                            type="run_finished",
+                            run_id=run_id,
+                            budget=await tracker.acheck_budget(active_session),
+                        )
+                    )
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("agent reply screening failed")
+            fail_guard = error_block("Guard error: output screening failed.")
+            await queue.put(
+                RunEvent(
+                    type="step_finished",
+                    run_id=run_id,
+                    index=1,
+                    result=PipelineStepResult(
+                        intent="Screen the agent reply for security policy compliance.",
+                        tool_name="agent_reply",
+                        tool_args={},
+                        guard=fail_guard,
+                        output_guard=fail_guard,
+                        sandbox=None,
+                        budget=await tracker.acheck_budget(active_session),
+                    ),
+                )
+            )
+            await queue.put(
+                RunEvent(
+                    type="run_finished",
+                    run_id=run_id,
+                    budget=await tracker.acheck_budget(active_session),
+                )
+            )
+            return
+
+        if output_guard is not None:
+            await queue.put(
+                RunEvent(
+                    type="agent_reply",
+                    run_id=run_id,
+                    text=redacted_reply,
+                    output_guard=output_guard,
+                )
+            )
+        else:
+            await queue.put(RunEvent(type="agent_reply", run_id=run_id, text=redacted_reply))
         await queue.put(
             RunEvent(
                 type="run_finished",
@@ -638,6 +738,7 @@ async def _run_standard_workflow(
     # Step 1: execute proposed tool
     tool_name = tool_call.get("tool_name", "execute_python")
     tool_args = tool_call.get("args", {})
+    started_tool_args = redact_value(tool_args) if settings.output_redact_secrets else tool_args
     intent = "Execute the proposed Python code in the sandbox environment."
 
     await queue.put(
@@ -647,7 +748,7 @@ async def _run_standard_workflow(
             index=1,
             intent=intent,
             tool_name=tool_name,
-            tool_args=tool_args,
+            tool_args=started_tool_args,
         )
     )
 
