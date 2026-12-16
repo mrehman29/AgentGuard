@@ -62,7 +62,7 @@ def test_redact_secrets_all_pattern_families_and_benign_text():
     assert empty_res.count == 0
     assert empty_res.text == ""
 
-    surrogate_res = redact_secrets("bad\ud800 " + "AIza" + "Z" * 35)
+    surrogate_res = redact_secrets("bad\\ud800 " + "AIza" + "Z" * 35)
     assert surrogate_res.count == 1
     assert "[REDACTED:google_api_key]" in surrogate_res.text
 
@@ -345,6 +345,12 @@ def _adversarial_inputs(size: int = 200_000) -> dict[str, str]:
         "ags_ run ending in a non-ASCII letter": repeat("ags_a-", "é"),
         "slack run ending in _": repeat("xoxb-", "_"),
         "jwt starts inside a run": repeat("eyJ-"),
+        "url scheme://user: then a final @": repeat("https://x:", "@"),
+        "url scheme://user: then @ and whitespace": repeat("https://x:", "@ "),
+        "url scheme://user/ then @host": repeat("https://x/", "@h"),
+        "jwt run after a hyphen-delimited prefix": "access-" + repeat("eyJ"),
+        "jwt hyphen-delimited prefixes": repeat("access-eyJ"),
+        "jwt run, a dot, and an unfinished second segment": repeat("eyJ-", ".eyJ" + "-" * size),
     }
 
 
@@ -368,10 +374,31 @@ def test_url_credentials_still_redacted_completely():
     ]:
         res = redact_secrets(f"connect {url} now")
         assert res.text == "connect [REDACTED:url_credentials] now", url
+    # A password may hold another scheme: the whole URL is still removed, user included.
+    for url in [
+        "https://alice:prefixhttps://nested:password@host.example/path",
+        "postgres://u:p/a:s:s@db.example:5432/x",
+        "mysql://admin:redis://x:y@db/z",
+    ]:
+        assert redact_secrets(f"connect {url} now").text == (
+            "connect [REDACTED:url_credentials] now"
+        ), url
+    # A start whose user part fails does not hide the credential URL after it.
+    assert redact_secrets("https://x/https://u:pw@host").text == (
+        "https://x/[REDACTED:url_credentials]"
+    )
     # Two credential URLs in one run of text are both removed.
     two = "https://a:b@h1/x,https://c:d@h2/y"
     assert "b@h1" not in redact_secrets(two).text
     assert "d@h2" not in redact_secrets(two).text
+
+
+def test_jwt_after_a_hyphen_delimited_prefix_is_redacted():
+    jwt = "eyJ" + "a" * 12 + ".eyJ" + "b" * 12 + "." + "c" * 12
+    for prefix in ("access-", "id-", "x-y-", "eyJ- "):
+        assert redact_secrets(f"{prefix}{jwt} end").text == f"{prefix}[REDACTED:jwt] end", prefix
+    # Not at a word boundary: unchanged, as before.
+    assert redact_secrets(f"x_{jwt}").text == f"x_{jwt}"
 
 
 def _stored(tool_name: str, args: dict | None = None, raw: str | None = None) -> audit.DecisionTrace:
@@ -448,6 +475,57 @@ def test_audit_bounds_redaction_work_on_oversized_input(monkeypatch):
     tr_many = _stored("execute_python", many)
     assert sum(seen) <= audit.REDACT_BOUND_CHARS
     assert tr_many.input_truncated is True
+
+
+@pytest.mark.parametrize("separator", [":", " "])
+@pytest.mark.parametrize("branch", ["args", "raw"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "AIza" + "Z" * 35,  # fixed length (the reviewer's case)
+        "AKIA" + "Q" * 16,  # fixed length
+        "sk-" + "B" * 20,  # minimum length
+    ],
+)
+def test_audit_bound_keeps_no_fragment_when_redaction_shortens_the_text(
+    monkeypatch, target, branch, separator
+):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
+    # A long key before the bound redacts to a short placeholder: the text after it
+    # moves forward by far more than REDACT_BOUND_CHARS - MAX_INPUT_CHARS, so a
+    # fragment kept at the bound would land inside the stored copy.
+    available = audit.REDACT_BOUND_CHARS - len("execute_python")
+    if branch == "args":
+        available -= len("code")
+    lead = "sk-" + "A" * (available - 3 - len(separator) - (len(target) - 1))
+    value = lead + separator + target
+    assert len(value) == available + 1  # the bound cuts the target's last character
+    if branch == "args":
+        tr = _stored("execute_python", {"code": value})
+        original = audit.classifier_payload("execute_python", {"code": value})
+    else:
+        tr = _stored("execute_python", raw=value)
+        original = json.dumps({"tool_name": "execute_python", "raw": value}, ensure_ascii=False)
+    assert tr.input_sha256 == hashlib.sha256(original.encode("utf-8")).hexdigest()
+    assert tr.input_truncated is True
+    assert tr.input_text is not None
+    for size in range(4, len(target) + 1):
+        assert target[:size] not in tr.input_text, f"kept {target[:size]!r}"
+    assert "A" * 30 not in tr.input_text
+
+
+# 0 extra lines: the bound falls inside the END line; 100: inside the body.
+@pytest.mark.parametrize("extra_lines", [0, 100])
+def test_audit_bound_drops_a_private_key_cut_before_its_end(monkeypatch, extra_lines):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
+    body = ("MIIB" + "Q" * 60 + "\n") * (audit.REDACT_BOUND_CHARS // 65 + extra_lines)
+    pem = "-----BEGIN PRIVATE KEY-----\n" + body + "-----END PRIVATE KEY-----"
+    tr = _stored("execute_python", {"code": "key:\n" + pem})
+    assert tr.input_truncated is True
+    assert tr.input_text is not None
+    assert "MIIB" not in tr.input_text
+    assert "BEGIN PRIVATE KEY" not in tr.input_text
+    assert json.loads(tr.input_text)["args"]["code"] == "key:\n"
 
 
 def _strings_in(value):
