@@ -24,11 +24,18 @@ import hashlib
 import json
 import logging
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from core.config import Settings, get_settings_without_secrets
+from core.config import ConfigError, Settings, get_settings_without_secrets
+from core.redaction import (
+    PEM_PRIVATE_KEY,
+    PEM_PRIVATE_KEY_BEGIN,
+    redact_secrets,
+    redact_value,
+)
 from core.schemas import (
     AuditDetail,
     GuardEvaluation,
@@ -42,6 +49,10 @@ logger = logging.getLogger(__name__)
 
 MAX_REASON_CHARS = 500
 MAX_INPUT_CHARS = 131_072
+# The most text of a stored input that redaction reads, across all its strings. An
+# input over it (a rejected oversized argument) is cut first, so it cannot drive
+# unbounded redaction work. At least MAX_INPUT_CHARS: the stored copy is cut there anyway.
+REDACT_BOUND_CHARS = 2 * MAX_INPUT_CHARS
 
 
 @dataclass
@@ -65,6 +76,66 @@ def classifier_payload(tool_name: str, args: dict) -> str:
 def store_input_enabled() -> bool:
     """AUDIT_STORE_INPUT. Lets ConfigError propagate."""
     return get_settings_without_secrets().audit_store_input
+
+
+def _redact_audit_enabled() -> bool:
+    """OUTPUT_REDACT_SECRETS for audit records; fails closed to True on ConfigError."""
+    try:
+        return get_settings_without_secrets().output_redact_secrets
+    except ConfigError:
+        return True
+
+
+def _bounded(value: Any, budget: list[int], cut: list[bool]) -> Any:
+    """A copy of the value whose strings, keys included, total at most budget[0]
+    characters, in serialization order. A string over the limit keeps only what
+    precedes the last whitespace before it, and none of a private key the redactor
+    would not recognise whole (by its own grammar: an END line of another kind, such
+    as END PUBLIC KEY, does not end it). The unfinished token at the cut is dropped,
+    not kept as a fragment, since redaction may not recognise a fragment, and
+    redacting the text before it can shorten it and pull a fragment kept past
+    MAX_INPUT_CHARS into the stored copy. No recognised secret value but a private
+    key holds whitespace, so each one kept is whole, and redacted as it would be uncut.
+    """
+    if isinstance(value, str):
+        if len(value) <= budget[0]:
+            budget[0] -= len(value)
+            return value
+        head = value[: budget[0]]
+        kept = head[: max(head.rfind(char) for char in " \t\r\n") + 1]
+        last = deque(PEM_PRIVATE_KEY_BEGIN.finditer(kept), maxlen=1)
+        if last and PEM_PRIVATE_KEY.match(kept, last[0].start()) is None:
+            kept = kept[: last[0].start()]
+        budget[0] = 0
+        cut[0] = True
+        return kept
+    if isinstance(value, dict):
+        return {_bounded(k, budget, cut): _bounded(v, budget, cut) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bounded(item, budget, cut) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_bounded(item, budget, cut) for item in value)
+    return value
+
+
+def _redacted_text(tool_name: Any, args: Any, raw: str | None) -> tuple[str, bool]:
+    """The stored form of the input: its values bounded and redacted before they are
+    serialized, as JSON escaping hides quotes and line breaks from the patterns.
+    Returns the text and whether the bound cut it.
+    """
+    budget, cut = [REDACT_BOUND_CHARS], [False]
+    name = redact_value(_bounded(tool_name, budget, cut))
+    if raw is not None:
+        text = json.dumps(
+            {
+                "tool_name": name if isinstance(name, str) else None,
+                "raw": redact_value(_bounded(raw, budget, cut)),
+            },
+            ensure_ascii=False,
+        )
+    else:
+        text = classifier_payload(name, redact_value(_bounded(args, budget, cut)))
+    return text, cut[0]
 
 
 def trace(
@@ -93,8 +164,18 @@ def trace(
     kept = None
     truncated = False
     if store_input_enabled() if store_input is None else store_input:
-        truncated = len(text) > MAX_INPUT_CHARS
-        kept = text[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
+        stored: str | None = text
+        bound_cut = False
+        if _redact_audit_enabled():
+            try:
+                stored, bound_cut = _redacted_text(tool_name, args, raw)
+            except Exception as exc:
+                # Fail closed: keep the digest, store no text.
+                logger.warning("the screened input could not be redacted: %s", type(exc).__name__)
+                stored = None
+        if stored is not None:
+            truncated = bound_cut or len(stored) > MAX_INPUT_CHARS
+            kept = stored[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
     return DecisionTrace(request_id, digest, kept, truncated)
 
 
@@ -113,6 +194,7 @@ def _detail(request_id: str, tr: DecisionTrace | None) -> dict[str, Any]:
 def decision_entry(
     tr: DecisionTrace, guard: GuardEvaluation, *, session_id: str, source: Source, label: str
 ) -> LedgerEntry:
+    reason = redact_secrets(guard.reason).text if _redact_audit_enabled() else guard.reason
     return LedgerEntry(
         time=datetime.now(UTC),
         source=source,
@@ -126,7 +208,7 @@ def decision_entry(
             stage=guard.stage,
             risk_score=guard.risk_score,
             owasp_tag=guard.owasp_tag,
-            reason=guard.reason[:MAX_REASON_CHARS],
+            reason=reason[:MAX_REASON_CHARS],
         ),
     )
 
@@ -148,6 +230,10 @@ def plain_entry(
     the model, if one was called, and a reason, if one is given (never a secret);
     the rest of the audit fields stay null.
     """
+    clean_reason: str | None = None
+    if reason:
+        redacted_reason = redact_secrets(reason).text if _redact_audit_enabled() else reason
+        clean_reason = redacted_reason[:MAX_REASON_CHARS]
     return LedgerEntry(
         time=datetime.now(UTC) if now is None else datetime.fromtimestamp(now, UTC),
         source=source,
@@ -158,7 +244,7 @@ def plain_entry(
         estimated=estimated,
         audit=AuditDetail(
             request_id=request_id, model=model,
-            reason=reason[:MAX_REASON_CHARS] if reason else None,
+            reason=clean_reason,
         ),
     )
 

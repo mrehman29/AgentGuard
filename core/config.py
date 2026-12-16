@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -149,6 +150,9 @@ class Settings:
     agent_fallback: ModelSettings | None = None
     secret_cache_ttl_sec: float = secrets.DEFAULT_CACHE_TTL_SEC
     secret_permissions_mode: str = secrets.PERMISSIONS_MODES[0]
+    output_screening_mode: Literal["off", "regex", "full"] = "regex"
+    output_redact_secrets: bool = True
+    output_block_on_flag: bool = False
 
     def rates_for(self, model: ModelSettings) -> ModelRates:
         """What prices a call to model. Capture it once, before reserving."""
@@ -440,8 +444,8 @@ def _build_env_models(
             raise ConfigError(f"{name} must be a finite number above zero")
         return value
 
-    def _switch(name: str) -> bool:
-        raw = _text(name, "0")
+    def _switch(name: str, default: str = "0") -> bool:
+        raw = _text(name, default)
         if raw not in ("0", "1"):
             raise ConfigError(f"{name} must be 0 or 1")
         return raw == "1"
@@ -687,8 +691,8 @@ def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
             raise ConfigError(f"{name} must be a finite number above zero")
         return value
 
-    def _switch(name: str) -> bool:
-        raw = _text(name, "0")
+    def _switch(name: str, default: str = "0") -> bool:
+        raw = _text(name, default)
         if raw not in ("0", "1"):
             raise ConfigError(f"{name} must be 0 or 1")
         return raw == "1"
@@ -866,6 +870,11 @@ def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
     if alert_threshold_pct > 99:
         raise ConfigError("BUDGET_ALERT_THRESHOLD_PCT must be a whole number from 0 to 99")
 
+    raw_output_mode = _text("OUTPUT_SCREENING_MODE", "regex")
+    if raw_output_mode not in ("off", "regex", "full"):
+        raise ConfigError("OUTPUT_SCREENING_MODE must be off, regex, or full")
+    output_screening_mode = cast(Literal["off", "regex", "full"], raw_output_mode)
+
     return Settings(
         classifier=classifier,
         agent=agent,
@@ -917,6 +926,9 @@ def _settings(values: dict[str, str], *, read_keys: bool) -> Settings:
         agent_fallback=agent_fallback,
         secret_cache_ttl_sec=secrets.cache_ttl_sec(values),
         secret_permissions_mode=secrets.permissions_mode(values),
+        output_screening_mode=output_screening_mode,
+        output_redact_secrets=_switch("OUTPUT_REDACT_SECRETS", "1"),
+        output_block_on_flag=_switch("OUTPUT_BLOCK_ON_FLAG"),
     )
 
 

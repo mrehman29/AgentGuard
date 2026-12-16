@@ -1,0 +1,334 @@
+"""Secret redaction for outputs, audit records, and logs (zero-I/O)."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+import logging
+import re
+from typing import Any, Protocol
+
+# Each entry: (kind, pattern (a compiled regex or a _RunScan), replacement_builder)
+# Ordered from most specific to most general to avoid partial/overlapping matches.
+_PatternEntry = tuple[str, "_Substituter", Callable[[re.Match[str]], str]]
+
+
+class _Substituter(Protocol):
+    def subn(self, repl: Callable[[re.Match[str]], str], string: str) -> tuple[str, int]: ...
+
+
+def _replace_whole(kind: str) -> Callable[[re.Match[str]], str]:
+    tag = f"[REDACTED:{kind}]"
+    return lambda _m: tag
+
+
+def _replace_group2(kind: str) -> Callable[[re.Match[str]], str]:
+    tag = f"[REDACTED:{kind}]"
+    return lambda m: f"{m.group(1)}{tag}"
+
+
+def _replace_middle(kind: str) -> Callable[[re.Match[str]], str]:
+    tag = f"[REDACTED:{kind}]"
+    return lambda m: f"{m.group(1)}{tag}{m.group(3)}"
+
+
+# Token endings. A terminal \b fails after a trailing "-" (both sides non-word), so
+# a key ending in "-" either survived whole or kept its last characters.
+# _END_DASHED: for a variable-length run over an ASCII alphabet with "-": the greedy
+# run can then only end where the token ends, so nothing of it is left behind. It
+# names the alphabet, not \w: after the greedy run the next character is never in
+# the alphabet, so a start never backtracks along the run (linear time, even when a
+# non-ASCII letter follows the run).
+# _END_FIXED: for a fixed-length run (google_api_key): the key may end in "-", and
+# a "-" right after its fixed length is not part of it, as before.
+# Leading \b stays: every prefix starts with a word character.
+# Every pattern must run in linear time on adversarial input (repeated prefixes with
+# no completion): see tests/test_redaction.py::test_redaction_is_linear_on_adversarial_input.
+_END_DASHED = r"(?![A-Za-z0-9_-])"
+_END_SLACK = r"(?![0-9A-Za-z-])"
+_END_FIXED = r"(?!\w)"
+_URL_SCHEMES = r"(?:https?|postgres(?:ql)?|mysql|mongodb|redis|amqp)://"
+
+
+class _RunScan:
+    """A pattern whose starts share one run: every start inside the run, from a
+    failed start to where the run ends, fails the same way. ``full`` is tried at
+    each match of ``start``; when it fails, ``skip(text, i)`` gives where the next
+    start may succeed, past the run, so the run is scanned once, not once per start
+    (repeated prefixes with no completion stay linear). The match itself is the
+    plain pattern: nothing it covers is left out.
+    """
+
+    def __init__(self, start: str, full: str, skip: Callable[[str, int], int]) -> None:
+        self._start = re.compile(start)
+        self._full = re.compile(full)
+        self._skip = skip
+
+    def subn(self, repl: Callable[[re.Match[str]], str], string: str) -> tuple[str, int]:
+        parts: list[str] = []
+        kept = pos = count = 0
+        while (start := self._start.search(string, pos)) is not None:
+            i = start.start()
+            match = self._full.match(string, i)
+            if match is None:
+                pos = max(self._skip(string, i), i + 1)
+                continue
+            parts += (string[kept:i], repl(match))
+            kept = pos = match.end()
+            count += 1
+        if not count:
+            return string, 0
+        parts.append(string[kept:])
+        return "".join(parts), count
+
+
+# Credential URLs: user, password and host may not hold whitespace or "@" (the
+# password may hold "/", ":" and other schemes), so every start before the first
+# whitespace or "@" ends its password there. If no "@" and host follow, none of
+# those starts matches. A start whose user part fails (a "/" or "@" before ":") is
+# retried from the next scheme: a user part never crosses one.
+_URL_USER = re.compile(_URL_SCHEMES + r"[^:\s/@]++:")
+_URL_PASSWORD_END = re.compile(r"[^@\s]+")
+
+
+def _run_end(run: re.Pattern[str], text: str, i: int) -> int:
+    match = run.match(text, i)
+    return match.end() if match else i
+
+
+def _url_skip(text: str, i: int) -> int:
+    user = _URL_USER.match(text, i)
+    if user is None:
+        return i + 1
+    end = _run_end(_URL_PASSWORD_END, text, user.end())
+    return end if end > user.end() else i + 1
+
+
+# JWT: the first segment is a run over the token alphabet, which "." ends. Every
+# start inside it ends its first segment where the run ends, and what follows is the
+# same for each, so a failed start fails for all of them.
+_JWT_RUN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _jwt_skip(text: str, i: int) -> int:
+    return _run_end(_JWT_RUN, text, i)
+
+
+# A private key's BEGIN line, and the whole block. The body stops before another
+# BEGIN: repeated headers without an END are scanned once, not once per header.
+PEM_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+PEM_PRIVATE_KEY = re.compile(
+    PEM_PRIVATE_KEY_BEGIN.pattern + r"(?:(?!-----BEGIN )[\s\S])*?"
+    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+)
+
+_PATTERNS: tuple[_PatternEntry, ...] = (
+    (
+        "pem_private_key",
+        PEM_PRIVATE_KEY,
+        _replace_whole("pem_private_key"),
+    ),
+    (
+        "agentguard_token",
+        re.compile(
+            r"\bag_[0-9a-f]{12}_[A-Za-z0-9_-]{20,}" + _END_DASHED
+            + r"|\bags_[A-Za-z0-9_-]{20,}" + _END_DASHED
+        ),
+        _replace_whole("agentguard_token"),
+    ),
+    (
+        "anthropic_key",
+        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}" + _END_DASHED),
+        _replace_whole("anthropic_key"),
+    ),
+    (
+        "openai_key",
+        re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}" + _END_DASHED),
+        _replace_whole("openai_key"),
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}" + _END_FIXED),
+        _replace_whole("google_api_key"),
+    ),
+    (
+        "aws_access_key",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        _replace_whole("aws_access_key"),
+    ),
+    (
+        "github_token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        _replace_whole("github_token"),
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}" + _END_SLACK),
+        _replace_whole("slack_token"),
+    ),
+    (
+        "stripe_key",
+        re.compile(r"\b[rs]k_(?:live|test)_[0-9a-zA-Z]{24,}\b"),
+        _replace_whole("stripe_key"),
+    ),
+    (
+        "huggingface_token",
+        re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"),
+        _replace_whole("huggingface_token"),
+    ),
+    (
+        "jwt",
+        _RunScan(
+            r"\beyJ",
+            r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}" + _END_DASHED,
+            _jwt_skip,
+        ),
+        _replace_whole("jwt"),
+    ),
+    (
+        "url_credentials",
+        _RunScan(_URL_SCHEMES, _URL_SCHEMES + r"[^:\s/@]++:[^@\s]++@\S+", _url_skip),
+        _replace_whole("url_credentials"),
+    ),
+    (
+        "auth_header",
+        re.compile(
+            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)"
+            r"(?!\[REDACTED:[a-z0-9_]+\])[^\s\"']+"
+        ),
+        _replace_group2("auth_header"),
+    ),
+    (
+        "credential",
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key)"
+            r"\s*[:=]\s*['\"]?)([A-Za-z0-9_./+=-]{12,})(['\"]?)"
+        ),
+        _replace_middle("credential"),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class RedactionResult:
+    """Outcome of running secret redaction over a string."""
+
+    text: str
+    count: int
+    kinds: tuple[str, ...]
+
+
+def redact_secrets(text: str) -> RedactionResult:
+    """Replace recognised secret patterns with [REDACTED:<kind>] placeholders.
+
+    Handles empty strings and lone surrogates safely without raising.
+    """
+    if not text:
+        return RedactionResult(text=text, count=0, kinds=())
+
+    current = text
+    total = 0
+    kinds: list[str] = []
+    for kind, pattern, repl in _PATTERNS:
+        current, n = pattern.subn(repl, current)
+        if n > 0:
+            total += n
+            if kind not in kinds:
+                kinds.append(kind)
+    return RedactionResult(text=current, count=total, kinds=tuple(kinds))
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact strings inside dicts, lists, and tuples, keys included."""
+    if isinstance(value, str):
+        return redact_secrets(value).text
+    if isinstance(value, dict):
+        return {redact_value(k): redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(item) for item in value)
+    return value
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter that redacts secrets from formatted messages and tracebacks."""
+
+    _formatter = logging.Formatter()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            redacted = redact_secrets(message)
+            if redacted.count > 0:
+                self._redact_message(record, redacted.text)
+        except Exception:
+            # Never break logging if formatting fails.
+            pass
+
+        if record.exc_info and record.exc_text is None:
+            try:
+                formatted_exc = self._formatter.formatException(record.exc_info)
+                record.exc_text = redact_secrets(formatted_exc).text
+                record.exc_info = None
+            except Exception:
+                pass
+        elif record.exc_text:
+            try:
+                record.exc_text = redact_secrets(record.exc_text).text
+            except Exception:
+                pass
+
+        return True
+
+    @staticmethod
+    def _redact_message(record: logging.LogRecord, redacted_text: str) -> None:
+        """Redact the template and each string argument, keeping the arguments' shape
+        for formatters that unpack them (Uvicorn's access log unpacks five). If the
+        message still holds a secret that way (one built from non-string arguments),
+        fall back to the redacted message with no arguments.
+        """
+        msg = redact_secrets(record.msg).text if isinstance(record.msg, str) else record.msg
+        args: Any = record.args
+        if isinstance(args, tuple):
+            args = tuple(
+                redact_secrets(arg).text if isinstance(arg, str) else arg for arg in args
+            )
+        elif isinstance(args, dict):
+            args = {
+                key: redact_secrets(arg).text if isinstance(arg, str) else arg
+                for key, arg in args.items()
+            }
+        try:
+            formatted = str(msg) % args if args else str(msg)
+            if redact_secrets(formatted).count == 0:
+                record.msg, record.args = msg, args
+                return
+        except Exception:
+            pass
+        record.msg = redacted_text
+        record.args = ()
+
+
+def install_log_redaction(
+    loggers: Iterable[logging.Logger] | None = None,
+) -> SecretRedactingFilter:
+    """Attach SecretRedactingFilter to every handler on the target loggers.
+
+    Defaults to the root logger so all propagating child loggers are covered.
+    Idempotent per handler. When the root logger is among ``targets`` and has
+    no handlers (as under the default ``uvicorn app.main:app`` startup), attach
+    a fallback ``StreamHandler`` carrying ``SecretRedactingFilter`` so
+    propagating ``core.*``/``app.*`` records do not fall through to
+    ``logging.lastResort`` unfiltered.
+    """
+    flt = SecretRedactingFilter()
+    root = logging.getLogger()
+    targets = list(loggers) if loggers is not None else [root]
+    if any(target is root for target in targets) and not root.handlers:
+        fallback = logging.StreamHandler()
+        fallback.addFilter(flt)
+        root.addHandler(fallback)
+    for target in targets:
+        for handler in target.handlers:
+            if not any(isinstance(existing, SecretRedactingFilter) for existing in handler.filters):
+                handler.addFilter(flt)
+    return flt

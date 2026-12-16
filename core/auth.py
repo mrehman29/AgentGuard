@@ -651,12 +651,13 @@ def public_guard(guard: GuardEvaluation, principal: Principal) -> GuardEvaluatio
 
 
 def public_result(result: PipelineStepResult, principal: Principal) -> PipelineStepResult:
-    return result.model_copy(
-        update={
-            "guard": public_guard(result.guard, principal),
-            "budget": public_budget(result.budget, principal),
-        }
-    )
+    changes: dict[str, Any] = {
+        "guard": public_guard(result.guard, principal),
+        "budget": public_budget(result.budget, principal),
+    }
+    if result.output_guard is not None:
+        changes["output_guard"] = public_guard(result.output_guard, principal)
+    return result.model_copy(update=changes)
 
 
 def public_ledger(entries: list[LedgerEntry]) -> list[LedgerView]:

@@ -533,12 +533,31 @@ function showNoExecution(note, message) {
   $('c3-lines').textContent = '';
 }
 
-function showSandbox(sandbox) {
+/* Output screening (#36): the verdict on what the run returned, shown apart from
+   how it ran. A BLOCK always withholds the output; a FLAG withholds it only when
+   the server is set to, and then both streams come back empty. */
+function outputVerdict(outputGuard, emptyStreams) {
+  if (!outputGuard || outputGuard.decision === 'ALLOW') return null;
+  const flagged = outputGuard.decision === 'FLAG';
+  const withheld = !flagged || emptyStreams;
+  const headline = `OUTPUT ${withheld ? 'WITHHELD' : 'FLAGGED'}: ${guardHeadline(outputGuard)}`;
+  return {
+    // Output that is still shown carries its reason in the headline.
+    headline: withheld ? headline : `${headline} · ${outputGuard.reason}`,
+    withheld,
+    note: flagged
+      ? `Flagged by output screening: ${outputGuard.reason}`
+      : `Withheld by output screening: ${outputGuard.reason}`,
+  };
+}
+
+function showSandbox(sandbox, outputGuard = null) {
   showNoExecution(sandbox.provider, '');
   state.shownSandbox = sandbox;
   const failed = !ranCleanly(sandbox);
-  const stdout = trimmedOutput(sandbox.stdout);
-  const stderr = trimmedOutput(sandbox.stderr);
+  const verdict = outputVerdict(outputGuard, !sandbox.stdout && !sandbox.stderr);
+  const stdout = verdict?.withheld ? '' : trimmedOutput(sandbox.stdout);
+  const stderr = verdict?.withheld ? '' : trimmedOutput(sandbox.stderr);
 
   const card = $('card-3');
   card.classList.toggle('alert', failed);
@@ -555,6 +574,13 @@ function showSandbox(sandbox) {
     $('c3-headline').textContent = headline;
     $('c3-headline').hidden = false;
   }
+  if (verdict) {
+    // The exit status stays as it was; the output verdict is added to it.
+    const shown = $('c3-headline').hidden ? '' : `${$('c3-headline').textContent} · `;
+    $('c3-headline').textContent = `${shown}${verdict.headline}`;
+    $('c3-headline').hidden = false;
+    card.classList.toggle('alert', true);
+  }
 
   $('c3-exit').textContent = String(sandbox.exit_code);
   $('c3-duration').textContent = `${count(sandbox.duration_ms)} ms`;
@@ -564,7 +590,7 @@ function showSandbox(sandbox) {
   $('c3-stdout-box').classList.remove('placeholder');
   $('c3-stdout-box').hidden = !stdout && Boolean(stderr);
   $('c3-stdout-box').classList.toggle('placeholder', !stdout);
-  $('c3-stdout').textContent = stdout || '(no output)';
+  $('c3-stdout').textContent = stdout || (verdict?.withheld ? verdict.note : '(no output)');
   $('c3-stderr-box').hidden = !stderr;
   $('c3-stderr').textContent = stderr;
   fitOutputs();
@@ -696,7 +722,7 @@ const handlers = {
 
   step_finished(event) {
     const { result } = event;
-    const { guard, sandbox } = result;
+    const { guard, sandbox, output_guard: outputGuard } = result;
     // The prompt screen passed: the agent turn and its tool are still to come.
     const pending = event.index === 0 && guard.decision === 'ALLOW'
       && result.tool_name === 'agent_prompt';
@@ -705,7 +731,9 @@ const handlers = {
 
     showAction(result.tool_name, result.intent, result.tool_args);
     showGuard(guard, sandbox, pending, result.budget);
-    if (sandbox) showSandbox(sandbox);
+    const replyVerdict = sandbox ? null : outputVerdict(outputGuard, true);
+    if (sandbox) showSandbox(sandbox, outputGuard);
+    else if (replyVerdict) showNoExecution(`not run · ${replyVerdict.headline}`, replyVerdict.note);
     else if (pending) showNoExecution(`${state.run.provider} · waiting`, TEXT.waiting);
     else showNoExecution('not run', TEXT.notRun);
 
@@ -722,8 +750,15 @@ const handlers = {
       label: 'Agent reply',
       text: event.text,
     });
+    // Full output screening: the reply was classified and is shown, so the verdict
+    // card finishes here (no reply step_finished follows). A FLAG that is not set to
+    // withhold the reply keeps the text and says why, as showSandbox does.
+    const outputGuard = event.output_guard;
+    if (outputGuard) showGuard(outputGuard, null, false, null);
     setChip('sandbox', 'skipped');
-    showNoExecution('not run', TEXT.noTool);
+    const verdict = outputVerdict(outputGuard, false);
+    showNoExecution(verdict ? `not run · ${verdict.headline}` : 'not run', TEXT.noTool);
+    $('card-3').classList.toggle('alert', Boolean(verdict));
   },
 
   budget_alert(event) {
