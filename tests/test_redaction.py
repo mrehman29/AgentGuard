@@ -62,7 +62,7 @@ def test_redact_secrets_all_pattern_families_and_benign_text():
     assert empty_res.count == 0
     assert empty_res.text == ""
 
-    surrogate_res = redact_secrets("bad\ud800 " + "AIza" + "Z" * 35)
+    surrogate_res = redact_secrets("bad\\ud800 " + "AIza" + "Z" * 35)
     assert surrogate_res.count == 1
     assert "[REDACTED:google_api_key]" in surrogate_res.text
 
@@ -526,6 +526,54 @@ def test_audit_bound_drops_a_private_key_cut_before_its_end(monkeypatch, extra_l
     assert "MIIB" not in tr.input_text
     assert "BEGIN PRIVATE KEY" not in tr.input_text
     assert json.loads(tr.input_text)["args"]["code"] == "key:\n"
+
+
+@pytest.mark.parametrize("branch", ["args", "raw"])
+@pytest.mark.parametrize(
+    ("kind", "other_end"),
+    [
+        ("", "-----END PUBLIC KEY-----"),  # the reviewer's case
+        ("RSA ", "-----END RSA PUBLIC KEY-----"),
+        ("OPENSSH ", "-----END OPENSSH KEY-----"),
+    ],
+)
+def test_audit_bound_another_end_line_does_not_finish_a_private_key(
+    monkeypatch, branch, kind, other_end
+):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
+    # The private key's own END line lies past the bound; an END line of another kind
+    # lies inside it. Uncut, the whole block is one private key.
+    value = (
+        f"-----BEGIN {kind}PRIVATE KEY-----\nMIIB" + "Q" * 60 + f"\n{other_end}\n"
+        + ("BODY" + "R" * 60 + "\n") * 5000
+        + f"-----END {kind}PRIVATE KEY-----"
+    )
+    assert len(value) > audit.REDACT_BOUND_CHARS
+    assert redact_secrets(value).text == "[REDACTED:pem_private_key]"
+    if branch == "args":
+        tr = _stored("execute_python", {"code": value})
+        original = audit.classifier_payload("execute_python", {"code": value})
+    else:
+        tr = _stored("execute_python", raw=value)
+        original = json.dumps({"tool_name": "execute_python", "raw": value}, ensure_ascii=False)
+    assert tr.input_sha256 == hashlib.sha256(original.encode("utf-8")).hexdigest()
+    assert tr.input_truncated is True
+    assert tr.input_text is not None
+    for fragment in ("PRIVATE KEY", "MIIB", "BODY", "RRRR"):
+        assert fragment not in tr.input_text, fragment
+
+    # Control: the private key ends inside the bound; text past the bound follows it.
+    control = (
+        "-----BEGIN PRIVATE KEY-----\nMIIB" + "Q" * 60 + "\n-----END PRIVATE KEY-----\n"
+        + ("note " * (audit.REDACT_BOUND_CHARS // 5 + 100))
+    )
+    tr_control = _stored("execute_python", {"code": control})
+    assert tr_control.input_truncated is True
+    assert tr_control.input_text is not None
+    assert tr_control.input_text.startswith(
+        '{"tool_name": "execute_python", "args": {"code": "[REDACTED:pem_private_key]\\nnote '
+    )
+    assert "MIIB" not in tr_control.input_text
 
 
 def _strings_in(value):
