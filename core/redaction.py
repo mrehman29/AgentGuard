@@ -112,15 +112,18 @@ def _jwt_skip(text: str, i: int) -> int:
     return _run_end(_JWT_RUN, text, i)
 
 
+# A private key's BEGIN line, and the whole block. The body stops before another
+# BEGIN: repeated headers without an END are scanned once, not once per header.
+PEM_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+PEM_PRIVATE_KEY = re.compile(
+    PEM_PRIVATE_KEY_BEGIN.pattern + r"(?:(?!-----BEGIN )[\s\S])*?"
+    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+)
+
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "pem_private_key",
-        re.compile(
-            # The body stops before another BEGIN: repeated headers without an END
-            # are scanned once, not once per header.
-            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S])*?"
-            r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
-        ),
+        PEM_PRIVATE_KEY,
         _replace_whole("pem_private_key"),
     ),
     (
