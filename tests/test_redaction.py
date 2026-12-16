@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import logging
 import sys
 
@@ -61,7 +62,7 @@ def test_redact_secrets_all_pattern_families_and_benign_text():
     assert empty_res.count == 0
     assert empty_res.text == ""
 
-    surrogate_res = redact_secrets("bad\ud800 " + "AIza" + "Z" * 35)
+    surrogate_res = redact_secrets("bad\\ud800 " + "AIza" + "Z" * 35)
     assert surrogate_res.count == 1
     assert "[REDACTED:google_api_key]" in surrogate_res.text
 
@@ -104,19 +105,34 @@ def test_output_redact_secrets_default_and_disable(monkeypatch):
         get_settings()
 
 
-def test_audit_config_error_fail_closed_and_max_input_boundary(monkeypatch):
+def _assert_no_token_prefix(stored: str, secret: str) -> None:
+    """No fragment of the secret: not whole, not cut off at the end of the stored copy."""
+    assert secret not in stored
+    for size in range(3, len(secret)):
+        assert not stored.endswith(secret[:size]), f"kept {secret[:size]!r}"
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_audit_config_error_fail_closed_and_max_input_boundary(monkeypatch, separator):
     secret = "sk-proj-" + "m" * 24
-    # Place secret straddling MAX_INPUT_CHARS boundary
-    prefix = "a" * (audit.MAX_INPUT_CHARS - 10)
-    raw = prefix + secret + " tail"
+    # The serialized envelope before the value: the padding is counted from it, so the
+    # token starts 10 characters before the stored copy ends and straddles the cut.
+    envelope = audit.classifier_payload("sandbox_output", {"stdout": ""})
+    lead = len(envelope) - len('"}}')
+    escaped_separator = len(json.dumps(separator)) - 2
+    prefix = "a" * (audit.MAX_INPUT_CHARS - 10 - lead - escaped_separator)
+    raw = prefix + separator + secret + " tail"
+    serialized = audit.classifier_payload("sandbox_output", {"stdout": raw})
+    assert serialized.index(secret) == audit.MAX_INPUT_CHARS - 10
     tr = audit.trace(audit.new_request_id(), "sandbox_output", {"stdout": raw}, store_input=True)
 
     # input_sha256 must hash the original unredacted payload
-    expected_payload = audit.classifier_payload("sandbox_output", {"stdout": raw})
-    expected_sha = hashlib.sha256(expected_payload.encode("utf-8", "surrogatepass")).hexdigest()
+    expected_sha = hashlib.sha256(serialized.encode("utf-8", "surrogatepass")).hexdigest()
     assert tr.input_sha256 == expected_sha
     assert tr.input_text is not None
-    assert secret not in tr.input_text
+    assert len(tr.input_text) == audit.MAX_INPUT_CHARS
+    _assert_no_token_prefix(tr.input_text, secret)
+    assert "sk-proj" not in tr.input_text
     assert tr.input_truncated is True
 
     # Simulate ConfigError when reading settings in audit.py -> fail closed to True (redact)
@@ -311,3 +327,174 @@ def test_token_endings_keep_lengths_and_ordinary_words():
         ("huggingface_token", "hf_" + "g" * 30),
     ]:
         assert redact_secrets(f"{secret}-").text == f"[REDACTED:{kind}]-"
+
+
+def _adversarial_inputs(size: int = 200_000) -> dict[str, str]:
+    """Repeated secret prefixes that never complete: each once made a pattern rescan
+    the rest of the text from every prefix (quadratic time)."""
+
+    def repeat(unit: str, tail: str = "") -> str:
+        return (unit * (size // len(unit) + 1))[:size] + tail
+
+    return {
+        "url scheme://user: without @": repeat("https://x:"),
+        "database url without @": repeat("postgres://u:p"),
+        "PEM headers without END": repeat("-----BEGIN PRIVATE KEY-----"),
+        "sk- run ending in a non-ASCII letter": repeat("sk-", "é"),
+        "sk-ant- run ending in a non-ASCII letter": repeat("sk-ant-", "é"),
+        "ags_ run ending in a non-ASCII letter": repeat("ags_a-", "é"),
+        "slack run ending in _": repeat("xoxb-", "_"),
+        "jwt starts inside a run": repeat("eyJ-"),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_adversarial_inputs()))
+def test_redaction_is_linear_on_adversarial_input(name):
+    import time
+
+    text = _adversarial_inputs()[name]
+    start = time.perf_counter()
+    result = redact_secrets(text)
+    # Generous: each took 9-128 s before; linear time takes milliseconds.
+    assert time.perf_counter() - start < 2.0, name
+    assert isinstance(result.count, int)
+
+
+def test_url_credentials_still_redacted_completely():
+    for url in [
+        "postgresql://admin:supersecret123@db.example.com:5432/prod",
+        "https://user:pa/ss:w0rd@host.example/path?q=1",
+        "redis://default:" + "p" * 40 + "@cache:6379",
+    ]:
+        res = redact_secrets(f"connect {url} now")
+        assert res.text == "connect [REDACTED:url_credentials] now", url
+    # Two credential URLs in one run of text are both removed.
+    two = "https://a:b@h1/x,https://c:d@h2/y"
+    assert "b@h1" not in redact_secrets(two).text
+    assert "d@h2" not in redact_secrets(two).text
+
+
+def _stored(tool_name: str, args: dict | None = None, raw: str | None = None) -> audit.DecisionTrace:
+    return audit.trace(audit.new_request_id(), tool_name, args, raw=raw, store_input=True)
+
+
+def test_audit_redacts_input_values_before_serialization(monkeypatch):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
+    openai_key = "sk-proj-" + "n" * 24
+    google_key = "AIza" + "P" * 35
+    password = "s3cr3t-value-123"
+    args = {
+        "code": f'password="{password}"\nfirst line\n{openai_key}',
+        "nested": {"items": [{"deep": f"token: {google_key}"}, (f"x {openai_key}",)]},
+        openai_key: "a secret as a key",
+    }
+    tr = _stored("execute_python", args)
+    original = audit.classifier_payload("execute_python", args)
+    assert tr.input_sha256 == hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()
+    assert tr.input_text is not None
+    for fragment in (password, "s3cr3t", openai_key, "sk-proj", google_key, "AIza"):
+        assert fragment not in tr.input_text, fragment
+    stored = json.loads(tr.input_text)
+    assert stored["args"]["code"] == "password=\"[REDACTED:credential]\"\nfirst line\n[REDACTED:openai_key]"
+    assert "[REDACTED:openai_key]" in stored["args"]
+    assert stored["args"]["nested"]["items"][0]["deep"] == "token: [REDACTED:google_api_key]"
+    assert tr.input_truncated is False
+
+    raw = f'password="{password}"\n{openai_key}'
+    tr_raw = _stored("execute_python", raw=raw)
+    assert tr_raw.input_text is not None
+    for fragment in (password, openai_key):
+        assert fragment not in tr_raw.input_text
+    raw_original = json.dumps({"tool_name": "execute_python", "raw": raw}, ensure_ascii=False)
+    assert tr_raw.input_sha256 == hashlib.sha256(raw_original.encode("utf-8")).hexdigest()
+
+
+def test_audit_redaction_failure_stores_no_text(monkeypatch):
+    secret = "sk-proj-" + "f" * 24
+
+    def broken(_value):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(audit, "redact_value", broken)
+    tr = _stored("execute_python", {"code": secret})
+    assert tr.input_sha256 is not None
+    assert tr.input_text is None
+
+
+def test_audit_bounds_redaction_work_on_oversized_input(monkeypatch):
+    secret = "sk-proj-" + "w" * 24
+    seen: list[int] = []
+    real = audit.redact_value
+
+    def counting(value):
+        seen.extend(len(item) for item in _strings_in(value))
+        return real(value)
+
+    monkeypatch.setattr(audit, "redact_value", counting)
+    # Over the bound: the text is cut at the last whitespace before it, so the
+    # secret that straddles the bound is dropped whole, not kept as a fragment.
+    code = "word " * (audit.REDACT_BOUND_CHARS // 5 - 2) + "x" * 7 + " " + secret + " end"
+    assert code.index(secret) < audit.REDACT_BOUND_CHARS < code.index(secret) + len(secret)
+    tr = _stored("execute_python", {"code": code})
+    assert sum(seen) <= audit.REDACT_BOUND_CHARS
+    assert tr.input_truncated is True
+    assert tr.input_text is not None and len(tr.input_text) == audit.MAX_INPUT_CHARS
+    original = audit.classifier_payload("execute_python", {"code": code})
+    assert tr.input_sha256 == hashlib.sha256(original.encode("utf-8")).hexdigest()
+
+    # Without whitespace, many strings: the total is still bounded.
+    seen.clear()
+    many = {f"k{i}": "y" * 50_000 for i in range(20)}
+    tr_many = _stored("execute_python", many)
+    assert sum(seen) <= audit.REDACT_BOUND_CHARS
+    assert tr_many.input_truncated is True
+
+
+def _strings_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings_in(key)
+            yield from _strings_in(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings_in(item)
+
+
+def test_filter_keeps_access_log_arguments_formattable():
+    from uvicorn.logging import AccessFormatter
+
+    secret = "sk-proj-" + "v" * 24
+    formatter = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
+
+    def access_record(path: str) -> logging.LogRecord:
+        return logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1,
+            '%s - "%s %s HTTP/%s" %d', ("127.0.0.1:5000", "GET", path, "1.1", 200), None,
+        )
+
+    record = access_record(f"/run?key={secret}")
+    assert SecretRedactingFilter().filter(record) is True
+    assert isinstance(record.args, tuple) and len(record.args) == 5
+    line = formatter.format(record)
+    assert secret not in line
+    assert line == '127.0.0.1:5000 - "GET /run?key=[REDACTED:openai_key] HTTP/1.1" 200 OK'
+
+    # An ordinary access record is left exactly as it was.
+    plain = access_record("/health")
+    args = plain.args
+    SecretRedactingFilter().filter(plain)
+    assert plain.args is args
+    assert formatter.format(plain) == '127.0.0.1:5000 - "GET /health HTTP/1.1" 200 OK'
+
+    # A secret only visible once a non-string argument is formatted: message
+    # redacted, arguments dropped (fail closed).
+    class Holder:
+        def __str__(self) -> str:
+            return secret
+
+    held = logging.LogRecord("core.x", logging.INFO, __file__, 1, "value %s", (Holder(),), None)
+    SecretRedactingFilter().filter(held)
+    assert held.args == ()
+    assert held.getMessage() == "value [REDACTED:openai_key]"
