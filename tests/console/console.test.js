@@ -765,6 +765,74 @@ test('a refused run adds nothing to what a client is sent', async () => {
   assert.match(shown.meter, /BREAKER OPEN$/);
 });
 
+/* ---------- Output screening (#36) ---------- */
+
+const allowed = {
+  decision: 'ALLOW', risk_score: 0, owasp_tag: 'SAFE: Compliant Action', reason: 'ok',
+  stage: 'OWASP_LLM', latency_ms: 1, gates_passed: ['BUDGET', 'REGEX', 'OWASP_LLM'], cost_gbp: 0 };
+const screened = (decision, reason) => ({
+  decision, risk_score: 90, owasp_tag: 'LLM05: Improper Output Handling', reason,
+  stage: 'OWASP_LLM', latency_ms: 1, gates_passed: ['BUDGET', 'REGEX'], cost_gbp: 0 });
+const ran = (exitCode, stdout = '', stderr = '') => ({
+  provider: 'docker', stdout, stderr, exit_code: exitCode, duration_ms: 5, timed_out: false,
+  truncated: false, secrets_redacted: 0 });
+
+async function screenedRun(result) {
+  const app = load(signedIn(viewer('client')));
+  await settle();
+  app.run('state.run = { loop: false, totalSteps: 1, provider: "docker", ended: false };');
+  app.run(`handlers.step_finished(${JSON.stringify({ index: 1, result: {
+    intent: 'i', tool_name: 'execute_python', tool_args: {}, budget, ...result } })});`);
+  const text = (id) => app.byId(id).textContent;
+  return {
+    verdict: text('c2-word'),
+    chip: app.byId('chip-sandbox').dataset.state,
+    headline: app.byId('c3-headline').hidden ? null : text('c3-headline'),
+    exit: text('c3-exit'),
+    provider: text('c3-provider'),
+    stdout: text('c3-stdout'),
+  };
+}
+
+test('withheld output is told apart from a run with no output', async () => {
+  const shown = await screenedRun({
+    guard: allowed, sandbox: ran(0), output_guard: screened('BLOCK', 'Script in the output.') });
+  assert.equal(shown.verdict, 'ALLOW');
+  assert.equal(shown.chip, 'passed');
+  assert.equal(shown.exit, '0');
+  assert.equal(shown.headline, 'OUTPUT WITHHELD: LLM05: Improper Output Handling');
+  assert.equal(shown.stdout, 'Withheld by output screening: Script in the output.');
+  const plain = await screenedRun({ guard: allowed, sandbox: ran(0), output_guard: allowed });
+  assert.equal(plain.headline, null);
+  assert.equal(plain.stdout, '(no output)');
+  const failed = await screenedRun({
+    guard: allowed, sandbox: ran(1), output_guard: screened('BLOCK', 'Leaked a key.') });
+  assert.equal(failed.chip, 'stopped');
+  assert.equal(failed.headline, 'FAILED: exit code 1 · OUTPUT WITHHELD: LLM05: Improper Output Handling');
+  assert.equal(failed.stdout, 'Withheld by output screening: Leaked a key.');
+});
+
+test('flagged output: returned output stays shown with the reason, withheld output says so', async () => {
+  const shown = await screenedRun({
+    guard: allowed, sandbox: ran(0, 'hello\n'), output_guard: screened('FLAG', 'Odd output.') });
+  assert.equal(shown.headline, 'OUTPUT FLAGGED: LLM05: Improper Output Handling · Odd output.');
+  assert.equal(shown.stdout, 'hello');
+  const withheld = await screenedRun({
+    guard: allowed, sandbox: ran(0), output_guard: screened('FLAG', 'Odd output.') });
+  assert.equal(withheld.headline, 'OUTPUT WITHHELD: LLM05: Improper Output Handling');
+  assert.equal(withheld.stdout, 'Flagged by output screening: Odd output.');
+});
+
+test('a withheld agent reply says why on the execution card', async () => {
+  const reason = 'Reply holds a script.';
+  const shown = await screenedRun({
+    tool_name: 'agent_reply', guard: screened('BLOCK', reason), sandbox: null,
+    output_guard: screened('BLOCK', reason) });
+  assert.equal(shown.verdict, 'BLOCK');
+  assert.equal(shown.provider, 'not run · OUTPUT WITHHELD: LLM05: Improper Output Handling');
+  assert.equal(shown.stdout, `Withheld by output screening: ${reason}`);
+});
+
 test('sign-out: success gives the plain sign-in, failure stays signed in', async () => {
   const routes = signedIn(viewer('client'), { 'POST /api/auth/logout': reply(503, {}) });
   const app = load(routes);

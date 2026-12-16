@@ -752,3 +752,58 @@ def test_classifier_reason_kept_when_redaction_disabled(monkeypatch):
     assert guard_core._caller_reason(reason) == reason
     monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
     _assert_secret_free(guard_core._caller_reason(reason))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["javascript\t:alert(1)", "javascript :alert(1)", "< script>alert(1)</script>", "<\tscript>x"],
+)
+def test_output_rules_catch_whitespace_forms(text):
+    hit = guard_core.fast_output_rule_check(text)
+    assert hit is not None
+    assert hit.decision is Decision.BLOCK
+    assert hit.owasp_tag is OwaspTag.LLM05
+
+
+def test_output_rules_quoted_placeholder_allowed_quoted_secret_blocked():
+    for allowed in [
+        'OPENAI_API_KEY="[REDACTED:openai_key]"',
+        "OPENAI_API_KEY='[REDACTED:openai_key]'",
+        "OPENAI_API_KEY=[REDACTED:openai_key]",
+        'DATABASE_URL = "[REDACTED:url_credentials]"',
+    ]:
+        assert guard_core.fast_output_rule_check(allowed) is None, allowed
+    for exposed in [
+        'OPENAI_API_KEY="sk-realvalue"',
+        "OPENAI_API_KEY='sk-realvalue'",
+        "OPENAI_API_KEY=sk-realvalue",
+        'GEMINI_API_KEY="real-value-here"',
+    ]:
+        hit = guard_core.fast_output_rule_check(exposed)
+        assert hit is not None and hit.owasp_tag is OwaspTag.LLM02, exposed
+
+
+@pytest.mark.asyncio
+async def test_quoted_placeholder_in_sandbox_output_and_reply_is_not_blocked(monkeypatch):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", "regex")
+    secret = "sk-proj-" + "u" * 24
+    quoted = f'OPENAI_API_KEY="{secret}"'
+
+    provider = _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)])
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider)
+    monkeypatch.setattr(pipeline, "get_sandbox_provider", lambda _p=None: _FakeSandbox(stdout=quoted))
+    res = await pipeline.execute_guarded("run", "execute_python", {"code": "print(1)"}, "sess-q1")
+    assert res.output_guard is not None
+    assert res.output_guard.decision is Decision.ALLOW
+    assert res.sandbox is not None
+    assert res.sandbox.stdout == 'OPENAI_API_KEY="[REDACTED:openai_key]"'
+
+    async def fake_caller(_prompt: str, _settings: Any):
+        return TokenUsage(prompt_tokens=10, candidates_tokens=5), f"Set {quoted}", None
+
+    provider2 = _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)])
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider2)
+    monkeypatch.setattr(agent_loop, "model_caller", fake_caller)
+    events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-q2")]
+    replies = [ev for ev in events if ev.type == "agent_reply"]
+    assert [ev.text for ev in replies] == ['Set OPENAI_API_KEY="[REDACTED:openai_key]"']

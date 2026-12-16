@@ -28,19 +28,30 @@ def _replace_middle(kind: str) -> Callable[[re.Match[str]], str]:
 
 # Token endings. A terminal \b fails after a trailing "-" (both sides non-word), so
 # a key ending in "-" either survived whole or kept its last characters.
-# _END_DASHED: for a variable-length run over an alphabet with "-": the greedy run
-# can then only end where the token ends, so nothing of it is left behind.
+# _END_DASHED: for a variable-length run over an ASCII alphabet with "-": the greedy
+# run can then only end where the token ends, so nothing of it is left behind. It
+# names the alphabet, not \w: after the greedy run the next character is never in
+# the alphabet, so a start never backtracks along the run (linear time, even when a
+# non-ASCII letter follows the run).
 # _END_FIXED: for a fixed-length run (google_api_key): the key may end in "-", and
 # a "-" right after its fixed length is not part of it, as before.
 # Leading \b stays: every prefix starts with a word character.
-_END_DASHED = r"(?![\w-])"
+# Every pattern must run in linear time on adversarial input (repeated prefixes with
+# no completion): see tests/test_redaction.py::test_redaction_is_linear_on_adversarial_input.
+_END_DASHED = r"(?![A-Za-z0-9_-])"
+_END_SLACK = r"(?![0-9A-Za-z-])"
 _END_FIXED = r"(?!\w)"
+# Credential-URL schemes. A password stops before another such URL starts, so a run of
+# "scheme://user:" segments with no "@" is scanned once, not once per segment.
+_URL_SCHEMES = r"(?:https?|postgres(?:ql)?|mysql|mongodb|redis|amqp)://"
 
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "pem_private_key",
         re.compile(
-            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
+            # The body stops before another BEGIN: repeated headers without an END
+            # are scanned once, not once per header.
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S])*?"
             r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
         ),
         _replace_whole("pem_private_key"),
@@ -80,7 +91,7 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     ),
     (
         "slack_token",
-        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}" + _END_DASHED),
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}" + _END_SLACK),
         _replace_whole("slack_token"),
     ),
     (
@@ -96,14 +107,17 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "jwt",
         re.compile(
-            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}" + _END_DASHED
+            # Starts only where a segment run starts: inside a run ("-eyJ") a start
+            # would rescan the run up to a missing ".".
+            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            + _END_DASHED
         ),
         _replace_whole("jwt"),
     ),
     (
         "url_credentials",
         re.compile(
-            r"(?:https?|postgres(?:ql)?|mysql|mongodb|redis|amqp)://[^:\s/@]+:[^@\s]+@[^\s]+"
+            _URL_SCHEMES + r"[^:\s/@]++:(?:(?!" + _URL_SCHEMES + r")[^@\s])++@\S+"
         ),
         _replace_whole("url_credentials"),
     ),
@@ -178,8 +192,7 @@ class SecretRedactingFilter(logging.Filter):
             message = record.getMessage()
             redacted = redact_secrets(message)
             if redacted.count > 0:
-                record.msg = redacted.text
-                record.args = ()
+                self._redact_message(record, redacted.text)
         except Exception:
             # Never break logging if formatting fails.
             pass
@@ -198,6 +211,34 @@ class SecretRedactingFilter(logging.Filter):
                 pass
 
         return True
+
+    @staticmethod
+    def _redact_message(record: logging.LogRecord, redacted_text: str) -> None:
+        """Redact the template and each string argument, keeping the arguments' shape
+        for formatters that unpack them (Uvicorn's access log unpacks five). If the
+        message still holds a secret that way (one built from non-string arguments),
+        fall back to the redacted message with no arguments.
+        """
+        msg = redact_secrets(record.msg).text if isinstance(record.msg, str) else record.msg
+        args: Any = record.args
+        if isinstance(args, tuple):
+            args = tuple(
+                redact_secrets(arg).text if isinstance(arg, str) else arg for arg in args
+            )
+        elif isinstance(args, dict):
+            args = {
+                key: redact_secrets(arg).text if isinstance(arg, str) else arg
+                for key, arg in args.items()
+            }
+        try:
+            formatted = str(msg) % args if args else str(msg)
+            if redact_secrets(formatted).count == 0:
+                record.msg, record.args = msg, args
+                return
+        except Exception:
+            pass
+        record.msg = redacted_text
+        record.args = ()
 
 
 def install_log_redaction(
