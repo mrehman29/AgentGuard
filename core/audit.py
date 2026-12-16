@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from core.config import Settings, get_settings_without_secrets
+from core.config import ConfigError, Settings, get_settings_without_secrets
+from core.redaction import redact_secrets
 from core.schemas import (
     AuditDetail,
     GuardEvaluation,
@@ -67,6 +68,14 @@ def store_input_enabled() -> bool:
     return get_settings_without_secrets().audit_store_input
 
 
+def _redact_audit_enabled() -> bool:
+    """OUTPUT_REDACT_SECRETS for audit records; fails closed to True on ConfigError."""
+    try:
+        return get_settings_without_secrets().output_redact_secrets
+    except ConfigError:
+        return True
+
+
 def trace(
     request_id: str,
     tool_name: Any,
@@ -93,8 +102,9 @@ def trace(
     kept = None
     truncated = False
     if store_input_enabled() if store_input is None else store_input:
-        truncated = len(text) > MAX_INPUT_CHARS
-        kept = text[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
+        stored = redact_secrets(text).text if _redact_audit_enabled() else text
+        truncated = len(stored) > MAX_INPUT_CHARS
+        kept = stored[:MAX_INPUT_CHARS].encode("utf-8", "backslashreplace").decode("utf-8")
     return DecisionTrace(request_id, digest, kept, truncated)
 
 
@@ -113,6 +123,7 @@ def _detail(request_id: str, tr: DecisionTrace | None) -> dict[str, Any]:
 def decision_entry(
     tr: DecisionTrace, guard: GuardEvaluation, *, session_id: str, source: Source, label: str
 ) -> LedgerEntry:
+    reason = redact_secrets(guard.reason).text if _redact_audit_enabled() else guard.reason
     return LedgerEntry(
         time=datetime.now(UTC),
         source=source,
@@ -126,7 +137,7 @@ def decision_entry(
             stage=guard.stage,
             risk_score=guard.risk_score,
             owasp_tag=guard.owasp_tag,
-            reason=guard.reason[:MAX_REASON_CHARS],
+            reason=reason[:MAX_REASON_CHARS],
         ),
     )
 
@@ -148,6 +159,10 @@ def plain_entry(
     the model, if one was called, and a reason, if one is given (never a secret);
     the rest of the audit fields stay null.
     """
+    clean_reason: str | None = None
+    if reason:
+        redacted_reason = redact_secrets(reason).text if _redact_audit_enabled() else reason
+        clean_reason = redacted_reason[:MAX_REASON_CHARS]
     return LedgerEntry(
         time=datetime.now(UTC) if now is None else datetime.fromtimestamp(now, UTC),
         source=source,
@@ -158,7 +173,7 @@ def plain_entry(
         estimated=estimated,
         audit=AuditDetail(
             request_id=request_id, model=model,
-            reason=reason[:MAX_REASON_CHARS] if reason else None,
+            reason=clean_reason,
         ),
     )
 

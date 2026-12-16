@@ -25,6 +25,7 @@ from app.mcp_server import mcp
 from core import audit, auth, budget_store, limits, secrets
 from core.config import aget_settings, get_settings
 from core.providers import aclose_clients
+from core.redaction import install_log_redaction
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ async def arun_stdio(
     stdout: Any = None,
 ) -> None:
     """Run the MCP stdio server with a bounded stdin line reader."""
+    install_log_redaction()
     await anyio.to_thread.run_sync(secrets.check_secret_permissions_at_startup)
     settings = await aget_settings()  # also fetches any key kept in a secret manager
     bounded_stdin: Any = BoundedStdin(stdin_stream or sys.stdin.buffer, settings.max_request_body_bytes)
@@ -77,6 +79,7 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    install_log_redaction()
     settings = get_settings()
     audit.warn_if_unbounded_input(settings)
     budget_store.get_tracker()
