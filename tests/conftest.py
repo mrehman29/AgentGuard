@@ -75,9 +75,11 @@ def _check_child(arguments) -> None:
         if program is None or not _is_python(program, effective.get("PATH")):
             return
     value = effective.get(ENV_FILE_VARIABLE)
+    if value is not None:
+        value = value.strip()  # as core.config.env_file_path reads it
     if value is None:
         problem = "missing"
-    elif not value.strip():
+    elif not value:
         problem = "blank"
     elif not os.path.isabs(value):
         problem = "not absolute"

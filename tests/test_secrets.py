@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 import warnings
@@ -1027,12 +1028,12 @@ def startup_outcome(caplog) -> str:
         except ConfigError as exc:
             assert CANARY not in str(exc)
             return "refused"
-    return "warned" if "chmod 600 .env" in caplog.text else "quiet"
+    return "warned" if f"chmod 600 {config.env_file_path()}" in caplog.text else "quiet"
 
 
 @posix
 def test_dotenv_world_readable_warns_at_startup_and_refuses_in_strict_mode(
-    monkeypatch, project, caplog
+    monkeypatch, project, tmp_path, caplog
 ):
     assert startup_outcome(caplog) == "quiet"  # there is no .env
     path = key_file(project / ".env", f"GEMINI_API_KEY={CANARY}\n", 0o644)
@@ -1046,6 +1047,14 @@ def test_dotenv_world_readable_warns_at_startup_and_refuses_in_strict_mode(
     monkeypatch.delenv("SECRET_PERMISSIONS_MODE")
     key_file(path, "SECRET_PERMISSIONS_MODE=refuse\n", 0o640)
     assert startup_outcome(caplog) == "refused"
+    # The diagnostic names the settings file selected by ENV_FILE_PATH, not .env.
+    selected = key_file(tmp_path / "settings.env", "", 0o644)
+    monkeypatch.setenv("ENV_FILE_PATH", str(selected))
+    assert startup_outcome(caplog) == "warned"
+    assert f"{selected} is accessible by group or other users" in caplog.text
+    monkeypatch.setenv("SECRET_PERMISSIONS_MODE", "refuse")
+    with pytest.raises(ConfigError, match=f"chmod 600 {re.escape(str(selected))}"):
+        secrets.check_secret_permissions_at_startup()
 
 
 @posix

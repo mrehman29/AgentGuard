@@ -224,6 +224,17 @@ def test_an_explicit_blank_or_project_redirect_fails_the_test(tmp_path):
             subprocess.Popen(f"{sys.executable} -c pass", shell=True, env=env)
 
 
+def test_a_project_redirect_padded_with_whitespace_fails_the_test():
+    # The product strips the value, so each of these selects the project .env.
+    real = str(REAL_PROJECT_ROOT / ".env")
+    for value in (real + " ", " " + real, "\t " + real + " \t"):
+        env = dict(os.environ, ENV_FILE_PATH=value)
+        with pytest.raises(AssertionError, match="is the project .env"):
+            subprocess.Popen([sys.executable, "-c", "pass"], env=env)
+        with pytest.raises(AssertionError, match="is the project .env"):
+            subprocess.Popen(f"{sys.executable} -c pass", shell=True, env=env)
+
+
 def test_an_inherited_blank_or_missing_redirect_fails_the_test(monkeypatch):
     for shell in (False, True):
         command = f"{sys.executable} -c pass" if shell else [sys.executable, "-c", "pass"]
