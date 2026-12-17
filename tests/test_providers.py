@@ -1277,7 +1277,7 @@ async def test_caller_rejects_arguments_that_are_not_an_object(monkeypatch, argu
 
 @pytest.mark.parametrize("finished", [True, False])
 @pytest.mark.parametrize("text", ["partial answer", "", " \n "])
-async def test_agent_text(rates, server, sandbox, monkeypatch, caplog, text, finished):
+async def test_agent_loop_text_reply(rates, server, sandbox, monkeypatch, caplog, text, finished):
     caplog.set_level(logging.DEBUG)
     server.body = rates.reply(text=text, finished=finished)
     events = await run_agent(monkeypatch)
