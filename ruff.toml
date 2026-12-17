@@ -80,9 +80,6 @@ ignore = ["S110"]
     "F811", # a parameter named after an imported fixture
     "B905", # zips lists of four that the test writes out
 ]
-"tests/test_providers.py" = [
-    "F811", # a real defect: test_agent_text is defined twice, so the first never runs
-]
 "tests/test_spend_accounting.py" = [
     "F401", # fixtures imported from test_providers
     "F811", # a parameter named after an imported fixture
