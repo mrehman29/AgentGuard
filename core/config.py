@@ -1,4 +1,4 @@
-"""Settings read from the environment and the project .env file.
+"""Settings read from the environment and the project .env file (or the file ENV_FILE_PATH names).
 
 Every estimate (rates, caps, timeouts, reserve sizes) comes from here.
 """
@@ -64,6 +64,9 @@ DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# Names another settings file, read in place of the project .env. Only from the process
+# environment: a line in the file itself cannot redirect it.
+ENV_FILE_VARIABLE = "ENV_FILE_PATH"
 PROVIDER_NAMES = ("gemini", "openai")
 # Per role, for the openai provider only.
 OPENAI_SETTINGS = (
@@ -399,9 +402,22 @@ def _same_file(one: str, other: str) -> bool:
         return False
 
 
+def env_file_path() -> Path:
+    """The settings file: ENV_FILE_PATH from the process environment, else the project .env.
+
+    A file named there that does not exist means no settings file: there is no fallback.
+    """
+    value = os.environ.get(ENV_FILE_VARIABLE, "").strip()
+    if not value:
+        return PROJECT_ROOT / ".env"
+    if not os.path.isabs(value):
+        raise ConfigError(f"{ENV_FILE_VARIABLE} must be an absolute path")
+    return Path(value)
+
+
 def read_env() -> tuple[dict[str, str], bool, bool]:
     """Settings as text, whether there is a .env file, and whether others may access it."""
-    text, too_open = secrets.read_env_file(str(PROJECT_ROOT / ".env"))
+    text, too_open = secrets.read_env_file(str(env_file_path()))
     parsed = dotenv_values(stream=io.StringIO(text or ""))
     values = {k: v for k, v in parsed.items() if v is not None}
     values.update(os.environ)
@@ -651,7 +667,8 @@ def _build_env_models(
 
 
 def get_settings() -> Settings:
-    """Return current settings. Real environment variables override .env.
+    """Return current settings. Real environment variables override .env (or the file
+    ENV_FILE_PATH names).
 
     .env values are not written to os.environ, so child processes do not
     inherit the API key. Keys in files are read each time. A key in a secret manager

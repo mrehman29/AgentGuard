@@ -63,6 +63,7 @@ def project(monkeypatch, tmp_path):
     root.mkdir()
     monkeypatch.setattr(config, "PROJECT_ROOT", root)
     monkeypatch.setattr(config, "dotenv_values", dotenv_values)
+    monkeypatch.delenv("ENV_FILE_PATH", raising=False)
     return root
 
 
@@ -1089,6 +1090,51 @@ def test_a_dotenv_that_cannot_be_read_is_not_taken_for_absent(monkeypatch, proje
 
     monkeypatch.setattr(secrets.os, "open", denied)
     refused(r"\.env could not be opened \(PermissionError\)")
+
+
+def test_env_file_path_replaces_the_project_env(monkeypatch, project, tmp_path):
+    key_file(project / ".env", "GEMINI_API_KEY=from-project\n")
+    other = key_file(tmp_path / "other.env", "GEMINI_API_KEY=from-override\n")
+    monkeypatch.setenv("ENV_FILE_PATH", str(other))
+    assert get_settings().classifier.api_key == "from-override"
+
+
+def test_env_file_path_naming_a_missing_file_does_not_fall_back(monkeypatch, project, tmp_path):
+    key_file(project / ".env", "GEMINI_API_KEY=from-project\n")
+    monkeypatch.setenv("ENV_FILE_PATH", str(tmp_path / "missing.env"))
+    values, found, _ = config.read_env()
+    assert "GEMINI_API_KEY" not in values and not found
+    assert get_settings().classifier.api_key == ""
+
+
+def test_env_file_path_must_be_absolute(monkeypatch, project):
+    monkeypatch.setenv("ENV_FILE_PATH", "relative-canary.env")
+    with pytest.raises(ConfigError, match="ENV_FILE_PATH must be an absolute path") as caught:
+        get_settings()
+    assert "relative-canary" not in str(caught.value)
+
+
+def test_env_file_path_in_the_file_itself_is_ignored(project, tmp_path):
+    key_file(tmp_path / "other.env", "GEMINI_API_KEY=from-other\n")
+    key_file(project / ".env", f"ENV_FILE_PATH={tmp_path / 'other.env'}\nGEMINI_API_KEY=from-project\n")
+    assert get_settings().classifier.api_key == "from-project"
+
+
+@posix
+def test_env_file_path_gets_the_env_checks(monkeypatch, project, tmp_path, caplog):
+    other = key_file(tmp_path / "other.env", f"GEMINI_API_KEY={CANARY}\n", 0o644)
+    monkeypatch.setenv("ENV_FILE_PATH", str(other))
+    assert startup_outcome(caplog) == "warned" and CANARY not in caplog.text
+    monkeypatch.setenv("SECRET_PERMISSIONS_MODE", "refuse")
+    assert startup_outcome(caplog) == "refused"
+    monkeypatch.delenv("SECRET_PERMISSIONS_MODE")
+    other.chmod(0o600)
+    link = tmp_path / "link.env"
+    link.symlink_to(other)
+    monkeypatch.setenv("ENV_FILE_PATH", str(link))
+    refused(r"\.env could not be opened")
+    monkeypatch.setenv("SECRET_ALLOW_SYMLINK_FILES", "1")
+    assert get_settings().classifier.api_key == CANARY
 
 
 class NullOutput:

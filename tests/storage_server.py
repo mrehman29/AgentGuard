@@ -2,7 +2,9 @@
 
 Run as a script: storage_server.py PORT. It measures its own event loop lag and
 notes any synchronous ledger method that runs on an event loop thread. Both are
-read from GET /__test__/state. No .env is read and no model is called.
+read from GET /__test__/state. No .env is read and no model is called: the
+marker file is read through the inherited ENV_FILE_PATH, and the stub below only
+ignores its content.
 """
 
 import asyncio

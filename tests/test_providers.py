@@ -928,7 +928,11 @@ def test_server_refuses_to_start_with_a_bad_setting(monkeypatch):
 
 
 def run_product(code: str) -> subprocess.CompletedProcess:
-    """Python code in a new process that does not read the project .env."""
+    """Python code in a new process that does not read the project .env.
+
+    The child reads the marker file through the inherited ENV_FILE_PATH; the stub
+    only ignores its content.
+    """
     prelude = (
         f"import runpy, sys; sys.path.insert(0, {str(PROJECT_ROOT)!r}); import core.config;"
         " core.config.dotenv_values = lambda *a, **k: {}; "

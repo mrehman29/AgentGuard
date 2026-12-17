@@ -1,11 +1,113 @@
+import functools
+import inspect
 import os
+import re
+import shutil
+import subprocess
+import sys
 import pytest
-import core.config
 from core import auth, secrets
+from tests.settings_marker import (
+    ENV_FILE_VARIABLE, MARKER_DIR, MARKER_ENV_FILE, MARKER_NAME, REAL_ENV_FILES,
+)
 
-# The default PRESET3_SESSION_CAP_GBP, without reading any .env or ambient environment
-core.config.dotenv_values = lambda *args, **kwargs: {}
+# The default PRESET3_SESSION_CAP_GBP, without the ambient environment. The project
+# .env is never read: ENV_FILE_PATH points at the marker, and every child inherits it.
+os.environ.pop(MARKER_NAME, None)  # the environment would hide the marker's line
+os.environ[ENV_FILE_VARIABLE] = str(MARKER_ENV_FILE)
 os.environ.pop("PRESET3_SESSION_CAP_GBP", None)
+
+
+# Guard 1: a test that reads the project settings file in this process fails. The path
+# is checked before it is opened, so this holds whether or not the file exists.
+_ORIGINAL_READ_ENV_FILE = secrets.read_env_file
+
+
+@functools.wraps(_ORIGINAL_READ_ENV_FILE)
+def _guarded_read_env_file(path):
+    if os.path.abspath(path) in REAL_ENV_FILES or os.path.realpath(path) in REAL_ENV_FILES:
+        raise AssertionError(f"a test read the project settings file {path}; tests read only the marker")
+    return _ORIGINAL_READ_ENV_FILE(path)
+
+
+secrets.read_env_file = _guarded_read_env_file
+
+
+# Guard 2: a Python child (or any shell=True child) fails before it starts when the
+# ENV_FILE_PATH it would see is missing, blank, not absolute or the project .env.
+# The value is taken from env when given, else from os.environ, which it inherits.
+# Known limit: a non-Python program started without shell=True and with a scrubbed
+# environment that then starts Python itself (bash deploy.sh -> python) is not seen.
+# The only such case is the deploy fake host, whose python never imports core.config.
+_ORIGINAL_POPEN_INIT = subprocess.Popen.__init__
+_POPEN_SIGNATURE = inspect.signature(_ORIGINAL_POPEN_INIT)
+
+
+def _child_program(arguments) -> str | None:
+    executable = arguments.get("executable")
+    if executable is not None:
+        return os.fsdecode(os.fspath(executable))
+    args = arguments.get("args")
+    if isinstance(args, (str, bytes, os.PathLike)):
+        return os.fsdecode(os.fspath(args))
+    try:
+        return os.fsdecode(os.fspath(args[0]))
+    except (TypeError, IndexError):
+        return None
+
+
+def _is_python(program: str, path: str | None) -> bool:
+    resolved = program if os.sep in program else (shutil.which(program, path=path) or program)
+    return (
+        os.path.realpath(resolved) == os.path.realpath(sys.executable)
+        or re.fullmatch(r"python[0-9.]*", os.path.basename(resolved)) is not None
+    )
+
+
+def _check_child(arguments) -> None:
+    env = arguments.get("env")
+    if env is None:
+        effective = dict(os.environ)
+    else:
+        effective = {os.fsdecode(key): os.fsdecode(value) for key, value in env.items()}
+    if not arguments.get("shell", False):
+        program = _child_program(arguments)
+        if program is None or not _is_python(program, effective.get("PATH")):
+            return
+    value = effective.get(ENV_FILE_VARIABLE)
+    if value is None:
+        problem = "missing"
+    elif not value.strip():
+        problem = "blank"
+    elif not os.path.isabs(value):
+        problem = "not absolute"
+    elif os.path.abspath(value) in REAL_ENV_FILES or os.path.realpath(value) in REAL_ENV_FILES:
+        problem = "the project .env"
+    else:
+        return
+    raise AssertionError(
+        f"child process would read the project settings file: {ENV_FILE_VARIABLE} is {problem};"
+        f" command: {arguments.get('args')!r}"
+    )
+
+
+@functools.wraps(_ORIGINAL_POPEN_INIT)
+def _guarded_popen_init(self, *args, **kwargs):
+    try:
+        bound = _POPEN_SIGNATURE.bind(self, *args, **kwargs)
+    except TypeError:
+        return _ORIGINAL_POPEN_INIT(self, *args, **kwargs)  # let Popen raise its own error
+    _check_child(bound.arguments)
+    return _ORIGINAL_POPEN_INIT(self, *args, **kwargs)
+
+
+subprocess.Popen.__init__ = _guarded_popen_init
+
+
+def pytest_unconfigure(config):
+    subprocess.Popen.__init__ = _ORIGINAL_POPEN_INIT
+    secrets.read_env_file = _ORIGINAL_READ_ENV_FILE
+    shutil.rmtree(MARKER_DIR, ignore_errors=True)
 
 # Role settings from the shell would change which model and rates the tests use.
 ROLE_SETTINGS = tuple(
@@ -69,7 +171,8 @@ def pin_default_preset3_cap(monkeypatch):
     secrets.clear_cache()
     monkeypatch.setenv("MODEL_MAX_RETRIES", "0")
     monkeypatch.delenv("MODEL_RETRY_BACKOFF_SEC", raising=False)
-    monkeypatch.setattr(core.config, "dotenv_values", lambda *args, **kwargs: {})
+    monkeypatch.setenv(ENV_FILE_VARIABLE, str(MARKER_ENV_FILE))
+    monkeypatch.delenv(MARKER_NAME, raising=False)
 
 
 @pytest.fixture(autouse=True)

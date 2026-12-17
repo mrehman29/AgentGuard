@@ -982,7 +982,8 @@ def test_the_report_step_fails_when_run_as_the_workflow_runs_it(tmp_path):
     path = report(tmp_path, [("tests.a", "one", '<failure message="x"/>')], (0, 0, 1))
     done = subprocess.run(
         [sys.executable, "ci/check_junit.py", path],
-        cwd=ROOT, env={"TEST_OUTCOME": "failure"}, capture_output=True, text=True, timeout=60,
+        cwd=ROOT, env={"TEST_OUTCOME": "failure", "ENV_FILE_PATH": os.environ["ENV_FILE_PATH"]},
+        capture_output=True, text=True, timeout=60,
     )  # fmt: skip
     assert done.returncode == 1 and done.stdout.startswith("::error::failed tests.a one: x\n")
 

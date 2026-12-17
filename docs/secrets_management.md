@@ -84,6 +84,8 @@ A `.env` that exists but cannot be opened is an error, and so is one that is a s
 
 On a system without POSIX permissions the mode of `.env` cannot be checked: startup warns, or refuses in `refuse` mode.
 
+`ENV_FILE_PATH`, an absolute path, names another settings file that is read in place of the project `.env`. It is read only from the process environment: a line in a settings file cannot redirect it. The file it names gets the same checks as `.env` (a regular file, a symbolic link only with `SECRET_ALLOW_SYMLINK_FILES=1`, UTF-8 text, and the same permission warning or refusal at startup). If that file does not exist there is no settings file at all: the project `.env` is not read instead. A relative path is refused.
+
 ## Rotating a key
 
 No code change is needed. The order is always: make the new key, give it to AgentGuard, check that calls work, then revoke the old one. Calls already under way finish with the old key.
