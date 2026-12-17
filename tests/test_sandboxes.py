@@ -11,6 +11,7 @@ import asyncio.base_subprocess
 import base64
 import ctypes
 import errno
+import inspect
 import json
 import logging
 import os
@@ -39,8 +40,36 @@ from core.schemas import SandboxRequest
 from sandbox import cloudrun_provider, docker_provider, get_sandbox_provider, subprocesses, worker
 from sandbox.cloudrun_provider import CloudRunSandboxProvider
 from sandbox.docker_provider import DockerSandboxProvider
+from tests.settings_marker import MARKER_ENV_FILE
 
 SANDBOX_DIR = Path(worker.__file__).parent
+
+# sandbox/worker.py starts its launcher, [sys.executable, "-I", "-u", "-c", LAUNCHER],
+# with env={} on purpose. Guard 2 (tests/conftest.py) requires every Python child to
+# carry a valid ENV_FILE_PATH, without exception, so in these tests an explicit env
+# without one gets the marker. The launcher never imports core.config, and it still
+# starts the sandboxed code with {} through execve: what the sandbox sees is unchanged.
+_POPEN = subprocess.Popen
+_POPEN_ENV_INDEX = list(inspect.signature(_POPEN).parameters).index("env")
+
+
+def _with_marker(env):
+    if env is not None and not env.get("ENV_FILE_PATH"):
+        return {**env, "ENV_FILE_PATH": str(MARKER_ENV_FILE)}
+    return env
+
+
+def _popen_with_marker(*args, **kwargs):
+    if len(args) > _POPEN_ENV_INDEX:
+        args = (*args[:_POPEN_ENV_INDEX], _with_marker(args[_POPEN_ENV_INDEX]), *args[_POPEN_ENV_INDEX + 1 :])
+    elif "env" in kwargs:
+        kwargs["env"] = _with_marker(kwargs["env"])
+    return _POPEN(*args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def children_carry_the_marker(monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", _popen_with_marker)
 needs_x86 = pytest.mark.skipif(
     worker._architecture() != "x86_64", reason="worker filter is x86_64 only"
 )
