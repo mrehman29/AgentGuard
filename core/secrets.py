@@ -528,12 +528,13 @@ def check_secret_permissions_at_startup(settings: "Settings | None" = None) -> N
     from core import config
 
     values, env_file_found, env_file_open = config.read_env()
+    env_file = config.env_file_path()
     mode = permissions_mode(values) if settings is None else settings.secret_permissions_mode
     problem = ""
     if env_file_found and not _posix_permissions():
-        problem = ".env permissions cannot be checked on this system"
+        problem = f"{env_file} permissions cannot be checked on this system"
     elif env_file_open:
-        problem = ".env is accessible by group or other users; run: chmod 600 .env"
+        problem = f"{env_file} is accessible by group or other users; run: chmod 600 {env_file}"
     if problem and mode == "refuse":
         raise ConfigError(f"{problem} (SECRET_PERMISSIONS_MODE=refuse)")
     if problem:

@@ -1,0 +1,246 @@
+"""Tests and their child processes never read the project settings file (#65).
+
+Every check is positive and unique to this run: the process reports the marker's
+per-run value, or shows an effect that names a per-test path written only into a
+temporary settings file. A lost redirect reads nothing (no .env) or a real .env,
+and neither can hold that value.
+"""
+
+import asyncio
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from core import auth, config, secrets
+from core.config import PROJECT_ROOT
+from tests.settings_marker import (
+    ENV_FILE_VARIABLE, MARKER_ENV_FILE, MARKER_NAME, MARKER_VALUE, REAL_PROJECT_ROOT,
+)
+
+# Prints the marker's value as the child reads it.
+REPORT = f"import core.config as c; print(c.read_env()[0].get({MARKER_NAME!r}))"
+# Reports it on stderr and writes nothing to stdout, then waits for stdin to close.
+STDIO_REPORT = (
+    "import sys, core.config as c;"
+    f" sys.stderr.write(str(c.read_env()[0].get({MARKER_NAME!r})) + '\\n'); sys.stderr.flush();"
+    " sys.stdin.read()"
+)
+
+
+def test_the_test_process_reads_only_the_marker():
+    assert os.environ[ENV_FILE_VARIABLE] == str(MARKER_ENV_FILE)
+    assert not MARKER_ENV_FILE.resolve().is_relative_to(REAL_PROJECT_ROOT.resolve())
+    assert MARKER_ENV_FILE.stat().st_mode & 0o777 == 0o600
+    assert config.read_env()[0][MARKER_NAME] == MARKER_VALUE
+
+
+async def asyncio_output(command: list[str]) -> str:
+    child = await asyncio.create_subprocess_exec(*command, cwd=PROJECT_ROOT, stdout=subprocess.PIPE)
+    output, _ = await asyncio.wait_for(child.communicate(), 60)
+    assert child.returncode == 0
+    return output.decode()
+
+
+async def stdio_output(errlog) -> str:
+    """The first line the child writes to `errlog`, through the real MCP SDK."""
+    parameters = StdioServerParameters(
+        command=sys.executable, args=["-c", STDIO_REPORT], cwd=str(PROJECT_ROOT), env=dict(os.environ)
+    )
+    async with stdio_client(parameters, errlog=errlog):
+        # The child shares this file's offset, so each poll reads from the start.
+        text = ""
+        try:
+            async with asyncio.timeout(30):
+                while "\n" not in text:
+                    errlog.flush()
+                    errlog.seek(0)
+                    text = errlog.read()
+                    if "\n" not in text:
+                        await asyncio.sleep(0.05)
+        except TimeoutError:
+            errlog.seek(0)
+            pytest.fail(f"the stdio child reported nothing; its stderr: {errlog.read()!r}")
+        errlog.seek(0, os.SEEK_END)
+    return text
+
+
+def child_output(style: str, tmp_path: Path) -> str:
+    command = [sys.executable, "-c", REPORT]
+    if style == "run":
+        return subprocess.run(
+            command, cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60, check=True
+        ).stdout
+    if style in ("popen_environ", "popen_copy"):
+        env = os.environ if style == "popen_environ" else dict(os.environ, X="1")
+        with subprocess.Popen(command, cwd=PROJECT_ROOT, env=env, stdout=subprocess.PIPE, text=True) as child:
+            output, _ = child.communicate(timeout=60)
+        assert child.returncode == 0
+        return output
+    if style == "asyncio":
+        return asyncio.run(asyncio_output(command))
+    assert style == "mcp_stdio"
+    with open(tmp_path / "errlog", "w+") as errlog:
+        return asyncio.run(stdio_output(errlog))
+
+
+@pytest.mark.parametrize("style", ["run", "popen_environ", "popen_copy", "asyncio", "mcp_stdio"])
+def test_a_child_reads_only_the_marker(style, tmp_path):
+    output = child_output(style, tmp_path)
+    assert output.splitlines()[0] == MARKER_VALUE
+
+
+def redirected(monkeypatch, tmp_path: Path, line: str) -> None:
+    """A settings file of this test's own, holding only `line`, for every child."""
+    monkeypatch.delenv("SQLITE_DB_PATH", raising=False)
+    monkeypatch.delenv("AUTH_DB_PATH", raising=False)
+    path = tmp_path / "settings.env"
+    path.write_text(line + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    monkeypatch.setenv(ENV_FILE_VARIABLE, str(path))
+
+
+async def stdio_check_action(parameters: StdioServerParameters) -> dict:
+    async with asyncio.timeout(60), stdio_client(parameters) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool(
+                "guard_check_action",
+                {"tool_name": "execute_python", "args_json": '{"code": "rm -rf /"}', "session_id": "s"},
+            )
+            return result.structuredContent
+
+
+@pytest.mark.parametrize("entry_point", ["storage", "auth", "mcp_stdio"])
+def test_entry_points_read_the_redirected_file(entry_point, monkeypatch, tmp_path):
+    if entry_point == "storage":
+        ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
+        redirected(monkeypatch, tmp_path, f"SQLITE_DB_PATH={ledger}")
+        done = subprocess.run(
+            [sys.executable, "-m", "core.storage", "migrate"],
+            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+        )
+        assert done.returncode != 0
+        assert f"Database does not exist: {ledger}" in done.stderr
+    elif entry_point == "auth":
+        conftest_keys = Path(os.environ["AUTH_DB_PATH"])
+        keys = tmp_path / f"keys-{uuid.uuid4().hex}.db"
+        redirected(monkeypatch, tmp_path, f"AUTH_DB_PATH={keys}")
+        done = subprocess.run(
+            [sys.executable, "-m", "core.auth", "create", "carol"],
+            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        assert auth.KEY_PATTERN.fullmatch(done.stdout.strip())
+        assert keys.is_file()
+        assert not conftest_keys.exists()
+    else:
+        ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
+        redirected(monkeypatch, tmp_path, f"SQLITE_DB_PATH={ledger}")
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=[str(PROJECT_ROOT / "app" / "mcp_stdio.py")],
+            cwd=str(PROJECT_ROOT),
+            env=dict(os.environ),
+        )
+        assert asyncio.run(stdio_check_action(parameters))["decision"] == "BLOCK"
+        assert ledger.is_file()
+
+
+def test_reading_the_project_settings_file_fails_the_test():
+    with pytest.raises(AssertionError, match="project settings file"):
+        secrets.read_env_file(str(REAL_PROJECT_ROOT / ".env"))
+
+
+def guarded(error: BaseException) -> bool:
+    """Whether Guard 2's error is `error` or inside it."""
+    if isinstance(error, AssertionError):
+        return ENV_FILE_VARIABLE in str(error)
+    if isinstance(error, BaseExceptionGroup):
+        return any(guarded(inner) for inner in error.exceptions)
+    return guarded(error.__cause__) if error.__cause__ is not None else False
+
+
+async def stdio_without_env(parameters: StdioServerParameters) -> None:
+    async with asyncio.timeout(30), stdio_client(parameters):
+        pass
+
+
+def test_a_python_child_without_the_redirect_fails_the_test(tmp_path):
+    scrubbed = {"PATH": os.environ["PATH"]}
+    started = tmp_path / "started"
+    code = f"open({str(started)!r}, 'w').close()"
+    shapes = {
+        "positional list": lambda: subprocess.Popen([sys.executable, "-c", code], env=scrubbed),
+        "keyword args": lambda: subprocess.Popen(args=[sys.executable, "-c", code], env=scrubbed),
+        "tuple": lambda: subprocess.Popen((sys.executable, "-c", code), env=scrubbed),
+        "PathLike first element": lambda: subprocess.Popen([Path(sys.executable), "-c", code], env=scrubbed),
+        "bare str program": lambda: subprocess.Popen(sys.executable, env=scrubbed, stdin=subprocess.DEVNULL),
+        "bare Path program": lambda: subprocess.Popen(Path(sys.executable), env=scrubbed, stdin=subprocess.DEVNULL),
+        "executable": lambda: subprocess.Popen(["anything", "-c", code], executable=sys.executable, env=scrubbed),
+        "shell=True": lambda: subprocess.Popen(f"{sys.executable} -c pass", shell=True, env=scrubbed),
+        "subprocess.run": lambda: subprocess.run([sys.executable, "-c", code], env=scrubbed),
+    }
+    for shape, start in shapes.items():
+        with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+            start()
+        assert not started.exists(), shape
+
+    with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+        asyncio.run(asyncio.create_subprocess_exec(sys.executable, "-c", code, env=scrubbed))
+
+    # No env: the SDK's default environment drops ENV_FILE_PATH.
+    parameters = StdioServerParameters(command=sys.executable, args=["-c", code])
+    with pytest.raises(BaseException) as caught:
+        asyncio.run(stdio_without_env(parameters))
+    assert guarded(caught.value), f"stdio_client without env: {caught.value!r}"
+    assert not started.exists()
+
+
+def test_other_children_with_a_scrubbed_environment_are_allowed():
+    scrubbed = {"PATH": os.environ["PATH"]}
+    assert subprocess.run(["true"], env=scrubbed, timeout=60).returncode == 0
+    assert subprocess.run(["sh", "-c", "true"], env=scrubbed, timeout=60).returncode == 0
+
+
+def blank_or_project_redirects(tmp_path: Path) -> list[str]:
+    link = tmp_path / "link.env"
+    link.symlink_to(REAL_PROJECT_ROOT / ".env")  # dangling where there is no .env: still that path
+    return ["", "   ", "relative.env", str(REAL_PROJECT_ROOT / ".env"), str(link)]
+
+
+def test_an_explicit_blank_or_project_redirect_fails_the_test(tmp_path):
+    for value in blank_or_project_redirects(tmp_path):
+        env = dict(os.environ, ENV_FILE_PATH=value)
+        with pytest.raises(AssertionError, match=re.escape(ENV_FILE_VARIABLE)):
+            subprocess.Popen([sys.executable, "-c", "pass"], env=env)
+        with pytest.raises(AssertionError, match=re.escape(ENV_FILE_VARIABLE)):
+            subprocess.Popen(f"{sys.executable} -c pass", shell=True, env=env)
+
+
+def test_a_project_redirect_padded_with_whitespace_fails_the_test():
+    # The product strips the value, so each of these selects the project .env.
+    real = str(REAL_PROJECT_ROOT / ".env")
+    for value in (real + " ", " " + real, "\t " + real + " \t"):
+        env = dict(os.environ, ENV_FILE_PATH=value)
+        with pytest.raises(AssertionError, match="is the project .env"):
+            subprocess.Popen([sys.executable, "-c", "pass"], env=env)
+        with pytest.raises(AssertionError, match="is the project .env"):
+            subprocess.Popen(f"{sys.executable} -c pass", shell=True, env=env)
+
+
+def test_an_inherited_blank_or_missing_redirect_fails_the_test(monkeypatch):
+    for shell in (False, True):
+        command = f"{sys.executable} -c pass" if shell else [sys.executable, "-c", "pass"]
+        monkeypatch.setenv(ENV_FILE_VARIABLE, "  ")
+        with pytest.raises(AssertionError, match="blank"):
+            subprocess.run(command, shell=shell, timeout=60)
+        monkeypatch.delenv(ENV_FILE_VARIABLE)
+        with pytest.raises(AssertionError, match="missing"):
+            subprocess.run(command, shell=shell, timeout=60)

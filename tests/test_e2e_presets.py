@@ -40,6 +40,8 @@ AGENT_OUTPUT = "2061.03\n"
 
 # Starts a product process unchanged, except that it does not read the project
 # .env, does not sweep other runs' containers, and logs its own container names.
+# It reads the marker file through the inherited ENV_FILE_PATH; the stub only
+# ignores its content.
 BOOTSTRAP = """\
 import os, runpy, sys
 sys.path.insert(0, {root!r})
@@ -195,6 +197,7 @@ def worker_url():
             "PORT": str(port),
             "PYTHONDONTWRITEBYTECODE": "1",
             worker.ALLOW_LOCAL_ENV: "1",
+            "ENV_FILE_PATH": os.environ["ENV_FILE_PATH"],
         },
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

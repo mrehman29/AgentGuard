@@ -11,7 +11,17 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `ENV_FILE_PATH`, read only from the process environment, names the settings file to
+  read in place of the project `.env`. The file gets the same checks as `.env`, and if
+  it does not exist no settings file is read (#65).
+
+### Changed
+
+- The tests and the child processes they start no longer read the project `.env`: they
+  read a marker file through `ENV_FILE_PATH`, and a test fails if the project file is
+  read or a Python child is started without that redirect (#65).
 
 ## [0.1.0]
 
