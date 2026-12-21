@@ -384,30 +384,68 @@ def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
     before = dump(target)
     with pytest.raises(ValueError) as refused:
         storage.restore_database(backup, target, force=True)
-    message = str(refused.value)
-    assert message == (
+    recovery = (
+        "Restore an older backup, or make a copy of this one, drop its four usage triggers"
+        " in the copy and restore the copy: the next start creates them again and adds the"
+        " totals up from the usage rows. To drop them: python -c \"import sqlite3; c ="
+        " sqlite3.connect('COPY'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in"
+        " ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete',"
+        " 'usage_no_replace')]\" (or: sqlite3 COPY 'DROP TRIGGER IF EXISTS"
+        " usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF"
+        " EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace')."
+    )
+    assert str(refused.value) == (
         f"Backup {backup}: its usage totals disagree with its usage rows (1 keys differ),"
-        " so it was edited or damaged. Restore an older backup, or make a copy of this"
-        " one, drop its three usage totals triggers in the copy and restore the copy: the"
-        " next start adds the totals up again from the usage rows. To drop them: python -c"
-        " \"import sqlite3; c = sqlite3.connect('COPY'); [c.execute('DROP TRIGGER ' + t)"
-        " for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete')]\""
-        " (or: sqlite3 COPY 'DROP TRIGGER usage_totals_insert; DROP TRIGGER"
-        " usage_totals_update; DROP TRIGGER usage_totals_delete'). The usage_no_replace"
-        " trigger can stay."
+        f" so it was edited or damaged. {recovery}"
     )
     assert dump(target) == before
     assert not target.with_name("target.db.pre-restore.bak").exists()
-    # The recovery the message gives, as written.
-    copy = tmp_path / "copy-fixed.bak"
-    shutil.copyfile(backup, copy)
-    command = message.split("python -c ")[1].split(" (or:")[0].strip('"')
-    subprocess.run([sys.executable, "-c", command.replace("COPY", str(copy))], check=True)
-    fixed = tmp_path / "fixed.db"
-    storage.restore_database(copy, fixed)
-    use_database(monkeypatch, fixed)
-    budget_store.get_tracker()
-    assert drift(fixed) == []
+    # Its guard altered too, and one of the triggers already gone.
+    altered = tmp_path / "altered.bak"
+    shutil.copyfile(backup, altered)
+    conn = sqlite3.connect(altered)
+    conn.execute("DROP TRIGGER usage_totals_delete")
+    conn.execute("DROP TRIGGER usage_no_replace")
+    conn.execute(
+        storage._USAGE_TRIGGERS["usage_no_replace"].replace("cannot be replaced", "may not")
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError) as refused:
+        storage.restore_database(altered, target, force=True)
+    assert str(refused.value) == (
+        f"Backup {altered}: its trigger usage_no_replace was altered, so its usage totals"
+        f" cannot be trusted. {recovery}"
+    )
+    assert dump(target) == before
+    # The recovery the message gives, as written, in both forms and repeated.
+    command = recovery.split("python -c ")[1].split(" (or:")[0].strip('"')
+    statements = recovery.split("sqlite3 COPY '")[1].split("')")[0]
+
+    def drop_with_python(copy):
+        subprocess.run([sys.executable, "-c", command.replace("COPY", str(copy))], check=True)
+
+    def drop_with_sql(copy):
+        conn = sqlite3.connect(copy)
+        conn.executescript(statements)
+        conn.close()
+
+    for damaged in (backup, altered):
+        for drop in (drop_with_python, drop_with_sql):
+            copy = tmp_path / f"{damaged.stem}-{drop.__name__}.bak"
+            shutil.copyfile(damaged, copy)
+            drop(copy)
+            drop(copy)
+            assert query(copy, "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                               " AND tbl_name = 'usage'") == []
+            fixed = copy.with_suffix(".db")
+            storage.restore_database(copy, fixed)
+            use_database(monkeypatch, fixed)
+            budget_store.get_tracker()
+            assert drift(fixed) == []
+            assert dict(query(fixed, "SELECT name, sql FROM sqlite_master WHERE type ="
+                                     " 'trigger' AND tbl_name = 'usage'")
+                        ) == storage._USAGE_TRIGGERS
 
 
 def test_a_v5_backup_restores_and_the_next_start_builds_totals(tmp_path, monkeypatch):

@@ -244,6 +244,20 @@ def test_a_failed_v6_upgrade_changes_nothing_and_can_be_retried(tmp_path):
     assert_totals_exact(path)
 
 
+def test_an_old_sqlite_is_refused_and_the_ledger_is_unchanged(tmp_path, monkeypatch):
+    path = create_v5_database(tmp_path / "ledger.db")
+    before = dump(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "sqlite_version_info", (3, 29, 0))
+        with pytest.raises(ValueError, match="needs SQLite 3.30 or later"):
+            migrate(path)
+    assert query(path, "PRAGMA user_version") == [(5,)] and dump(path) == before
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 30, 0))
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    # The refused attempt had made its copy: the retry's has a new name.
+    assert len(sorted(tmp_path.glob("ledger.db.v5.bak*"))) == 2
+
+
 TAMPERING = {
     "table dropped": [
         *(f"DROP TRIGGER {name}" for name in storage._USAGE_TRIGGERS),
