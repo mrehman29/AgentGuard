@@ -41,6 +41,10 @@ RETENTION_PAUSE_SEC = 0.125
 # up only after this long without once getting the lock.
 RETENTION_POLL_SEC = 0.001
 RETENTION_LOCK_WAIT_SEC = 60.0
+# How long an upgrade, or the repair of a current ledger at start, asks for the
+# write lock (see begin_immediate). Shorter than UPGRADE_WAIT_SEC, so that a start
+# waiting for another one's upgrade outwaits it.
+MIGRATE_LOCK_WAIT_SEC = 30.0
 
 _V1_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS usage (
@@ -356,10 +360,52 @@ def _only_prune(conn: sqlite3.Connection) -> Iterator[None]:
         os.close(fd)
 
 
+def begin_immediate(
+    conn: sqlite3.Connection,
+    wait_sec: float,
+    stop: threading.Event | None = None,
+    poll_sec: float | None = None,
+) -> bool:
+    """BEGIN IMMEDIATE, asking for the write lock every poll_sec (by default
+    RETENTION_POLL_SEC, read now) until wait_sec has passed. False if stop was set
+    first.
+
+    SQLite's own busy handler sleeps up to 100 ms between tries, and so keeps missing
+    the brief gaps that writers who never pause leave: every writer of the ledger
+    asks this way instead. On giving up it raises "database is locked", as the busy
+    timeout does. The connection's busy_timeout is put back for later statements.
+    """
+    poll = RETENTION_POLL_SEC if poll_sec is None else poll_sec
+    (busy_timeout,) = conn.execute("PRAGMA busy_timeout").fetchone()
+    deadline = time.monotonic() + wait_sec
+    try:
+        conn.execute("PRAGMA busy_timeout = 0")  # no back-off: a miss returns at once
+        try:
+            while stop is None or not stop.is_set():
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return True
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                if stop is None:
+                    time.sleep(poll)
+                else:
+                    stop.wait(poll)
+            return False
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
+    except BaseException:
+        _roll_back(conn)  # the lock may have been taken before the error
+        raise
+
+
 @contextmanager
 def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
-    """BEGIN IMMEDIATE, then COMMIT, or roll back and raise the first error."""
-    conn.execute("BEGIN IMMEDIATE")
+    """BEGIN IMMEDIATE (polled, up to MIGRATE_LOCK_WAIT_SEC), then COMMIT, or roll
+    back and raise the first error.
+    """
+    begin_immediate(conn, MIGRATE_LOCK_WAIT_SEC)
     with _commit_or_roll_back(conn):
         yield
 
@@ -913,25 +959,7 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
 
 def _begin_retention(conn: sqlite3.Connection, stop: threading.Event) -> bool:
     """Take the write lock, polling for it. False if stop was set first."""
-    (busy_timeout,) = conn.execute("PRAGMA busy_timeout").fetchone()
-    deadline = time.monotonic() + RETENTION_LOCK_WAIT_SEC
-    try:
-        conn.execute("PRAGMA busy_timeout = 0")  # no back-off: a miss returns at once
-        try:
-            while not stop.is_set():
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    return True
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc) or time.monotonic() >= deadline:
-                        raise
-                stop.wait(RETENTION_POLL_SEC)
-            return False
-        finally:
-            conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
-    except BaseException:
-        _roll_back(conn)  # the lock may have been taken before the error
-        raise
+    return begin_immediate(conn, RETENTION_LOCK_WAIT_SEC, stop)
 
 
 def _let_writers_in(stop: threading.Event) -> None:
@@ -1051,7 +1079,10 @@ def write_off_estimated(
 
     The operator does this after checking the provider's bill.
     """
-    conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+    if apply:
+        begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
+    else:
+        conn.execute("BEGIN")
     with _commit_or_roll_back(conn):
         now = time.time()
         usage = "estimated = 1 AND written_off_at IS NULL"
@@ -1128,7 +1159,7 @@ def model_blocks(conn: sqlite3.Connection, *, include_cleared: bool = False) -> 
 
 def unblock(conn: sqlite3.Connection, provider: str, model: str) -> int:
     """Clear every block of the model. Rows are kept. Returns how many were open."""
-    conn.execute("BEGIN IMMEDIATE")
+    begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
     with _commit_or_roll_back(conn):
         cleared = conn.execute(
             "UPDATE model_blocks SET cleared_at = ?"
