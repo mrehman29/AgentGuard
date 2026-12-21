@@ -900,3 +900,21 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
         assert (result["refused"], result["failed"]) == (0, 0), result
     assert_all_recorded(path, results)
     assert_exact(path, time.time())
+
+
+# --- T16: the scale script (#59), run small ---
+
+
+def test_the_scale_script_runs_small_and_reports_no_loss(tmp_path):
+    process = subprocess.run(
+        [sys.executable, "scripts/measure_ledger_scale.py", str(tmp_path / "scale"),
+         "--rows", "2000", "--seconds", "2", "--processes", "2", "--threads", "2",
+         "--runs", "1", "--json"],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600,
+    )
+    assert process.returncode == 0, process.stderr
+    found = json.loads(process.stdout)
+    assert (found["lost"], found["drift"], found["ok"]) == (0, 0, True), found
+    assert [size["rows"] for size in found["steps"]] == [0, 2000]
+    [run] = found["runs"]
+    assert run["pairs"] > 0 and run["oracle"] is True

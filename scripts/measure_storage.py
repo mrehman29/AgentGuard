@@ -30,11 +30,15 @@ SECONDS = 5.0
 
 
 def fill(path: Path, rows: int) -> None:
+    """Rows of today, counted by the caps of the day and month (#59): rows dated
+    1970 would be outside every period and measure an empty ledger.
+    """
     conn = sqlite3.connect(path)
+    now = time.time()
     conn.executemany(
         "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
-        " cost_nano, created_at) VALUES (?, 1, 1, 0, 1, 1)",
-        ((f"old-{i % 1000}",) for i in range(rows)),
+        " cost_nano, created_at) VALUES (?, 1, 1, 0, 1, ?)",
+        ((f"old-{i % 1000}", now) for i in range(rows)),
     )
     conn.commit()
     conn.close()
