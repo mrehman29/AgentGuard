@@ -40,19 +40,21 @@ A prune is **not one transaction**. It is a series of short ones, so that calls 
 - A backup during a prune is safe: it copies the ledger as of one committed transaction. Restore refuses while a prune runs.
 - While calls keep the ledger busy, the prune asks for the write lock every millisecond. It stops with `database is locked` only after 60 s without getting it once. Run it again.
 
-It takes time: the pauses alone are 0.125 s for every 500 rows (about 2 minutes for 500,000). Measured on a local ext4 disk with one audit entry per usage row: 100,000 usage rows in 20,000 sessions took 32 s, with no single lock over 0.08 s; 500,000 rows took 2 to 5 minutes depending on the number of sessions and the load, with no single lock over 0.41 s. Another disk will differ.
+It takes time: the pauses alone are 0.125 s for every 500 rows (about 2 minutes for 500,000). Measured before schema 6 on a local ext4 disk with one audit entry per usage row (since schema 6 the totals' triggers also run for each row folded or deleted): 100,000 usage rows in 20,000 sessions took 32 s, with no single lock over 0.08 s; 500,000 rows took 2 to 5 minutes depending on the number of sessions and the load, with no single lock over 0.41 s. Another disk will differ.
 
-The first start of this version on an existing ledger builds the index that finds summaries, in one transaction that grows with the ledger (0.25 s with 500,000 usage rows).
+The first start of this version on an existing ledger builds the index that finds summaries, in one transaction that grows with the ledger (0.25 s with 500,000 usage rows). The first start of schema 6 adds up the usage totals ([below](#upgrading-to-schema-version-6)).
 
-### Known limit: a large ledger under sustained writing
+### Known limit: sustained writing
 
-Every reservation and every commit adds up the whole `usage` table under the write lock. On a large ledger, sustained writing can therefore make calls fail with `database is locked`, **with or without a prune**. At 500,000 usage rows, two threads writing without pause were enough.
+Before schema 6, every reservation and every commit added up the usage rows of the period under the write lock, and on a large ledger sustained writing made calls fail with `database is locked`, with or without a prune ([issue #59](https://github.com/mrehman29/AgentGuard/issues/59)). Since schema 6 they read maintained totals, and every writer asks for the lock every millisecond.
 
+Measured: 500,000 usage rows of the current month, 4 processes of 2 threads writing without pause for 60 s, 3 runs, on a local ext4 disk. No reservation was refused, no commit failed and no call was lost; the slowest reserve and commit pair took 0.92 s. The code before schema 6 had 172 reservations refused, 11 commits failed and 8 calls lost in the same test, with pairs of up to 9.9 s. Details: [server database decision](server_database_decision.md#sustained-writers-at-scale-59).
+
+Outside that load the limit remains:
+
+- More writers, a slower or network disk, a prune, or a long admin reset or write-off (which hold the write lock while the triggers run for each row) can still make a call wait past the 5 s busy timeout.
 - A refused reservation blocks the call.
-- A commit can fail too (it is tried twice). The call is then blocked and a second, smaller write raises its reservation to the known cost. The reservation counts, and turns into estimated spend when it expires. If that write fails as well, it counts at its original amount: any excess over it, and a model block, are lost (logged).
-- A prune does not always help. It shrinks the table only where a group (session, client, reset or not) has several old rows; with one row per session the table stays the same size. A running prune also takes part of the lock time, so failures can start at a lower load.
-
-Tracked in [issue #59](https://github.com/mrehman29/AgentGuard/issues/59); see also the [server database decision](server_database_decision.md).
+- A commit is tried twice. If both fail, the call is blocked and a second, smaller write raises its reservation to the known cost. The reservation counts, and turns into estimated spend when it expires. If that write fails as well, it counts at its original amount: any excess over it, and a model block, are lost (logged).
 
 ### Running Retention Pruning
 
@@ -87,7 +89,7 @@ AgentGuard databases operate in SQLite WAL (Write-Ahead Logging) mode. Copying t
 
 AgentGuard utilizes the **SQLite Online Backup API** (`sqlite3.Connection.backup`), which locks pages safely and writes out a complete, clean, self-contained database file. A backup is written to a temporary file that has permissions `0600` from its creation, and replaces the destination only when complete. The command refuses a destination that is the source, one of the source's journal files, or a ledger that is in use.
 
-Before upgrading an older ledger, startup copies it to `<db>.v4.bak`, `<db>.v3.bak` or `<db>.v2.bak` for a version 4, 3 or 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
+Before upgrading an older ledger, startup copies it to `<db>.v5.bak`, `<db>.v4.bak`, `<db>.v3.bak` or `<db>.v2.bak` for a version 5, 4, 3 or 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
 
 ### Upgrading to schema version 3
 
@@ -105,6 +107,17 @@ Reservations that had already expired at the upgrade count as estimated spend ag
 ### Upgrading to schema version 5
 
 Version 5 (Story #39) adds budget periods: each reservation's creation time (`0.0` for reservations made before it, which count in no period once expired; a live one still counts), the `budget_limits` table of admin overrides, and the `budget_alerts` table of alerts raised. No row is changed or deleted. Stop every process first, as for version 3. **Rolling back:** older code refuses a version 5 ledger; restore the `.v4.bak` copy, losing spend recorded since.
+
+### Upgrading to schema version 6
+
+Version 6 (#59) keeps the ledger's usage totals in the `usage_totals` table: one row per session, per client and UTC day, and per UTC day for the whole ledger. Four triggers on `usage` keep it, in the same transaction as each change to a row: three add and take away each row's part, and `usage_no_replace` refuses an `INSERT OR REPLACE` of an existing row, which would otherwise take a row away without its trigger. Reservations, commits and status reads read these totals instead of adding up the rows, so the time they hold the write lock no longer grows with the ledger. No existing row, column or index changes.
+
+- It needs SQLite 3.24 or later (the image and CI use 3.53.1). An older library is refused before anything changes.
+- Stop every process first, as for version 3. The upgrade copies the ledger to `<db>.v5.bak` and then adds up the totals from the rows, in one transaction that either completes or changes nothing. Measured on a local ext4 disk: 500,000 usage rows (an 88 MB ledger) took 2.7 s, of which the copy took 0.5 s. The next start took 0.16 s.
+- A row whose cost or token count is not a whole number (only an edit outside AgentGuard makes one) stops the upgrade with its id, and nothing changes: correct the row and start again.
+- **Rolling back:** older code refuses a version 6 ledger; restore the `.v5.bak` copy, losing spend recorded since.
+- **A start repairs the totals.** If the `usage_totals` table or one of its triggers is missing or differs from what this version creates (for example after a manual edit), the start logs `the ledger's usage totals cannot be trusted (...)` and adds them up again from the rows, under the write lock: 2.4 s for 500,000 rows on the same disk, during which calls wait (past 5 s, they fail closed). A start waits up to 30 s for the write lock, and then fails. Until a start repairs them, the caps are checked against the stale totals: a dropped trigger lets spend go uncounted by the caps. Do not edit `usage_totals` or its triggers by hand.
+- Admin resets and write-offs of many rows take longer: the triggers run for each row they change (in a probe on a local ext4 disk, a `reset_client` of 100,000 rows took 0.84 s without the triggers and 1.83 s with them), and they hold the write lock throughout.
 
 ### Performing a Hot Online Backup
 
@@ -134,7 +147,7 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5, `budget_limits` and `budget_alerts`) with the columns its version needs, and have `user_version` 0 to 5. An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5, `budget_limits` and `budget_alerts`; at version 6, `usage_totals`) with the columns its version needs, and have `user_version` 0 to 6. At version 6 its usage totals must equal those of its rows, and its usage triggers must be those this version creates (see below). An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
@@ -153,6 +166,20 @@ from core.storage import restore_database
 
 restore_database("backups/guard_state_backup.bak", "data/guard_state.db", force=True)
 ```
+
+#### A backup refused for its usage totals
+
+A version 6 backup whose usage totals disagree with its rows was edited or damaged, and restore refuses it (`its usage totals disagree with its usage rows`, or `its trigger ... was altered`). Restore an older backup if you have one. Otherwise restore a copy of it without the three triggers that keep the totals: the next start adds the totals up again from the rows (and recreates the triggers). The `usage_no_replace` trigger can stay.
+
+```bash
+cp backups/guard_state_backup.bak backups/guard_state_fixed.bak    # the backup itself is left as it was
+.venv/bin/python -c "import sqlite3; c = sqlite3.connect('backups/guard_state_fixed.bak'); [c.execute('DROP TRIGGER ' + t) for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete')]"
+# or, where the sqlite3 shell is installed:
+# sqlite3 backups/guard_state_fixed.bak 'DROP TRIGGER usage_totals_insert; DROP TRIGGER usage_totals_update; DROP TRIGGER usage_totals_delete'
+.venv/bin/python -m core.storage restore backups/guard_state_fixed.bak data/guard_state.db --force
+```
+
+The totals rebuilt this way are those of the backup's rows; whatever was edited in the rows stays.
 
 ---
 

@@ -424,9 +424,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3392 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if the project file is read or a Python child is started without that redirect. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3433 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if the project file is read or a Python child is started without that redirect. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3319 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3360 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
@@ -616,7 +616,7 @@ AgentGuard stores budget reservations, token usage, and audit logs in SQLite (`S
 The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, and restores:
 
 ```bash
-# Migrate database to schema v4 (runs automatically on startup)
+# Migrate database to the current schema, v6 (runs automatically on startup)
 .venv/bin/python -m core.storage migrate
 
 # Export filtered audit entries as NDJSON (admin/operator only)
