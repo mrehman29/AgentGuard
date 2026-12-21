@@ -2,6 +2,7 @@
 lock does not grow with the ledger, and stays exactly the sum of the usage rows.
 """
 
+import json
 import math
 import os
 import random
@@ -9,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -19,7 +21,7 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from core.schemas import TokenUsage
-from storage_helpers import RATES, use_database
+from storage_helpers import RATES, use_database, write_lock
 
 # 2025-12-30T00:00:00Z and 2026-01-01T00:00:00Z: a midnight and a month start.
 MIDNIGHT = 1767052800.0
@@ -731,3 +733,170 @@ def test_status_reads_do_not_grow_with_the_ledger(tmp_path, monkeypatch):
         work += steps_of(tracker, partial(tracker.get_budget_limits, ["k"]))
         largest.append(sum(work))
     assert largest[1] <= 1.2 * largest[0], largest
+
+
+# --- T13 to T15, T26: writers that never pause ---
+
+
+WRITERS = CHILD + """
+import json, sqlite3, threading
+prefix, seconds, threads = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+tracker = budget_store.get_tracker()
+lock = threading.Lock()
+found = {"pairs": 0, "refused": 0, "failed": 0, "worst": 0.0, "committed": []}
+
+def write(number):
+    end = time.monotonic() + seconds
+    count = 0
+    while time.monotonic() < end:
+        count += 1
+        began = time.monotonic()
+        try:
+            held = tracker.reserve(f"{prefix}{number}:{count % 7}", 0.001, rates=RATES, ttl_sec=600)
+        except sqlite3.OperationalError:
+            with lock:
+                found["refused"] += 1
+            continue
+        try:
+            tracker.commit(held, TokenUsage(prompt_tokens=100, candidates_tokens=10))
+        except sqlite3.OperationalError:
+            with lock:
+                found["failed"] += 1
+            continue
+        with lock:
+            found["pairs"] += 1
+            found["committed"].append(held)
+            found["worst"] = max(found["worst"], time.monotonic() - began)
+
+workers = [threading.Thread(target=write, args=(n,)) for n in range(threads)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+print(json.dumps(found))
+"""
+
+
+def collect(processes):
+    found = []
+    for process in processes:
+        out, errors = process.communicate(timeout=120)
+        assert process.returncode == 0, errors
+        found.append(json.loads(out))
+    return found
+
+
+def assert_all_recorded(path, results):
+    """Every committed call has its row, and no reservation is left of it."""
+    committed = [held for result in results for held in result["committed"]]
+    assert committed
+    conn = sqlite3.connect(path)
+    try:
+        marks = ",".join("?" * len(committed))
+        left = conn.execute(f"SELECT COUNT(*) FROM reservations WHERE id IN ({marks})", committed)
+        assert left.fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_writers_that_never_pause_lose_no_commit(tmp_path, monkeypatch):
+    path = busy_ledger(tmp_path / "ledger.db", 5000)
+    before = storage_rows(path, "SELECT COUNT(*) FROM usage")
+    results = collect([child(WRITERS, path, prefix, 3, 2) for prefix in ("p", "q")])
+    for result in results:
+        assert (result["refused"], result["failed"]) == (0, 0), result
+        assert result["worst"] < budget_store.BUSY_TIMEOUT_MS / 1000, result
+    pairs = sum(result["pairs"] for result in results)
+    assert storage_rows(path, "SELECT COUNT(*) FROM usage") == before + pairs
+    assert_all_recorded(path, results)
+    assert_exact(path, time.time())
+
+
+def test_a_write_gives_up_after_the_busy_timeout(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.db"
+    tracker = open_tracker(monkeypatch, path)
+    monkeypatch.setattr(budget_store, "BUSY_TIMEOUT_MS", 300)
+    with write_lock(path):
+        began = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            tracker.reserve("k:w", 0.01, rates=RATES, ttl_sec=60)
+        waited = time.monotonic() - began
+    assert 0.3 <= waited < 3, waited
+    # The connection's own timeout is put back once the lock is held or given up.
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout = 1234")
+    with write_lock(path), pytest.raises(sqlite3.OperationalError, match="locked"):
+        storage.begin_immediate(conn, 0.05)
+    assert conn.execute("PRAGMA busy_timeout").fetchone() == (1234,) and not conn.in_transaction
+    assert storage.begin_immediate(conn, 0.05)
+    assert conn.execute("PRAGMA busy_timeout").fetchone() == (1234,) and conn.in_transaction
+    conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_a_write_gets_in_beside_a_writer_that_hardly_rests(tmp_path, monkeypatch):
+    """The lock is free for 3 ms in every 33: SQLite's own waiters mostly miss that."""
+    path = tmp_path / "ledger.db"
+    tracker = open_tracker(monkeypatch, path)
+    stop, writes = threading.Event(), []
+
+    def write():
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        while not stop.is_set():
+            conn.execute("BEGIN IMMEDIATE")
+            time.sleep(0.03)
+            conn.execute("COMMIT")
+            writes.append(None)
+            time.sleep(0.003)
+        conn.close()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        while len(writes) < 2:
+            time.sleep(0.01)
+        began = len(writes)
+        for _ in range(20):
+            held = tracker.reserve("k:busy", 0.01, rates=RATES, ttl_sec=60)
+            tracker.commit(held, TokenUsage(prompt_tokens=100))
+        # Forty transactions in the writer's gaps: measured, 1 or 2 of its own went by
+        # meanwhile. SQLite's back-off misses most gaps and lets many more go by.
+        assert len(writes) - began < 20, len(writes) - began
+    finally:
+        stop.set()
+        writer.join(timeout=60)
+    assert storage_rows(path, "SELECT COUNT(*) FROM usage") == 20
+    assert_exact(path, time.time())
+
+
+REPAIR = CHILD + """
+from core import budget_store
+budget_store.get_tracker()  # opens, and repairs the totals
+print("opened")
+"""
+
+
+def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch):
+    path = busy_ledger(tmp_path / "ledger.db", 2000)
+    open_tracker(monkeypatch, path)
+    writers = [child(WRITERS, path, prefix, 4, 2) for prefix in ("p", "q")]
+    try:
+        while storage_rows(path, "SELECT COUNT(*) FROM usage WHERE session_id LIKE 'p%'") < 5:
+            time.sleep(0.01)
+        conn = sqlite3.connect(path, isolation_level=None)
+        storage.begin_immediate(conn, 30)
+        conn.execute("DROP TRIGGER usage_totals_insert")  # rows now go uncounted
+        conn.execute("COMMIT")
+        conn.close()
+        time.sleep(0.3)
+        assert storage.usage_totals_drift(sqlite3.connect(path)) != []
+        repair = child(REPAIR, path)
+        out, errors = repair.communicate(timeout=storage.MIGRATE_LOCK_WAIT_SEC + 30)
+        assert repair.returncode == 0 and out.strip() == "opened", errors
+        assert "usage totals cannot be trusted" in errors
+    finally:
+        results = collect(writers)
+    for result in results:
+        assert (result["refused"], result["failed"]) == (0, 0), result
+    assert_all_recorded(path, results)
+    assert_exact(path, time.time())

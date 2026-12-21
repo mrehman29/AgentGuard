@@ -57,6 +57,7 @@ from core.storage import (
     apply_retention,
     audit_page as storage_audit_page,
     backup_database,
+    begin_immediate,
     estimated_report,
     model_blocks,
     month_start,
@@ -692,10 +693,17 @@ class SessionBudgetTracker:
 
     @contextmanager
     def _transaction(self, mode: str = "IMMEDIATE") -> Iterator[sqlite3.Connection]:
-        """IMMEDIATE takes the write lock at once; DEFERRED gives a read snapshot."""
+        """IMMEDIATE takes the write lock at once; DEFERRED gives a read snapshot.
+
+        The write lock is asked for every millisecond, up to the busy timeout:
+        SQLite's own back-off would keep missing the gaps writers leave (#59).
+        """
         connection = self._connect()
         try:
-            connection.execute(f"BEGIN {mode}")
+            if mode == "IMMEDIATE":
+                begin_immediate(connection, BUSY_TIMEOUT_MS / 1000)
+            else:
+                connection.execute(f"BEGIN {mode}")
             yield connection
             connection.execute("COMMIT")
         finally:
