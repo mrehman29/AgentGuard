@@ -53,6 +53,7 @@ from core.storage import (
     ModelBlock,
     RetentionStats,
     WriteOff,
+    _day_of,
     apply_retention,
     audit_page as storage_audit_page,
     backup_database,
@@ -403,6 +404,70 @@ class _Totals:
     tokens: tuple[int, int, int]
 
 
+def _usage_totals(
+    db: sqlite3.Connection, column: str | None, value: str = "", since: float | None = None
+) -> tuple[int, int, int, int, int]:
+    """(spent, estimated, prompt, candidates, thoughts tokens) of the usage rows of a
+    session or a client, or of the whole ledger without a column: read from
+    usage_totals (#59), so the cost does not grow with the ledger. since must be the
+    start of a UTC day. Tokens are kept for sessions only.
+    """
+    if since is not None and (not math.isfinite(since) or since % 86400):
+        raise ValueError("since must be the start of a UTC day")
+    if column == "session_id":
+        if since is not None:
+            raise ValueError("a session's totals have no period")
+        row = db.execute(
+            "SELECT cost_nano, estimated_nano, prompt_tokens, candidates_tokens,"
+            " thoughts_tokens FROM usage_totals"
+            " WHERE scope = 'session' AND target = ? AND day = -1",
+            (value,),
+        ).fetchone()
+        return row or (0, 0, 0, 0, 0)
+    if column is None:
+        scope, target = "global", "*"
+    elif column == "client_id":
+        scope, target = "client", value
+    else:
+        raise ValueError(f"no totals by {column}")
+    # A period is the days from its first on: the row's day decides, as its time did.
+    period, args = ("", ()) if since is None else (" AND day >= ?", (_day_of(since),))
+    spent, estimated = db.execute(
+        "SELECT COALESCE(SUM(cost_nano), 0), COALESCE(SUM(estimated_nano), 0)"
+        f" FROM usage_totals WHERE scope = ? AND target = ?{period}",
+        (scope, target, *args),
+    ).fetchone()
+    return spent, estimated, 0, 0, 0
+
+
+def _reservation_totals(
+    db: sqlite3.Connection,
+    now: float,
+    column: str | None,
+    value: str = "",
+    since: float | None = None,
+) -> tuple[int, int, int]:
+    """(live, measured of expired, unsettled of expired) reservations of a session, a
+    client or the whole ledger. Read each time: expiry comes with time, not a write.
+    """
+    uncleared = column is not None
+    expired = "expires_at <= ?" + (" AND cleared = 0" if uncleared else "")
+    expired_args: tuple = (now,)
+    if since is not None:
+        expired += " AND created_at >= ?"
+        expired_args = (now, since)
+    where, where_args = (f" WHERE {column} = ?", (value,)) if column is not None else ("", ())
+    reserved, measured, unsettled = db.execute(
+        "SELECT COALESCE(SUM(amount_nano) FILTER (WHERE expires_at > ?), 0),"
+        f" COALESCE(SUM(measured_nano) FILTER (WHERE {expired}), 0),"
+        " COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0))"
+        f" FILTER (WHERE {expired} AND written_off_at IS NULL), 0)"
+        f" FROM reservations{where}",
+        (now, *expired_args, *expired_args, *where_args),
+    ).fetchone()
+    return reserved, measured, unsettled
+
+
 def _totals(
     db: sqlite3.Connection,
     now: float,
@@ -418,49 +483,8 @@ def _totals(
     in every period, being in flight now; an expired one in the period it was made
     in, and a settled one in the period it was settled in.
     """
-    uncleared = column is not None
-    prompt = candidates = thoughts = 0  # not totalled for the whole ledger
-    if column is None:
-        period, args = ("", ()) if since is None else (" AND created_at >= ?", (since,))
-        index = "usage_counted" if since is None else "usage_counted_created"
-        # Both from their indexes: this reads every row of the period, in every call.
-        (spent,) = db.execute(
-            f"SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY {index}"
-            f" WHERE written_off_at IS NULL{period}",
-            args,
-        ).fetchone()
-        (estimated,) = db.execute(
-            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
-            f" WHERE estimated = 1 AND written_off_at IS NULL{period}",
-            args,
-        ).fetchone()
-    else:
-        period, args = "", (value,)
-        if since is not None:
-            period, args = " AND created_at >= ?", (value, since)
-        prompt, candidates, thoughts, spent, estimated = db.execute(
-            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
-            " COALESCE(SUM(thoughts_tokens), 0),"
-            " COALESCE(SUM(cost_nano) FILTER (WHERE written_off_at IS NULL), 0),"
-            " COALESCE(SUM(cost_nano)"
-            " FILTER (WHERE estimated = 1 AND written_off_at IS NULL), 0)"
-            f" FROM usage WHERE {column} = ? AND cleared = 0{period}",
-            args,
-        ).fetchone()
-    expired = "expires_at <= ?" + (" AND cleared = 0" if uncleared else "")
-    expired_args: tuple = (now,)
-    if since is not None:
-        expired += " AND created_at >= ?"
-        expired_args = (now, since)
-    where, where_args = (f" WHERE {column} = ?", (value,)) if column is not None else ("", ())
-    reserved, measured, unsettled = db.execute(
-        "SELECT COALESCE(SUM(amount_nano) FILTER (WHERE expires_at > ?), 0),"
-        f" COALESCE(SUM(measured_nano) FILTER (WHERE {expired}), 0),"
-        " COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0))"
-        f" FILTER (WHERE {expired} AND written_off_at IS NULL), 0)"
-        f" FROM reservations{where}",
-        (now, *expired_args, *expired_args, *where_args),
-    ).fetchone()
+    spent, estimated, prompt, candidates, thoughts = _usage_totals(db, column, value, since)
+    reserved, measured, unsettled = _reservation_totals(db, now, column, value, since)
     return _Totals(
         spent + measured + unsettled, estimated + unsettled, reserved,
         (prompt, candidates, thoughts),
@@ -1068,7 +1092,9 @@ class SessionBudgetTracker:
         """
         with self._transaction() as db:
             now = time.time()
-            db.execute("UPDATE usage SET cleared = 1 WHERE session_id = ?", (session_id,))
+            db.execute(
+                "UPDATE usage SET cleared = 1 WHERE session_id = ? AND cleared = 0", (session_id,)
+            )
             db.execute(
                 "UPDATE reservations SET cleared = 1 WHERE session_id = ? AND expires_at <= ?",
                 (session_id, now),
@@ -1086,7 +1112,9 @@ class SessionBudgetTracker:
         Never alters global spend.
         """
         with self._transaction() as db:
-            db.execute("UPDATE usage SET cleared = 1 WHERE client_id = ?", (client_id,))
+            db.execute(
+                "UPDATE usage SET cleared = 1 WHERE client_id = ? AND cleared = 0", (client_id,)
+            )
             db.execute(
                 "UPDATE reservations SET cleared = 1 WHERE client_id = ? AND expires_at <= ?",
                 (client_id, time.time()),
