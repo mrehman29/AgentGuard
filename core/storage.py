@@ -1741,6 +1741,8 @@ def _verify_backup(backup: Path) -> None:
         if version >= 5:
             tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
             tables |= _V5_TABLES
+        if version >= 6:
+            tables["usage_totals"] = set(_TOTALS_COLUMNS)
         for table, base in tables.items():
             if not _table_exists(conn, table):
                 raise ValueError(f"Backup file missing required table: {table}")
@@ -1755,8 +1757,47 @@ def _verify_backup(backup: Path) -> None:
                 )
         if version >= 4:
             _triggers_to_create(conn)
+        if version >= 6:
+            _check_backup_totals(conn, backup)
     finally:
         conn.close()
+
+
+# How to restore a backup whose usage totals cannot be trusted: without the three
+# triggers that keep them, the next start adds them up again from the rows.
+_TOTALS_RECOVERY = (
+    "Restore an older backup, or make a copy of this one, drop its three usage totals"
+    " triggers in the copy and restore the copy: the next start adds the totals up again"
+    " from the usage rows. To drop them: python -c \"import sqlite3; c ="
+    " sqlite3.connect('COPY'); [c.execute('DROP TRIGGER ' + t) for t in"
+    " ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete')]\""
+    " (or: sqlite3 COPY 'DROP TRIGGER usage_totals_insert; DROP TRIGGER"
+    " usage_totals_update; DROP TRIGGER usage_totals_delete'). The usage_no_replace"
+    " trigger can stay."
+)
+
+
+def _check_backup_totals(conn: sqlite3.Connection, backup: Path) -> None:
+    """A v6 backup's usage totals must be those of its rows, unless the triggers
+    that keep them are missing: the next start then adds them up again.
+    """
+    found = dict(conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'usage'"
+    ).fetchall())
+    for name, ddl in _USAGE_TRIGGERS.items():
+        if name in found and _normal_sql(found[name] or "") != _normal_sql(ddl):
+            raise ValueError(
+                f"Backup {backup}: its trigger {name} was altered, so its usage totals"
+                f" cannot be trusted. {_TOTALS_RECOVERY}"
+            )
+    if not all(name in found for name in _USAGE_MAINTAINERS):
+        return
+    drift = usage_totals_drift(conn)
+    if drift:
+        raise ValueError(
+            f"Backup {backup}: its usage totals disagree with its usage rows"
+            f" ({len(drift)} keys differ), so it was edited or damaged. {_TOTALS_RECOVERY}"
+        )
 
 
 def _open_exclusive(target: Path) -> sqlite3.Connection:

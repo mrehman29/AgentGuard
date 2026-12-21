@@ -1,10 +1,13 @@
 """Online backup and restore (#41 AC3)."""
 
 import asyncio
+import gc
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -12,7 +15,8 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
-    USAGE, V2_DUMP, create_ledger, create_v1_database, dump, query, reserve, use_database,
+    USAGE, V2_DUMP, create_ledger, create_v1_database, create_v5_database, drift, dump, query,
+    reserve, use_database,
 )
 
 
@@ -327,3 +331,91 @@ async def test_async_backup(tmp_path, monkeypatch):
     async with asyncio.timeout(10):
         copy = await budget_store.get_tracker().abackup(tmp_path / "async.bak")
     assert mode(copy) == 0o600
+
+
+# --- Schema v6: maintained usage totals (#59) ---
+
+
+def v6_ledger(tmp_path, monkeypatch):
+    """A ledger with totals left without rows: a reset, then a prune of old rows."""
+    path = tmp_path / "ledger.db"
+    use_database(monkeypatch, path)
+    tracker = budget_store.get_tracker()
+    for session in ("k:a", "k:b", "solo"):
+        held = reserve(tracker, session, 0.01)
+        tracker.commit(held, USAGE)
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens,"
+        " thoughts_tokens, cost_nano, created_at) VALUES (?, 'k', 1, 1, 1, ?, ?)",
+        [(f"k:old{n % 3}", 1000 + n, time.time() - 40 * 86400) for n in range(12)],
+    )
+    conn.commit()
+    conn.close()
+    tracker.reset_client("k")
+    tracker.apply_retention(30)
+    assert query(path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") != [(0,)]
+    return tracker, path
+
+
+def test_a_v6_backup_restores_with_exact_totals(tmp_path, monkeypatch):
+    tracker, _ = v6_ledger(tmp_path, monkeypatch)
+    backup = tracker.backup(tmp_path / "copy.bak")
+    target = tmp_path / "restored.db"
+    storage.restore_database(backup, target)
+    assert drift(target) == [] and dump(target) == dump(backup)
+
+
+def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
+    tracker, path = v6_ledger(tmp_path, monkeypatch)
+    backup = tracker.backup(tmp_path / "copy.bak")
+    conn = sqlite3.connect(backup)
+    conn.execute(
+        "UPDATE usage_totals SET cost_nano = cost_nano + 1 WHERE (scope, target, day) ="
+        " (SELECT scope, target, day FROM usage_totals WHERE scope = 'global' LIMIT 1)"
+    )
+    conn.commit()
+    conn.close()
+    budget_store._tracker = None
+    del tracker
+    gc.collect()  # lets go of the ledger's lock
+    target = tmp_path / "target.db"
+    shutil.copyfile(path, target)
+    before = dump(target)
+    with pytest.raises(ValueError) as refused:
+        storage.restore_database(backup, target, force=True)
+    message = str(refused.value)
+    assert message == (
+        f"Backup {backup}: its usage totals disagree with its usage rows (1 keys differ),"
+        " so it was edited or damaged. Restore an older backup, or make a copy of this"
+        " one, drop its three usage totals triggers in the copy and restore the copy: the"
+        " next start adds the totals up again from the usage rows. To drop them: python -c"
+        " \"import sqlite3; c = sqlite3.connect('COPY'); [c.execute('DROP TRIGGER ' + t)"
+        " for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete')]\""
+        " (or: sqlite3 COPY 'DROP TRIGGER usage_totals_insert; DROP TRIGGER"
+        " usage_totals_update; DROP TRIGGER usage_totals_delete'). The usage_no_replace"
+        " trigger can stay."
+    )
+    assert dump(target) == before
+    assert not target.with_name("target.db.pre-restore.bak").exists()
+    # The recovery the message gives, as written.
+    copy = tmp_path / "copy-fixed.bak"
+    shutil.copyfile(backup, copy)
+    command = message.split("python -c ")[1].split(" (or:")[0].strip('"')
+    subprocess.run([sys.executable, "-c", command.replace("COPY", str(copy))], check=True)
+    fixed = tmp_path / "fixed.db"
+    storage.restore_database(copy, fixed)
+    use_database(monkeypatch, fixed)
+    budget_store.get_tracker()
+    assert drift(fixed) == []
+
+
+def test_a_v5_backup_restores_and_the_next_start_builds_totals(tmp_path, monkeypatch):
+    backup = create_v5_database(tmp_path / "v5.bak")
+    target = tmp_path / "ledger.db"
+    storage.restore_database(backup, target)
+    assert query(target, "PRAGMA user_version") == [(5,)]
+    use_database(monkeypatch, target)
+    budget_store.get_tracker()
+    assert query(target, "PRAGMA user_version") == [(storage.CURRENT_SCHEMA_VERSION,)]
+    assert drift(target) == [] and (tmp_path / "ledger.db.v5.bak").exists()
