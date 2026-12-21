@@ -229,7 +229,12 @@ def test_restore_accepts_versions_0_to_3(tmp_path, version):
     "sql,message",
     [
         ("DROP TABLE session_caps", "missing required table"),
-        ("ALTER TABLE usage DROP COLUMN thoughts_tokens", "missing columns: thoughts_tokens"),
+        # The usage triggers read the column, so a backup without it has none.
+        (
+            "DROP TRIGGER usage_totals_insert; DROP TRIGGER usage_totals_update;"
+            " DROP TRIGGER usage_totals_delete; ALTER TABLE usage DROP COLUMN thoughts_tokens",
+            "missing columns: thoughts_tokens",
+        ),
         ("ALTER TABLE reservations DROP COLUMN usd_to_gbp", "missing columns: usd_to_gbp"),
         ("PRAGMA user_version = 9", "Unsupported backup schema version"),
         ("DROP TABLE model_blocks", "missing required table: model_blocks"),
@@ -239,8 +244,7 @@ def test_restore_accepts_versions_0_to_3(tmp_path, version):
 def test_restore_rejects_an_unusable_backup(ledgers, sql, message):
     backup, target = ledgers
     conn = sqlite3.connect(backup)
-    conn.execute(sql)
-    conn.commit()
+    conn.executescript(sql)
     conn.close()
     before = dump(target)
     with pytest.raises(ValueError, match=message):

@@ -22,7 +22,7 @@ from core.schemas import OwaspTag, Stage
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 # An upgrade needs the ledger to itself. A starting process refuses after this long
 # if others keep the ledger open, and waits this long for another one's upgrade
@@ -271,6 +271,121 @@ _V5_TABLES = {
     "budget_alerts": {"scope", "target", "window", "period_key", "threshold_pct", "triggered_at"},
 }
 
+# Schema v6 (#59): the totals of usage, kept by triggers, so that what a reservation
+# or a commit reads under the write lock does not grow with the ledger. One row per
+# (scope, target, day): scope 'global' (target '*', every row, cleared or not),
+# 'client' (target client_id, rows not cleared) and 'session' (target session_id,
+# rows not cleared, day -1: no period). day is the UTC day number of created_at.
+# Amounts exclude written-off rows, as the caps do; tokens are kept for sessions
+# only, the one scope that reads them. The CHECKs turn an integer overflow, which
+# SQLite's + would make a float, into an error. Written without IF NOT EXISTS:
+# SQLite keeps this text in sqlite_master, and open compares it.
+_USAGE_TOTALS = """CREATE TABLE usage_totals (
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    cost_nano INTEGER NOT NULL CHECK (typeof(cost_nano) = 'integer'),
+    estimated_nano INTEGER NOT NULL CHECK (typeof(estimated_nano) = 'integer'),
+    prompt_tokens INTEGER NOT NULL CHECK (typeof(prompt_tokens) = 'integer'),
+    candidates_tokens INTEGER NOT NULL CHECK (typeof(candidates_tokens) = 'integer'),
+    thoughts_tokens INTEGER NOT NULL CHECK (typeof(thoughts_tokens) = 'integer'),
+    rows INTEGER NOT NULL CHECK (typeof(rows) = 'integer'),
+    PRIMARY KEY (scope, target, day)
+) WITHOUT ROWID"""
+_TOTALS_COLUMNS = (
+    "scope", "target", "day", "cost_nano", "estimated_nano",
+    "prompt_tokens", "candidates_tokens", "thoughts_tokens", "rows",
+)
+SECONDS_PER_DAY = 86400
+# The UTC day number of a time: floor(t / 86400). Division can round up to the next
+# whole number just before midnight; the comparison takes that back.
+_DAY_SQL = "(CAST({t} / 86400 AS INTEGER) - (CAST({t} / 86400 AS INTEGER) * 86400 > {t}))"
+
+
+def _day_of(timestamp: float) -> int:
+    """The UTC day number of timestamp, exactly as _DAY_SQL computes it."""
+    day = int(timestamp / SECONDS_PER_DAY)  # toward zero, as CAST
+    return day - (day * SECONDS_PER_DAY > timestamp)
+
+
+def _contribution(row: str, sign: str) -> str:
+    """The UPSERTs that add (sign "") or subtract (sign "-") one usage row's part."""
+    day = _DAY_SQL.format(t=f"{row}.created_at")
+    cost = f"CASE WHEN {row}.written_off_at IS NULL THEN {row}.cost_nano ELSE 0 END"
+    estimated = (
+        f"CASE WHEN {row}.estimated = 1 AND {row}.written_off_at IS NULL"
+        f" THEN {row}.cost_nano ELSE 0 END"
+    )
+    tokens = (
+        f"{sign}{row}.prompt_tokens, {sign}{row}.candidates_tokens,"
+        f" {sign}{row}.thoughts_tokens"
+    )
+    statements = []
+    # The WHERE of each says when the row counts in that scope.
+    for scope, target, when, day_of, token_sums in (
+        ("global", "'*'", "1", day, "0, 0, 0"),
+        ("client", f"{row}.client_id", f"{row}.client_id IS NOT NULL AND {row}.cleared = 0",
+         day, "0, 0, 0"),
+        ("session", f"{row}.session_id", f"{row}.cleared = 0", "-1", tokens),
+    ):
+        statements.append(
+            "INSERT INTO usage_totals (scope, target, day, cost_nano, estimated_nano,"
+            " prompt_tokens, candidates_tokens, thoughts_tokens, rows)"
+            f" SELECT '{scope}', {target}, {day_of}, {sign}({cost}), {sign}({estimated}),"
+            f" {token_sums}, {sign}1 WHERE {when}"
+            " ON CONFLICT (scope, target, day) DO UPDATE SET"
+            " cost_nano = cost_nano + excluded.cost_nano,"
+            " estimated_nano = estimated_nano + excluded.estimated_nano,"
+            " prompt_tokens = prompt_tokens + excluded.prompt_tokens,"
+            " candidates_tokens = candidates_tokens + excluded.candidates_tokens,"
+            " thoughts_tokens = thoughts_tokens + excluded.thoughts_tokens,"
+            " rows = rows + excluded.rows;"
+        )
+    return " ".join(statements)
+
+
+# The three that keep usage_totals, and a guard: INSERT OR REPLACE would remove the
+# old row without a delete trigger (recursive_triggers is off), so it is refused.
+# Written without IF NOT EXISTS, and compared at open, like _TRIGGERS.
+_USAGE_MAINTAINERS = ("usage_totals_insert", "usage_totals_update", "usage_totals_delete")
+_USAGE_TRIGGERS = {
+    "usage_totals_insert": (
+        "CREATE TRIGGER usage_totals_insert AFTER INSERT ON usage"
+        f" BEGIN {_contribution('NEW', '')} END"
+    ),
+    "usage_totals_update": (
+        "CREATE TRIGGER usage_totals_update AFTER UPDATE OF session_id, client_id,"
+        " prompt_tokens, candidates_tokens, thoughts_tokens, cost_nano, cleared,"
+        " created_at, estimated, written_off_at ON usage"
+        f" BEGIN {_contribution('OLD', '-')} {_contribution('NEW', '')} END"
+    ),
+    "usage_totals_delete": (
+        "CREATE TRIGGER usage_totals_delete AFTER DELETE ON usage"
+        f" BEGIN {_contribution('OLD', '-')} END"
+    ),
+    "usage_no_replace": (
+        "CREATE TRIGGER usage_no_replace BEFORE INSERT ON usage"
+        " WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM usage WHERE id = NEW.id)"
+        " BEGIN SELECT RAISE(ABORT, 'usage rows cannot be replaced'); END"
+    ),
+}
+
+# What usage_totals must hold: the same parts, added up from the rows.
+_COUNTED = "CASE WHEN written_off_at IS NULL THEN cost_nano ELSE 0 END"
+_ESTIMATED = "CASE WHEN estimated = 1 AND written_off_at IS NULL THEN cost_nano ELSE 0 END"
+_EXPECTED_TOTALS = (
+    f"SELECT 'global', '*', {_DAY_SQL.format(t='created_at')} AS d,"
+    f" SUM({_COUNTED}), SUM({_ESTIMATED}), 0, 0, 0, COUNT(*) FROM usage GROUP BY d"
+    " UNION ALL"
+    f" SELECT 'client', client_id, {_DAY_SQL.format(t='created_at')} AS d,"
+    f" SUM({_COUNTED}), SUM({_ESTIMATED}), 0, 0, 0, COUNT(*) FROM usage"
+    " WHERE client_id IS NOT NULL AND cleared = 0 GROUP BY client_id, d"
+    " UNION ALL"
+    f" SELECT 'session', session_id, -1, SUM({_COUNTED}), SUM({_ESTIMATED}),"
+    " SUM(prompt_tokens), SUM(candidates_tokens), SUM(thoughts_tokens), COUNT(*)"
+    " FROM usage WHERE cleared = 0 GROUP BY session_id"
+)
+
 _SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -503,10 +618,12 @@ def _snapshot(source: sqlite3.Connection, dest: Path, *, overwrite: bool) -> Non
 
 
 def _backup_before_upgrade(db_file: Path, version: int) -> Path:
-    """Copy the database to <db>.v4.bak, .v3.bak or .v2.bak (.v1.bak for an older
-    ledger), or to a new name if that one is taken.
+    """Copy the database to <db>.v5.bak, .v4.bak, .v3.bak or .v2.bak (.v1.bak for an
+    older ledger), or to a new name if that one is taken.
     """
-    bak_path = db_file.with_name(f"{db_file.name}.v{version if version in (2, 3, 4) else 1}.bak")
+    bak_path = db_file.with_name(
+        f"{db_file.name}.v{version if version in (2, 3, 4, 5) else 1}.bak"
+    )
     # A second connection: backing up from the one holding BEGIN IMMEDIATE deadlocks.
     source = sqlite3.connect(db_file, timeout=10.0)
     try:
@@ -569,6 +686,8 @@ def _is_current(conn: sqlite3.Connection) -> bool:
         return False
     if not _summary_index_current(conn):
         return False
+    if _usage_totals_problems(conn):
+        return False
     _check_rate_columns(conn)
     return not _triggers_to_create(conn)
 
@@ -630,6 +749,136 @@ def _add_v5(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
     conn.execute(_BUDGET_LIMITS)
     conn.execute(_BUDGET_ALERTS)
+
+
+def rebuild_usage_totals(conn: sqlite3.Connection) -> None:
+    """Add usage_totals up again from the usage rows, in the caller's transaction.
+
+    Refuses a row whose amount or token count is not a whole number: totals of
+    those would not be exact. One pass over usage.
+    """
+    found = conn.execute(
+        "SELECT id FROM usage WHERE typeof(cost_nano) != 'integer'"
+        " OR typeof(prompt_tokens) != 'integer' OR typeof(candidates_tokens) != 'integer'"
+        " OR typeof(thoughts_tokens) != 'integer' LIMIT 1"
+    ).fetchone()
+    if found is not None:
+        raise ValueError(
+            f"usage row {found[0]} holds a non-integer amount or token count, so the"
+            " ledger's totals cannot be built. Correct that row (whole nano-pounds and"
+            " tokens), or restore the ledger from a backup, then start again."
+        )
+    conn.execute("DELETE FROM usage_totals")
+    conn.execute(f"INSERT INTO usage_totals ({', '.join(_TOTALS_COLUMNS)}) {_EXPECTED_TOTALS}")
+
+
+def usage_totals_drift(conn: sqlite3.Connection) -> list[tuple[tuple, tuple | None, tuple | None]]:
+    """Where usage_totals differs from the totals of the usage rows: (key, kept,
+    expected) for each key, sorted. Empty when exact. Reads only.
+
+    A kept key with no rows and nothing in it (left by a reset, a write-off or a
+    prune) is not a difference; one with no rows but an amount is.
+    """
+    columns = ", ".join(_TOTALS_COLUMNS)
+    kept = {row[:3]: row[3:] for row in conn.execute(f"SELECT {columns} FROM usage_totals")}
+    expected = {row[:3]: row[3:] for row in conn.execute(_EXPECTED_TOTALS)}
+    empty = (0,) * (len(_TOTALS_COLUMNS) - 3)
+    drift = []
+    for key in sorted(kept.keys() | expected.keys(), key=repr):
+        have, want = kept.get(key), expected.get(key)
+        if want is None and have == empty:
+            continue
+        if have != want:
+            drift.append((key, have, want))
+    return drift
+
+
+def direct_totals(
+    conn: sqlite3.Connection, column: str | None, value: str = "", since: float | None = None
+) -> tuple[int, int, int, int, int]:
+    """(spent, estimated, prompt, candidates, thoughts tokens) of the usage rows of a
+    session or a client, or of the whole ledger without a column, added up from the
+    rows themselves: the sums the ledger made before schema v6, kept to check
+    usage_totals against. Tokens are 0 for the whole ledger. Reads every row counted.
+    """
+    if column is None:
+        period, args = ("", ()) if since is None else (" AND created_at >= ?", (since,))
+        index = "usage_counted" if since is None else "usage_counted_created"
+        (spent,) = conn.execute(
+            f"SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY {index}"
+            f" WHERE written_off_at IS NULL{period}",
+            args,
+        ).fetchone()
+        (estimated,) = conn.execute(
+            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
+            f" WHERE estimated = 1 AND written_off_at IS NULL{period}",
+            args,
+        ).fetchone()
+        return spent, estimated, 0, 0, 0
+    if column not in ("session_id", "client_id"):
+        raise ValueError(f"no totals by {column}")
+    period, args2 = "", (value,)
+    if since is not None:
+        period, args2 = " AND created_at >= ?", (value, since)
+    prompt, candidates, thoughts, spent, estimated = conn.execute(
+        "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(candidates_tokens), 0),"
+        " COALESCE(SUM(thoughts_tokens), 0),"
+        " COALESCE(SUM(cost_nano) FILTER (WHERE written_off_at IS NULL), 0),"
+        " COALESCE(SUM(cost_nano)"
+        " FILTER (WHERE estimated = 1 AND written_off_at IS NULL), 0)"
+        f" FROM usage WHERE {column} = ? AND cleared = 0{period}",
+        args2,
+    ).fetchone()
+    return spent, estimated, prompt, candidates, thoughts
+
+
+def _usage_totals_problems(conn: sqlite3.Connection) -> list[str]:
+    """Why usage_totals cannot be trusted: its table or a trigger missing or changed.
+    Reads only.
+    """
+    found = dict(conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE (type = 'table' AND name = 'usage_totals')"
+        " OR (type = 'trigger' AND tbl_name = 'usage')"
+    ).fetchall())
+    problems = []
+    for name, ddl in (("usage_totals", _USAGE_TOTALS), *_USAGE_TRIGGERS.items()):
+        if name not in found:
+            problems.append(f"{name} is missing")
+        elif _normal_sql(found[name] or "") != _normal_sql(ddl):
+            problems.append(f"{name} was altered")
+    return problems
+
+
+def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
+    """Idempotent: usage_totals and its triggers. On an upgrade the totals are always
+    built from the rows; on a current ledger only if the table or a trigger is
+    missing or was altered, which is then logged.
+    """
+    if sqlite3.sqlite_version_info < (3, 24, 0):
+        raise ValueError(
+            f"The ledger needs SQLite 3.24 or later; this Python has {sqlite3.sqlite_version}."
+        )
+    problems = _usage_totals_problems(conn)
+    if not upgrading and not problems:
+        return
+    if problems and not upgrading:
+        logger.error(
+            "the ledger's usage totals cannot be trusted (%s); they are added up again"
+            " from the usage rows", "; ".join(problems),
+        )
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_totals'"
+    ).fetchone()
+    if table is not None and _normal_sql(table[0] or "") != _normal_sql(_USAGE_TOTALS):
+        conn.execute("DROP TABLE usage_totals")
+        table = None
+    if table is None:
+        conn.execute(_USAGE_TOTALS)
+    for name in _USAGE_TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    rebuild_usage_totals(conn)
+    for ddl in _USAGE_TRIGGERS.values():
+        conn.execute(ddl)
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -701,10 +950,10 @@ def _report_expired(conn: sqlite3.Connection, count: int, total_nano: int) -> No
 
 
 def migrate_database(conn: sqlite3.Connection) -> int:
-    """Migrate the database to schema v5 in a single atomic transaction.
+    """Migrate the database to schema v6 in a single atomic transaction.
 
-    Before altering an existing ledger, copies it to <db>.v4.bak, .v3.bak, .v2.bak or .v1.bak
-    (mode 0600), or to a new name if that exists. Refuses
+    Before altering an existing ledger, copies it to <db>.v5.bak, .v4.bak, .v3.bak,
+    .v2.bak or .v1.bak (mode 0600), or to a new name if that exists. Refuses
     user_version > CURRENT_SCHEMA_VERSION. Existing rows get no client: client
     names are never read out of old keys. They get no audit data either.
 
@@ -725,6 +974,7 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             _check_rate_columns(conn)
             _add_v4(conn, upgrading=False)
             _add_v5(conn)
+            _add_v6(conn, upgrading=False)
             return version
 
         db_file = _get_db_file_path(conn)
@@ -758,12 +1008,14 @@ def migrate_database(conn: sqlite3.Connection) -> int:
             expired = _upgrade_to_v3(conn, now)
         _add_v4(conn, upgrading=True)
         _add_v5(conn)
+        _add_v6(conn, upgrading=True)  # last: a rebuild of usage drops its triggers
         applied = (
             (1, "Baseline v1.0 schema"),
             (2, "Schema v2: client accounting, timestamps, rate storage"),
             (3, "Schema v3: integer money, estimated spend, model blocks"),
             (4, "Schema v4: audit trail columns, append-only entries"),
             (5, "Schema v5: budget periods, limits and alerts"),
+            (6, "Schema v6: maintained usage totals"),
         )
         conn.executemany(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, description)"
@@ -1551,7 +1803,7 @@ def restore_database(
 
     Checks:
     - Backup exists, passes PRAGMA integrity_check and has the required tables and
-      columns for its version, with user_version in (0, 1, 2, 3, 4, 5).
+      columns for its version, with user_version in (0, 1, 2, 3, 4, 5, 6).
     - If target exists, requires force=True.
     - No process holds the ledger's lock file and no SQLite connection holds the
       database; both stay locked until the restore ends.
