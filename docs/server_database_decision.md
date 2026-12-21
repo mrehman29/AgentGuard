@@ -59,8 +59,13 @@ The code before #59 (schema 5), same session:
 | 500,000 | 1 | 5 | 10 | 203.5 | 298.5 | 53.9 | 0 |
 | 500,000 | 4 | 6 | 12 | 175.6 | 3805.8 | 60.9 | 2 |
 
-The empty-ledger rows vary widely between runs (compare 0 rows, 1 process, in the
-two tables); the change with the ledger's size does not.
+**On a small ledger, 4 busy processes trade median speed for a shorter tail.** Two more
+interleaved runs of each code agreed with the tables. With 0 and 10,000 rows and 4
+processes, the median pair is slower than before #59 (about 70-85 ms against 9-20 ms),
+and on the empty ledger throughput is lower (44-49 pairs/s against 55-89). The 99th
+percentile fell from 0.6-2.4 s to under 0.3 s. The cause is asking for the lock every
+millisecond: writers take turns, where SQLite's back-off let one writer run ahead while
+the others slept. The 1-process rows vary between runs.
 
 ### Sustained writers at scale (#59)
 

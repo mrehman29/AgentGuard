@@ -89,7 +89,7 @@ AgentGuard databases operate in SQLite WAL (Write-Ahead Logging) mode. Copying t
 
 AgentGuard utilizes the **SQLite Online Backup API** (`sqlite3.Connection.backup`), which locks pages safely and writes out a complete, clean, self-contained database file. A backup is written to a temporary file that has permissions `0600` from its creation, and replaces the destination only when complete. The command refuses a destination that is the source, one of the source's journal files, or a ledger that is in use.
 
-Before upgrading an older ledger, startup copies it to `<db>.v5.bak`, `<db>.v4.bak`, `<db>.v3.bak` or `<db>.v2.bak` for a version 5, 4, 3 or 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten.
+Before upgrading an older ledger, startup copies it to `<db>.v5.bak`, `<db>.v4.bak`, `<db>.v3.bak` or `<db>.v2.bak` for a version 5, 4, 3 or 2 ledger, or `<db>.v1.bak` for an older one. If that name is taken, the copy gets a new name, such as `<db>.v2.bak.<number>`; existing copies are never overwritten. A failed upgrade leaves its copy behind, so take the name from the successful upgrade's log line, `backed up the ledger to ...`.
 
 ### Upgrading to schema version 3
 
@@ -112,11 +112,11 @@ Version 5 (Story #39) adds budget periods: each reservation's creation time (`0.
 
 Version 6 (#59) keeps the ledger's usage totals in the `usage_totals` table: one row per session, per client and UTC day, and per UTC day for the whole ledger. Four triggers on `usage` keep it, in the same transaction as each change to a row: three add and take away each row's part, and `usage_no_replace` refuses an `INSERT OR REPLACE` of an existing row, which would otherwise take a row away without its trigger. Reservations, commits and status reads read these totals instead of adding up the rows, so the time they hold the write lock no longer grows with the ledger. No existing row, column or index changes.
 
-- It needs SQLite 3.24 or later (the image and CI use 3.53.1). An older library is refused before anything changes.
+- It needs SQLite 3.30 or later (the image and CI use 3.53.1). With an older library the upgrade is refused and the ledger is unchanged; the copy described next may already have been made.
 - Stop every process first, as for version 3. The upgrade copies the ledger to `<db>.v5.bak` and then adds up the totals from the rows, in one transaction that either completes or changes nothing. Measured on a local ext4 disk: 500,000 usage rows (an 88 MB ledger) took 2.7 s, of which the copy took 0.5 s. The next start took 0.16 s.
 - A row whose cost or token count is not a whole number (only an edit outside AgentGuard makes one) stops the upgrade with its id, and nothing changes: correct the row and start again.
-- **Rolling back:** older code refuses a version 6 ledger; restore the `.v5.bak` copy, losing spend recorded since.
-- **A start repairs the totals.** If the `usage_totals` table or one of its triggers is missing or differs from what this version creates (for example after a manual edit), the start logs `the ledger's usage totals cannot be trusted (...)` and adds them up again from the rows, under the write lock: 2.4 s for 500,000 rows on the same disk, during which calls wait (past 5 s, they fail closed). A start waits up to 30 s for the write lock, and then fails. Until a start repairs them, the caps are checked against the stale totals: a dropped trigger lets spend go uncounted by the caps. Do not edit `usage_totals` or its triggers by hand.
+- **Rolling back:** older code refuses a version 6 ledger; restore the copy that the successful upgrade named in its log line (`backed up the ledger to ...`), losing spend recorded since. It is `<db>.v5.bak`, or `<db>.v5.bak.<number>` if an earlier failed attempt had already taken the plain name; the plain one is then the older copy.
+- **A start repairs the totals.** If the `usage_totals` table or one of its triggers is missing or differs from what this version creates (for example after a manual edit), the start logs `the ledger's usage totals cannot be trusted (...)` and adds them up again from the rows, under the write lock: 2.4 s for 500,000 rows on the same disk, during which calls wait (past 5 s, they fail closed). A start waits up to 30 s for the write lock, and then fails. Until a start repairs them, the caps are checked against the stale totals: a dropped trigger lets spend go uncounted by the caps. Do not edit `usage_totals` or its triggers by hand. Do not change the `id` of a usage row either: `usage_no_replace` covers `INSERT OR REPLACE` only, and `UPDATE OR REPLACE usage SET id = <existing id>` removes the row that had that id without its delete trigger. The totals then drift, and no start notices, because the triggers are intact (a guard is tracked in #92).
 - Admin resets and write-offs of many rows take longer: the triggers run for each row they change (in a probe on a local ext4 disk, a `reset_client` of 100,000 rows took 0.84 s without the triggers and 1.83 s with them), and they hold the write lock throughout.
 
 ### Performing a Hot Online Backup
@@ -147,7 +147,7 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5, `budget_limits` and `budget_alerts`; at version 6, `usage_totals`) with the columns its version needs, and have `user_version` 0 to 6. At version 6 its usage totals must equal those of its rows, and its usage triggers must be those this version creates (see below). An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5+, `budget_limits` and `budget_alerts`; at version 6, `usage_totals`) with the columns its version needs, and have `user_version` 0 to 6. At version 6 its usage totals must equal those of its rows, and its usage triggers must be those this version creates (see below). An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
 4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
@@ -169,13 +169,13 @@ restore_database("backups/guard_state_backup.bak", "data/guard_state.db", force=
 
 #### A backup refused for its usage totals
 
-A version 6 backup whose usage totals disagree with its rows was edited or damaged, and restore refuses it (`its usage totals disagree with its usage rows`, or `its trigger ... was altered`). Restore an older backup if you have one. Otherwise restore a copy of it without the three triggers that keep the totals: the next start adds the totals up again from the rows (and recreates the triggers). The `usage_no_replace` trigger can stay.
+A version 6 backup whose usage totals disagree with its rows was edited or damaged, and restore refuses it (`its usage totals disagree with its usage rows`, or `its trigger ... was altered`). Restore an older backup if you have one. Otherwise restore a copy of it without its four usage triggers: the next start creates all four again and adds the totals up from the rows. Dropping them is safe to repeat, and works if some are already gone.
 
 ```bash
 cp backups/guard_state_backup.bak backups/guard_state_fixed.bak    # the backup itself is left as it was
-.venv/bin/python -c "import sqlite3; c = sqlite3.connect('backups/guard_state_fixed.bak'); [c.execute('DROP TRIGGER ' + t) for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete')]"
+.venv/bin/python -c "import sqlite3; c = sqlite3.connect('backups/guard_state_fixed.bak'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete', 'usage_no_replace')]"
 # or, where the sqlite3 shell is installed:
-# sqlite3 backups/guard_state_fixed.bak 'DROP TRIGGER usage_totals_insert; DROP TRIGGER usage_totals_update; DROP TRIGGER usage_totals_delete'
+# sqlite3 backups/guard_state_fixed.bak 'DROP TRIGGER IF EXISTS usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace'
 .venv/bin/python -m core.storage restore backups/guard_state_fixed.bak data/guard_state.db --force
 ```
 

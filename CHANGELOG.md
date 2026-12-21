@@ -31,7 +31,8 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - Every ledger writer asks for the write lock every millisecond instead of relying on
   SQLite's back-off, which misses the short gaps between busy writers: calls up to the
   same 5 s busy timeout, the start's migration up to 30 s, `unblock` and write-off
-  `--apply` up to 60 s (#59).
+  `--apply` up to 60 s. Writers now take turns: with 4 processes on a small ledger the
+  slowest calls are much faster, but the median reserve and commit is slower (#59).
 - Resets and admin resets of a client leave rows already cleared alone (#59).
 - `scripts/measure_ledger_scale.py` measures the ledger at scale, and
   `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
@@ -47,8 +48,10 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 ### Rollback compatibility
 
 - Not compatible: the previous release refuses a version 6 ledger. Roll back with
-  `bash scripts/deploy.sh rollback --restore <copy>`, giving the `<db>.v5.bak` copy the
-  upgrade made; the spend and audit entries recorded since the upgrade are lost. See
+  `bash scripts/deploy.sh rollback --restore <copy>`, giving the copy named in the
+  successful upgrade's log line (`backed up the ledger to ...`): `<db>.v5.bak`, or
+  `<db>.v5.bak.<number>` if an earlier failed attempt left the plain name. The spend and
+  audit entries recorded since the upgrade are lost. See
   [Rolling back a release](docs/backup_and_restore.md#rolling-back-a-release).
 
 ## [0.1.0]
