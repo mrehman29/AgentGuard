@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -914,7 +915,40 @@ def test_the_scale_script_runs_small_and_reports_no_loss(tmp_path):
     )
     assert process.returncode == 0, process.stderr
     found = json.loads(process.stdout)
-    assert (found["lost"], found["drift"], found["ok"]) == (0, 0, True), found
+    assert (found["lost"], found["drift"], found["errors"]) == (0, 0, 0), found
+    assert found["ok"] is True
     assert [size["rows"] for size in found["steps"]] == [0, 2000]
     [run] = found["runs"]
     assert run["pairs"] > 0 and run["oracle"] is True
+
+
+def test_the_scale_script_fails_when_a_writer_thread_dies(tmp_path):
+    """An error that is not a counted refusal ends the thread: its partial results
+    are not a sound run, with or without --strict.
+    """
+    repo = tmp_path / "checkout"
+    shutil.copytree(PROJECT_ROOT / "core", repo / "core",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    with (repo / "core" / "budget_store.py").open("a") as code:
+        code.write(
+            "\n\n_sound = SessionBudgetTracker.try_reserve\n\n\n"
+            "def _broken(self, session_id, *args, **kwargs):\n"
+            "    if session_id.startswith('load:') and session_id.endswith('t0n3'):\n"
+            "        raise ValueError('broken on purpose')\n"
+            "    return _sound(self, session_id, *args, **kwargs)\n\n\n"
+            "SessionBudgetTracker.try_reserve = _broken\n"
+        )
+    process = subprocess.run(
+        [sys.executable, "scripts/measure_ledger_scale.py", str(tmp_path / "scale"),
+         "--repo", str(repo), "--rows", "0", "--seconds", "2", "--processes", "1",
+         "--threads", "2", "--runs", "1", "--json"],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600,
+    )
+    assert process.returncode == 1, process.stderr
+    assert "a writer thread ended: ValueError: broken on purpose" in process.stderr
+    found = json.loads(process.stdout)
+    # Nothing else is wrong: only the error fails the run.
+    assert (found["lost"], found["drift"], found["errors"]) == (0, 0, 1), found
+    assert found["ok"] is False
+    [run] = found["runs"]
+    assert run["pairs"] > 0 and run["error_messages"] == ["ValueError: broken on purpose"]

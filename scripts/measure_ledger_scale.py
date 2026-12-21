@@ -28,8 +28,9 @@ of each pair. At the end every committed reservation must be gone and have its
 usage row, the maintained totals must match the rows, and the totals the caps
 read must equal the direct sums of the rows.
 
-The exit status is 1 if a call was lost or the totals drifted, and with
---strict also if a reserve was refused or a commit failed.
+The exit status is 1 if a call was lost, the totals drifted or a writer thread
+ended with an unexpected error, and with --strict also if a reserve was refused
+or a commit failed.
 """
 
 import argparse
@@ -174,7 +175,8 @@ def writer(repo: str, path: str, prefix: str, threads: int, seconds: float, resu
     budget_store, _, rates, usage_type = use(Path(repo), Path(path))
     tracker = budget_store.SessionBudgetTracker()
     lock = threading.Lock()
-    found = {"pairs": [], "refused": 0, "failed": 0, "lost": 0, "capped": 0, "committed": []}
+    found = {"pairs": [], "refused": 0, "failed": 0, "lost": 0, "capped": 0, "committed": [],
+             "errors": 0, "error_messages": []}
 
     def write(thread: int) -> None:
         end = time.monotonic() + seconds
@@ -210,7 +212,15 @@ def writer(repo: str, path: str, prefix: str, threads: int, seconds: float, resu
                 found["pairs"].append(time.perf_counter() - began)
                 found["committed"].append(held)
 
-    workers = [threading.Thread(target=write, args=(n,)) for n in range(threads)]
+    def guarded(thread: int) -> None:
+        try:
+            write(thread)
+        except Exception as error:  # ends this thread: the run is reported as failed
+            with lock:
+                found["errors"] += 1
+                found["error_messages"].append(f"{type(error).__name__}: {error}")
+
+    workers = [threading.Thread(target=guarded, args=(n,)) for n in range(threads)]
     for worker in workers:
         worker.start()
     for worker in workers:
@@ -244,6 +254,8 @@ def check(repo: Path, path: Path, prefix: str, committed: list[str], pairs: int)
                     expected = list(storage.direct_totals(conn, column, value, since))
                     expected[2:] = [0, 0, 0]
                     oracle &= list(budget_store._usage_totals(conn, column, value, since)) == expected
+        # One row a pair: a failed commit rolls its row back, and record_unsettled
+        # writes to the reservation only.
         return {"reservations_left": left, "rows_missing": pairs - rows, "drift": drift,
                 "oracle": oracle}
     finally:
@@ -271,7 +283,9 @@ def phase_two(repo: Path, path: Path, run: int, options) -> dict:
         "run": run + 1,
         "pairs": len(times),
         "pairs_per_sec": len(times) / options.seconds,
-        **{key: sum(f[key] for f in done) for key in ("refused", "failed", "lost", "capped")},
+        **{key: sum(f[key] for f in done)
+           for key in ("refused", "failed", "lost", "capped", "errors")},
+        "error_messages": [message for f in done for message in f["error_messages"]],
         "p50_ms": times[len(times) // 2] * 1000 if times else None,
         "p99_ms": times[int(len(times) * 0.99)] * 1000 if times else None,
         "max_ms": times[-1] * 1000 if times else None,
@@ -349,9 +363,9 @@ def main() -> int:
     second = []
     say(f"\n{options.processes} processes x {options.threads} threads, {options.seconds:g} s"
         f" a run, {options.rows:,} rows")
-    say("| Run | Pairs/s | Refused | Failed commits | Lost | Pair p50 ms | p99 ms | max ms |"
+    say("| Run | Pairs/s | Refused | Failed commits | Lost | Errors | Pair p50 ms | p99 ms | max ms |"
         " Drift | Oracle |")
-    say("|---|---|---|---|---|---|---|---|---|---|")
+    say("|---|---|---|---|---|---|---|---|---|---|---|")
     for run in range(options.runs):
         found = phase_two(repo, path, run, options)
         second.append(found)
@@ -360,21 +374,27 @@ def main() -> int:
             return "n/a" if value is None else f"{value:.1f}"
 
         say(f"| {found['run']} | {found['pairs_per_sec']:.1f} | {found['refused']} |"
-            f" {found['failed']} | {found['lost']} | {figure(found['p50_ms'])} |"
+            f" {found['failed']} | {found['lost']} | {found['errors']} |"
+            f" {figure(found['p50_ms'])} |"
             f" {figure(found['p99_ms'])} | {figure(found['max_ms'])} |"
             f" {'n/a' if found['drift'] is None else found['drift']} |"
             f" {'n/a' if found['oracle'] is None else found['oracle']} |", flush=True)
 
     lost = sum(f["lost"] + f["reservations_left"] + f["rows_missing"] for f in second)
     drift = None if second[0]["drift"] is None else sum(f["drift"] for f in second)
-    bad = lost > 0 or bool(drift) or any(f["oracle"] is False for f in second)
+    errors = sum(f["errors"] for f in second)
+    for found in second:
+        for message in found["error_messages"]:
+            print(f"run {found['run']}: a writer thread ended: {message}", file=sys.stderr)
+    bad = lost > 0 or errors > 0 or bool(drift) or any(f["oracle"] is False for f in second)
     if options.strict:
         bad = bad or any(f["refused"] or f["failed"] or f["capped"] for f in second)
     if options.json:
         print(json.dumps({"sqlite": sqlite3.sqlite_version, "steps": first, "runs": second,
-                          "lost": lost, "drift": drift, "ok": not bad}))
+                          "lost": lost, "drift": drift, "errors": errors, "ok": not bad}))
     else:
         print(f"\nlost {lost}, drift {'n/a' if drift is None else drift},"
+              f" errors {errors},"
               f" {'FAILED' if bad else 'ok'}")
     return 1 if bad else 0
 
