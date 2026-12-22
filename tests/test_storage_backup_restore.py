@@ -16,8 +16,8 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
-    USAGE, V2_DUMP, create_ledger, create_v1_database, create_v5_database, drift, dump, query,
-    reserve, use_database,
+    USAGE, V2_DUMP, create_ledger, create_v1_database, create_v5_database, drift, dump,
+    make_first_v6, query, reserve, use_database,
 )
 
 
@@ -590,7 +590,7 @@ def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
             drop(copy)
             drop(copy)
             assert query(copy, "SELECT name FROM sqlite_master WHERE type = 'trigger'"
-                               " AND tbl_name = 'usage'") == []
+                               " AND tbl_name = 'usage'") == [("usage_no_rekey",)]
             fixed = copy.with_suffix(".db")
             storage.restore_database(copy, fixed)
             use_database(monkeypatch, fixed)
@@ -599,6 +599,19 @@ def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
             assert dict(query(fixed, "SELECT name, sql FROM sqlite_master WHERE type ="
                                      " 'trigger' AND tbl_name = 'usage'")
                         ) == storage._USAGE_TRIGGERS
+
+
+def test_a_first_v6_backup_restores_and_the_next_start_adds_the_guard(tmp_path, monkeypatch):
+    tracker, _ = v6_ledger(tmp_path, monkeypatch)
+    backup = make_first_v6(tracker.backup(tmp_path / "copy.bak"))
+    target = tmp_path / "restored.db"
+    storage.restore_database(backup, target)
+    assert dump(target) == dump(backup)
+    use_database(monkeypatch, target)
+    budget_store.get_tracker()
+    names = {name for (name,) in query(target, "SELECT name FROM sqlite_master")}
+    assert "usage_no_rekey" in names and not names & set(storage._DROPPED_INDEXES)
+    assert drift(target) == []
 
 
 def test_a_v5_backup_restores_and_the_next_start_builds_totals(tmp_path, monkeypatch):

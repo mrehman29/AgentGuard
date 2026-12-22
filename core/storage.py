@@ -164,11 +164,7 @@ _V3_INDEXES = (
     # (written_off_at only so that the index alone answers the search for doubles.)
     " ON usage (session_id, cleared, client_id, estimated, created_at, written_off_at)"
     " WHERE summary = 1 AND written_off_at IS NULL",
-    # The global total, read for every status: summed from this narrow index.
-    "CREATE INDEX IF NOT EXISTS usage_counted ON usage (cost_nano)"
-    " WHERE written_off_at IS NULL",
-    # What a write-off may mark, so that it holds the write lock only briefly, and
-    # the estimated part of the global total.
+    # What a write-off may mark, so that it holds the write lock only briefly.
     "CREATE INDEX IF NOT EXISTS usage_estimated ON usage (created_at, cost_nano)"
     " WHERE estimated = 1 AND written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
@@ -235,9 +231,6 @@ _BASE_COLUMNS = {
 # once expired, in a UTC day and month. Older reservations get 0.0: in no period.
 _V5_RESERVATION_COLUMN = ("created_at", "REAL NOT NULL DEFAULT 0.0")
 _V5_INDEXES = (
-    # The global total of a period, summed from this narrow index.
-    "CREATE INDEX IF NOT EXISTS usage_counted_created ON usage (created_at, cost_nano)"
-    " WHERE written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS usage_client_created ON usage (client_id, cleared, created_at)",
     "CREATE INDEX IF NOT EXISTS reservations_created_at ON reservations (created_at)",
     # What retention may fold. Since summaries carry their month (created_at > 0),
@@ -245,6 +238,9 @@ _V5_INDEXES = (
     "CREATE INDEX IF NOT EXISTS usage_prunable ON usage (created_at)"
     " WHERE written_off_at IS NULL AND summary = 0",
 )
+# Kept by ledgers from before #92, and read by nothing since usage_totals (v6): each
+# only made the ledger larger and its writes dearer.
+_DROPPED_INDEXES = ("usage_counted", "usage_counted_created")
 # Admin overrides of the caps, and of the alert threshold (cap_nano holds the
 # percentage for scope 'alert'). No row: the environment's value.
 _BUDGET_LIMITS = """CREATE TABLE IF NOT EXISTS budget_limits (
@@ -344,8 +340,10 @@ def _contribution(row: str, sign: str) -> str:
     return " ".join(statements)
 
 
-# The three that keep usage_totals, and a guard: INSERT OR REPLACE would remove the
-# old row without a delete trigger (recursive_triggers is off), so it is refused.
+# The three that keep usage_totals, and two guards. INSERT OR REPLACE, and UPDATE OR
+# REPLACE of an id, would remove the row that had the id without a delete trigger
+# (recursive_triggers is off), so they are refused. usage_no_rekey names no column:
+# SQLite does not fire BEFORE UPDATE OF id for SET rowid or SET _rowid_.
 # Written without IF NOT EXISTS, and compared at open, like _TRIGGERS.
 _USAGE_MAINTAINERS = ("usage_totals_insert", "usage_totals_update", "usage_totals_delete")
 _USAGE_TRIGGERS = {
@@ -367,6 +365,11 @@ _USAGE_TRIGGERS = {
         "CREATE TRIGGER usage_no_replace BEFORE INSERT ON usage"
         " WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM usage WHERE id = NEW.id)"
         " BEGIN SELECT RAISE(ABORT, 'usage rows cannot be replaced'); END"
+    ),
+    "usage_no_rekey": (
+        "CREATE TRIGGER usage_no_rekey BEFORE UPDATE ON usage"
+        " WHEN NEW.id IS NOT OLD.id"
+        " BEGIN SELECT RAISE(ABORT, 'usage row ids cannot be changed'); END"
     ),
 }
 
@@ -676,6 +679,8 @@ def _is_current(conn: sqlite3.Connection) -> bool:
         {statement.split()[5] for statement in (*_V3_INDEXES, *_V5_INDEXES)}
         | {"model_blocks", "retention_window", "entries_request_id", *_V5_TABLES}
     )
+    if not names.isdisjoint(_DROPPED_INDEXES):
+        return False
     if not wanted <= names or any(
         not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
     ):
@@ -747,6 +752,8 @@ def _add_v5(conn: sqlite3.Connection) -> None:
         conn.execute(next(s for s in _V3_INDEXES if " usage_summary" in s))
     for statement in _V5_INDEXES:
         conn.execute(statement)
+    for name in _DROPPED_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
     conn.execute(_BUDGET_LIMITS)
     conn.execute(_BUDGET_ALERTS)
 
@@ -806,9 +813,8 @@ def direct_totals(
     """
     if column is None:
         period, args = ("", ()) if since is None else (" AND created_at >= ?", (since,))
-        index = "usage_counted" if since is None else "usage_counted_created"
         (spent,) = conn.execute(
-            f"SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY {index}"
+            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage"
             f" WHERE written_off_at IS NULL{period}",
             args,
         ).fetchone()
@@ -864,7 +870,13 @@ def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
     problems = _usage_totals_problems(conn)
     if not upgrading and not problems:
         return
-    if problems and not upgrading:
+    if problems == ["usage_no_rekey is missing"] and not upgrading:
+        # A version 6 ledger from before #92 has never had it: nothing was damaged.
+        logger.warning(
+            "the ledger has no usage_no_rekey guard; it is added, and the usage totals"
+            " are added up again from the usage rows"
+        )
+    elif problems and not upgrading:
         logger.error(
             "the ledger's usage totals cannot be trusted (%s); they are added up again"
             " from the usage rows", "; ".join(problems),

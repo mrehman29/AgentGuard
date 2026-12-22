@@ -77,6 +77,22 @@ def create_v5_database(path: Path, version: int = 5) -> Path:
     return path
 
 
+def make_first_v6(path: Path) -> Path:
+    """Give a current ledger the form of the first version 6 (#59, main at b2a83d8):
+    two more indexes, and no guard against changing a row's id.
+    """
+    conn = sqlite3.connect(path, isolation_level=None)
+    for statement in (
+        "DROP TRIGGER usage_no_rekey",
+        "CREATE INDEX usage_counted ON usage (cost_nano) WHERE written_off_at IS NULL",
+        "CREATE INDEX usage_counted_created ON usage (created_at, cost_nano)"
+        " WHERE written_off_at IS NULL",
+    ):
+        conn.execute(statement)
+    conn.close()
+    return path
+
+
 def drift(path: Path) -> list:
     """Where the maintained usage totals (#59) differ from the rows: empty when exact."""
     conn = sqlite3.connect(path)

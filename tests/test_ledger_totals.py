@@ -112,6 +112,27 @@ def test_replacing_a_usage_row_is_refused_and_totals_stay_exact(tmp_path):
     conn.close()
 
 
+@pytest.mark.parametrize("statement", [
+    "UPDATE OR REPLACE usage SET id = 2 WHERE id = 1",
+    "UPDATE OR REPLACE usage SET rowid = 2 WHERE id = 1",
+    "UPDATE OR REPLACE usage SET _rowid_ = 2 WHERE id = 1",
+    "UPDATE usage SET id = 9 WHERE id = 1",
+], ids=["id", "rowid", "_rowid_", "a free id"])
+def test_the_id_of_a_usage_row_cannot_be_changed(tmp_path, statement):
+    conn = ledger(tmp_path / "ledger.db")
+    insert(conn, cost=500)
+    insert(conn, cost=70)
+    kept = conn.execute("SELECT * FROM usage").fetchall()
+    with pytest.raises(sqlite3.IntegrityError, match="usage row ids cannot be changed"):
+        conn.execute(statement)
+    assert conn.execute("SELECT * FROM usage").fetchall() == kept
+    assert storage.usage_totals_drift(conn) == []
+    # Setting an id to what it is changes nothing, and other columns may change.
+    conn.execute("UPDATE usage SET id = id, cost_nano = 71 WHERE id = 2")
+    assert storage.usage_totals_drift(conn) == []
+    conn.close()
+
+
 # --- The oracle: the sums the ledger made before schema v6 ---
 
 
