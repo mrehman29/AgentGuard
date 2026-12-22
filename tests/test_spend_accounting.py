@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -30,8 +31,8 @@ from core.config import PROJECT_ROOT
 from core.providers import ModelError, ToolSpec, gemini, get_provider, openai
 from core.schemas import CommitCancelled, Decision, ModelRates, OwaspVerdict, TokenUsage
 from storage_helpers import (
-    RATES, USAGE, V1_DUMP, V2_DUMP, Gate, create_v1_database, dump, query, reserve,
-    use_database,
+    RATES, USAGE, V1_DUMP, V2_DUMP, Gate, between_batches, create_v1_database, drift, dump,
+    query, reserve, use_database, write_lock,
 )
 from test_providers import (  # noqa: F401 (fixtures)
     KEY, VERDICT, FakeGemini, FakeOpenAI, agent_entries, contract, run_agent, run_guarded,
@@ -1204,6 +1205,212 @@ def test_concurrent_write_offs_and_calls_stay_exact(tracker, database, monkeypat
     assert tracker.check_budget("x").global_spent_gbp == 60 * MEASURED / GBP
 
 
+# A write-off in several transactions (#92).
+
+
+@pytest.fixture
+def roomy(monkeypatch):
+    for name in ("SESSION_BUDGET_CAP_GBP", "GLOBAL_BUDGET_CAP_GBP", "CLIENT_BUDGET_CAP_GBP"):
+        monkeypatch.setenv(name, "100")
+
+
+def estimates(tracker, path):
+    """Seven estimated rows, four estimated summaries, an expired reservation and a
+    measured row. All of the estimates, and the part that --before reaches.
+    """
+    for number in range(7):
+        estimate_row(tracker, "k:a", 0.001 + number / 1000)
+    for month in range(4):
+        execute(path, "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens,"
+                      " thoughts_tokens, cost_nano, estimated, summary, created_at)"
+                      " VALUES ('summary', 0, 0, 0, ?, 1, 1, ?)", (10 + month, 1.0 + month))
+    expired(tracker, path, "s", 0.02)
+    tracker.commit(reserve(tracker, "k:a", 0.001), USAGE)
+    dated = sum(range(1, 8)) * 1_000_000 + 20_000_000
+    return dated + 10 + 11 + 12 + 13, dated
+
+
+def written_off(path):
+    """{record: (time, amount)} of everything marked as written off."""
+    return {row[0]: row[1:] for row in query(
+        path,
+        "SELECT id, written_off_at, cost_nano FROM usage WHERE written_off_at IS NOT NULL"
+        " UNION ALL SELECT id, written_off_at, amount_nano FROM reservations"
+        " WHERE written_off_at IS NOT NULL")}
+
+
+def amount_in(text):
+    """The last "N records, X GBP" of an output, as (N, nano-pounds)."""
+    records, pounds = re.findall(r"(\d+) records, (\d+\.\d+) GBP", text)[-1]
+    return int(records), round(float(pounds) * GBP)
+
+
+def sum_of(marked):
+    return len(marked), sum(amount for _, amount in marked.values())
+
+
+STALLED_WRITE_OFF = """
+import sys, time
+from core import storage
+
+def stall():
+    print("ready", flush=True)
+    time.sleep(120)
+
+storage.BULK_BATCH_ROWS = 3
+storage._bulk_pause = stall
+sys.argv[1:] = ["write-off-estimated", "--apply", *sys.argv[1:]]
+storage.main()
+"""
+
+
+def finish_write_off(tracker, path, options, first, dry, later):
+    """Run the command again as the operator would. first: what the stopped run marked."""
+    assert drift(path) == []
+    again = cli("write-off-estimated", "--apply", *options, "--db", path)
+    assert again.returncode == 0, again.stderr
+    records, amount = amount_in(again.stdout)
+    # A plain rerun also takes what was estimated since; the same --before does not.
+    extra = (0, 0) if options else (1, later)
+    assert (records + len(first), amount + sum_of(first)[1]) == (dry[0] + extra[0], dry[1] + extra[1])
+    marked = written_off(path)
+    assert sum_of(marked) == (dry[0] + extra[0], dry[1] + extra[1])
+    assert {key: marked[key] for key in first} == first  # marked once, with the first time
+    assert amount_in(cli("write-off-estimated", "--apply", *options, "--db", path).stdout) == (0, 0)
+    assert tracker.check_budget("k:a").estimated_gbp == (later / GBP if options else 0)
+    assert drift(path) == []
+
+
+@pytest.mark.parametrize("dated", [True, False], ids=["with --before", "without --before"])
+def test_a_write_off_that_fails_between_batches_is_finished_by_a_rerun(
+    tracker, database, roomy, monkeypatch, caplog, dated
+):
+    everything, reached = estimates(tracker, database)
+    time.sleep(0.01)
+    shown = cli("write-off-estimated", "--db", database).stdout
+    assert amount_in(shown) == (12, everything)
+    stamp = shown.split("--apply --before ")[1].split()[0]
+    options = ["--before", stamp] if dated else []
+    dry = amount_in(cli("write-off-estimated", *options, "--db", database).stdout)
+    assert dry == ((8, reached) if dated else (12, everything))
+    estimate_row(tracker, "k:a", 0.05)  # after the dry run
+    later = 50_000_000
+
+    def fail():
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        between_batches(patch, fail)
+        with pytest.raises(OSError, match="disk full"):
+            tracker.write_off_estimated(
+                before=storage._zoned_time(stamp) if dated else None, apply=True
+            )
+    first = written_off(database)
+    assert len(first) == 4  # the reservation and one batch
+    [stopped] = [r.getMessage() for r in caplog.records if "stopped after" in r.getMessage()]
+    assert amount_in(stopped) == sum_of(first)
+    [(moment, _)] = {(time_, None) for time_, _ in first.values()}
+    assert f"started at {storage._iso(moment)}" in stopped
+    if dated:
+        assert f"the same --before ({stamp})" in stopped
+    else:
+        # A time would leave out the summaries that this run had not reached.
+        assert "--before" not in stopped and "without --apply first" in stopped
+        assert "also writes off what was estimated since that time" in stopped
+        left = query(database, "SELECT COUNT(*) FROM usage WHERE summary = 1"
+                               " AND written_off_at IS NULL")
+        assert left == [(1,)]
+        estimated = query(database, "SELECT COUNT(*) FROM usage WHERE estimated = 1")
+        assert estimated == [(12,)]
+    finish_write_off(tracker, database, options, first, dry, later)
+
+
+def test_a_write_off_killed_between_batches_is_finished_by_a_rerun(tracker, database, roomy):
+    estimates(tracker, database)
+    time.sleep(0.01)
+    shown = cli("write-off-estimated", "--db", database).stdout
+    options = ["--before", shown.split("--apply --before ")[1].split()[0]]
+    dry = amount_in(cli("write-off-estimated", *options, "--db", database).stdout)
+    estimate_row(tracker, "k:a", 0.05)
+    process = subprocess.Popen(
+        [sys.executable, "-c", STALLED_WRITE_OFF, *options, "--db", str(database)],
+        cwd=PROJECT_ROOT, env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "ready"
+    finally:
+        process.kill()
+        _, errors = process.communicate(timeout=30)
+    first = written_off(database)
+    assert len(first) == 4 and "written off so far" in errors
+    assert amount_in(errors) == sum_of(first)
+    finish_write_off(tracker, database, options, first, dry, 50_000_000)
+
+
+def test_a_write_off_that_cannot_get_the_lock_again_says_so(
+    tracker, database, monkeypatch, caplog
+):
+    everything, _ = estimates(tracker, database)
+    lock = write_lock(database)
+    monkeypatch.setattr(storage, "RETENTION_LOCK_WAIT_SEC", 0.2)
+    with monkeypatch.context() as patch:
+        between_batches(patch, lock.__enter__)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                tracker.write_off_estimated(apply=True)
+        finally:
+            lock.__exit__(None, None, None)
+    first = written_off(database)
+    assert len(first) == 4
+    [stopped] = [r.getMessage() for r in caplog.records if "stopped after" in r.getMessage()]
+    assert amount_in(stopped) == sum_of(first)
+    assert drift(database) == []
+    rest = tracker.write_off_estimated(apply=True)
+    assert (rest.records + 4, rest.total_nano + sum_of(first)[1]) == (12, everything)
+    assert drift(database) == []
+
+
+@pytest.mark.parametrize("dated", [True, False], ids=["with --before", "without --before"])
+def test_a_write_off_in_batches_reports_what_it_marked(tracker, database, monkeypatch, dated):
+    everything, reached = estimates(tracker, database)
+    time.sleep(0.01)
+    before = time.time() if dated else None
+    pauses = []
+
+    def call():  # new estimated spend, which this write-off must leave alone
+        pauses.append(estimate_row(tracker, "new", 0.001))
+
+    between_batches(monkeypatch, call)
+    result = tracker.write_off_estimated(before=before, apply=True)
+    assert len(pauses) == (2 if dated else 3)
+    marked = written_off(database)
+    assert (result.records, result.total_nano) == sum_of(marked)
+    assert sum_of(marked) == ((8, reached) if dated else (12, everything))
+    assert {moment for moment, _ in marked.values()} == {result.time}
+    assert tracker.check_budget("new").estimated_gbp == len(pauses) / 1000
+    assert drift(database) == []
+
+
+def test_a_prune_between_batches_hides_nothing_from_a_write_off(tracker, database, monkeypatch):
+    everything, _ = estimates(tracker, database)
+    execute(database, "UPDATE usage SET created_at = 90000 WHERE summary = 0")
+    newest = []
+
+    def prune():
+        if not newest:
+            newest.append(query(database, "SELECT MAX(id) FROM usage")[0][0])
+            assert tracker.apply_retention(1).usage_pruned > 0
+
+    between_batches(monkeypatch, prune)
+    result = tracker.write_off_estimated(apply=True)
+    assert result.total_nano == everything
+    assert query(database, "SELECT COUNT(*) FROM usage WHERE id > ? AND summary = 1"
+                           " AND written_off_at = ?", (newest[0], result.time)) == [(1,)]
+    assert tracker.write_off_estimated().records == 0
+    assert drift(database) == []
+
+
 def test_no_route_or_tool_writes_off_or_unblocks():
     sources = [p.read_text() for p in (PROJECT_ROOT / "app").glob("*.py")]
     assert sources
@@ -1302,15 +1509,23 @@ def test_a_prune_does_not_read_written_off_rows(database):
 def test_a_write_off_reads_only_estimated_rows(database):
     conn = connect(database)
     storage.migrate_database(conn)
+    conn.executemany(
+        "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
+        " cost_nano, estimated, created_at) VALUES ('s', 1, 1, 1, 1, 1, ?)",
+        [(1.0 + n,) for n in range(3)],
+    )
     statements = []
     conn.set_trace_callback(statements.append)
     storage.write_off_estimated(conn, apply=True)
     conn.set_trace_callback(None)
-    touching = [s for s in statements if "usage" in s]
-    assert len(touching) == 2
-    for sql in touching:
-        plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
-        assert any("usage_estimated" in line for line in plan), plan
+    touching = [s for s in statements if "usage" in s and not s.startswith("--")]
+    plans = [[row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")] for sql in touching]
+    newest, estimated, *marked = plans
+    assert newest == ["SEARCH usage"]  # MAX(id): the last row only
+    assert any("usage_estimated" in line for line in estimated), estimated
+    # (Traced again for each statement of the totals trigger.)
+    assert len(marked) >= 3
+    assert all(p == ["SEARCH usage USING INTEGER PRIMARY KEY (rowid=?)"] for p in marked), marked
     conn.close()
 
 

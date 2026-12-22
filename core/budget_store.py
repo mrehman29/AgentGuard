@@ -27,7 +27,7 @@ import weakref
 
 import anyio
 
-from core import audit
+from core import audit, storage
 from core.config import (
     MAX_AMOUNT_NANO,
     NANO_PER_GBP,
@@ -111,6 +111,16 @@ class Refusal:
 
     kind: str  # block | session | client daily | client monthly | global daily | global monthly
     message: str
+
+
+class PartialReset(RuntimeError):
+    """A reset failed after some of its transactions: rows usage rows stay cleared, and
+    another reset clears the rest. The cause is the error that stopped it.
+    """
+
+    def __init__(self, rows: int) -> None:
+        super().__init__(f"the reset stopped after {rows} usage rows were cleared; run it again")
+        self.rows = rows
 
 
 def day_start(now: float) -> float:
@@ -1097,36 +1107,26 @@ class SessionBudgetTracker:
         administrator may call it for another party (enforced by the routes, #33).
         Calls still in flight keep their reservations and are charged when they end.
         Expired reservations are cleared with the rest of the spend.
+
+        Many rows are cleared in several transactions: see _clear.
         """
-        with self._transaction() as db:
-            now = time.time()
-            db.execute(
-                "UPDATE usage SET cleared = 1 WHERE session_id = ? AND cleared = 0", (session_id,)
-            )
-            db.execute(
-                "UPDATE reservations SET cleared = 1 WHERE session_id = ? AND expires_at <= ?",
-                (session_id, now),
-            )
+        def finish(db: sqlite3.Connection) -> BudgetStatus:
             db.execute("DELETE FROM session_caps WHERE session_id = ?", (session_id,))
             # A new generation of the session: its alerts may be raised again.
             db.execute(
                 "DELETE FROM budget_alerts WHERE scope = 'session' AND target = ?", (session_id,)
             )
-            return self._status(db, session_id, now)
+            return self._status(db, session_id, time.time())
+
+        return self._clear("session_id", session_id, finish)
 
     def reset_client(self, client_id: str) -> None:
         """Clear client's spend, summary rows and session caps; keep live reservations.
 
-        Never alters global spend.
+        Never alters global spend. Many rows are cleared in several transactions: see
+        _clear.
         """
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE usage SET cleared = 1 WHERE client_id = ? AND cleared = 0", (client_id,)
-            )
-            db.execute(
-                "UPDATE reservations SET cleared = 1 WHERE client_id = ? AND expires_at <= ?",
-                (client_id, time.time()),
-            )
+        def finish(db: sqlite3.Connection) -> None:
             # An exact prefix: LIKE would treat _ and % as wildcards and ignore case.
             prefix = f"{client_id}:"
             db.execute(
@@ -1141,6 +1141,55 @@ class SessionBudgetTracker:
                 "DELETE FROM budget_alerts WHERE scope = 'session' AND substr(target, 1, ?) = ?",
                 (len(prefix), prefix),
             )
+
+        self._clear("client_id", client_id, finish)
+
+    def _clear(
+        self,
+        column: Literal["session_id", "client_id"],
+        value: str,
+        finish: Callable[[sqlite3.Connection], T],
+    ) -> T:
+        """Clear the spend of a session or a client, then finish(db) in the last
+        transaction. Returns what finish does.
+
+        Each transaction clears at most storage.BULK_BATCH_ROWS usage rows and waits up
+        to the busy timeout for the write lock; calls get in between. Fewer rows than
+        that are one transaction. Spend settled after the first one stays counted.
+        Raises PartialReset if it fails with some rows cleared.
+        """
+        rows = high = 0
+        first = True
+        try:
+            while True:
+                with self._transaction() as db:
+                    if first:
+                        high = storage.newest_usage_id(db)
+                        # Before any row: one settled between two transactions keeps this.
+                        db.execute(
+                            f"UPDATE reservations SET cleared = 1 WHERE {column} = ?"
+                            " AND expires_at <= ?",
+                            (value, time.time()),
+                        )
+                    limit = storage.BULK_BATCH_ROWS
+                    cleared = db.execute(
+                        "UPDATE usage SET cleared = 1 WHERE id IN (SELECT id FROM usage"
+                        f" WHERE {column} = ? AND cleared = 0 AND {storage.IN_THIS_RUN} LIMIT ?)",
+                        (value, high, limit),
+                    ).rowcount
+                    if cleared < limit:
+                        return finish(db)
+                first = False
+                rows += cleared
+                storage._bulk_pause()
+        except Exception as exc:
+            if first:
+                raise  # nothing was committed
+            logger.error(
+                "a reset stopped after %d usage rows were cleared (%s): run it again to"
+                " clear the rest", rows, type(exc).__name__,
+            )
+            raise PartialReset(rows) from exc
 
     def _write_limits(
         self,

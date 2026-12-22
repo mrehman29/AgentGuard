@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from fractions import Fraction
 from functools import partial
@@ -22,7 +23,9 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from core.schemas import TokenUsage
-from storage_helpers import RATES, V2_DUMP, create_v1_database, dump, use_database, write_lock
+from storage_helpers import (
+    RATES, V2_DUMP, between_batches, create_v1_database, dump, use_database, write_lock,
+)
 
 # 2025-12-30T00:00:00Z and 2026-01-01T00:00:00Z: a midnight and a month start.
 MIDNIGHT = 1767052800.0
@@ -921,6 +924,231 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
     for result in results:
         assert (result["refused"], result["failed"]) == (0, 0), result
     assert_all_recorded(path, results)
+    assert_exact(path, time.time())
+
+
+# --- Resets in several transactions (#92) ---
+
+
+def spender(path, rows=10):
+    """`rows` rows of session k:a, one cleared row, others of its client and of nobody."""
+    conn = ledger(path)
+    for number in range(rows):
+        insert(conn, "k:a", "k", 100 + number, MIDNIGHT + number, estimated=number % 2)
+    insert(conn, "k:a", "k", 9, MIDNIGHT, cleared=1)
+    insert(conn, "other", None, 1000, MIDNIGHT)
+    conn.close()
+    return path
+
+
+def reset(tracker, operation):
+    return tracker.reset("k:a") if operation == "reset" else tracker.reset_client("k")
+
+
+def uncleared(path):
+    return storage_rows(path, "SELECT COUNT(*) FROM usage WHERE client_id = 'k' AND cleared = 0")
+
+
+RESETS = pytest.mark.parametrize("operation", ["reset", "reset_client"])
+
+
+@RESETS
+def test_a_reset_in_batches_ends_as_one_transaction_would(tmp_path, monkeypatch, clock, operation):
+    clock.now = MIDNIGHT + 3600
+    found, pauses = [], []
+    for batch in (5000, 3):
+        path = busy_ledger(tmp_path / f"{batch}.db", 200)
+        tracker = open_tracker(monkeypatch, path)
+        tracker.set_session_cap("k:busy", 0.5)
+        held = tracker.reserve("k:busy", 0.01, rates=RATES, ttl_sec=60)
+        conn = sqlite3.connect(path, isolation_level=None)
+        conn.execute("UPDATE reservations SET expires_at = 1, id = 'held' WHERE id = ?", (held,))
+        conn.execute("INSERT INTO budget_alerts VALUES ('session', 'k:busy', 'session', '', 80, 1)")
+        conn.close()
+        between_batches(monkeypatch, lambda: pauses.append(None), batch=batch)
+        status = tracker.reset("k:busy") if operation == "reset" else tracker.reset_client("k")
+        assert_exact(path, clock.now)
+        found.append((status, storage_dump(path)))
+    assert len(pauses) > 20  # all of them in the second run
+    assert found[0] == found[1]
+
+
+def storage_dump(path):
+    """The ledger's content, without when it was made."""
+    return [line for line in dump(path) if '"schema_migrations"' not in line]
+
+
+@RESETS
+def test_a_small_reset_is_one_transaction(tmp_path, monkeypatch, operation):
+    tracker = open_tracker(monkeypatch, spender(tmp_path / "ledger.db", rows=10))
+    between_batches(monkeypatch, lambda: pytest.fail("paused"), batch=11)
+    assert len(steps_of(tracker, partial(reset, tracker, operation))) == 1
+    assert uncleared(tmp_path / "ledger.db") == 0
+
+
+@RESETS
+def test_a_call_settled_between_batches_stays_counted(tmp_path, monkeypatch, operation):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    costs = []
+
+    def call():
+        held = tracker.reserve("k:a", 0.01, rates=RATES, ttl_sec=60)
+        costs.append(tracker.commit(held, TokenUsage(prompt_tokens=100)).cost_gbp)
+
+    between_batches(monkeypatch, call)
+    reset(tracker, operation)
+    assert len(costs) == 3  # 10 rows, 3 at a time
+    status = tracker.check_budget("k:a")
+    assert budget_store.to_nano(status.spent_gbp) == budget_store.to_nano(sum(costs))
+    assert status.client_daily_spent_gbp == status.spent_gbp
+    assert_exact(path, time.time())
+
+
+def fold_once(path):
+    """An action for between_batches: the first time, prune every old row."""
+    newest = []
+
+    def prune():
+        if newest:
+            return
+        newest.append(storage_rows(path, "SELECT MAX(id) FROM usage"))
+        conn = sqlite3.connect(path, isolation_level=None)
+        assert storage.apply_retention(conn, 1).usage_pruned > 0
+        conn.close()
+
+    return prune, newest
+
+
+def test_a_prune_between_batches_hides_nothing_from_a_reset(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    prune, newest = fold_once(path)
+    between_batches(monkeypatch, prune)
+    tracker.reset_client("k")
+    # What was left had moved to summaries newer than the reset's first transaction.
+    assert storage_rows(path, f"SELECT COUNT(*) FROM usage WHERE id > {newest[0]}"
+                              " AND summary = 1 AND client_id = 'k' AND cleared = 1") > 0
+    assert uncleared(path) == 0 and tracker.check_budget("k:a").spent_gbp == 0
+    assert_exact(path, time.time())
+
+
+@RESETS
+def test_a_reset_that_fails_between_batches_can_be_finished(
+    tmp_path, monkeypatch, caplog, operation
+):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    tracker.set_session_cap("k:a", 0.5)
+
+    def fail():
+        raise OSError("disk full")
+
+    between_batches(monkeypatch, fail)
+    with pytest.raises(budget_store.PartialReset) as stopped:
+        reset(tracker, operation)
+    assert stopped.value.rows == 3 and isinstance(stopped.value.__cause__, OSError)
+    assert "stopped after 3 usage rows were cleared (OSError): run it again" in caplog.text
+    assert uncleared(path) == 7
+    assert tracker.check_budget("k:a").cap_gbp == 0.5  # until the reset is complete
+    assert_exact(path, time.time())
+    between_batches(monkeypatch, lambda: None)
+    reset(tracker, operation)
+    assert uncleared(path) == 0 and tracker.check_budget("k:a").cap_gbp == 1000
+    assert_exact(path, time.time())
+
+
+STALLED_RESET = CHILD + """
+from core import storage
+
+def stall():
+    open(sys.argv[1], "w").close()
+    time.sleep(120)
+
+storage.BULK_BATCH_ROWS = 3
+storage._bulk_pause = stall
+budget_store.get_tracker().reset_client("k")
+"""
+
+
+def test_a_reset_killed_between_batches_can_be_finished(tmp_path, monkeypatch):
+    path, signal_file = spender(tmp_path / "ledger.db"), tmp_path / "between"
+    tracker = open_tracker(monkeypatch, path)
+    process = child(STALLED_RESET, path, signal_file)
+    try:
+        deadline = time.monotonic() + 60
+        while not signal_file.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        process.kill()
+        process.communicate(timeout=30)
+    assert uncleared(path) == 7
+    assert_exact(path, time.time())
+    tracker.reset_client("k")
+    assert uncleared(path) == 0
+    assert_exact(path, time.time())
+
+
+@pytest.mark.parametrize("operation", ["reset", "reset_client", "write_off"])
+def test_batched_transactions_do_not_grow_with_the_rows(tmp_path, monkeypatch, operation):
+    between_batches(monkeypatch, lambda: None, batch=40)
+    largest = []
+    for rows in (1000, 8000):
+        tracker = open_tracker(monkeypatch, busy_ledger(tmp_path / f"{rows}.db", rows))
+        work = steps_of(tracker, {
+            "reset": partial(tracker.reset, "k:busy"),
+            "reset_client": partial(tracker.reset_client, "k"),
+            "write_off": partial(tracker.write_off_estimated, apply=True),
+        }[operation])
+        assert len(work) > rows / 10 / 40
+        largest.append(max(work))
+    assert largest[1] <= 1.5 * largest[0], largest
+
+
+def test_a_reservation_settled_between_batches_stays_cleared(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    late = [tracker.reserve("k:a", 0.01, rates=RATES, ttl_sec=0.001)]
+    time.sleep(0.01)  # it has expired: spend from before the reset
+
+    def settle():
+        if late:
+            tracker.commit(late.pop(), TokenUsage(prompt_tokens=100))
+
+    between_batches(monkeypatch, settle)
+    assert tracker.reset("k:a").spent_gbp == 0 and not late
+    assert tracker.check_budget("k:a").spent_gbp == 0
+    assert_exact(path, time.time())
+
+
+def test_a_waiting_call_gets_the_lock_between_batches(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db", rows=40)
+    tracker = open_tracker(monkeypatch, path)
+    monkeypatch.setattr(storage, "BULK_BATCH_ROWS", 1)  # with the product's own pause
+    real, batches, holding = tracker._transaction, [], threading.Event()
+    clearing = threading.Thread(target=tracker.reset, args=("k:a",))
+
+    def slow(mode="IMMEDIATE"):
+        @contextmanager
+        def transaction():
+            with real(mode) as db:
+                if threading.current_thread() is clearing:
+                    batches.append(None)
+                    holding.set()
+                    time.sleep(0.03)
+                yield db
+
+        return transaction()
+
+    monkeypatch.setattr(tracker, "_transaction", slow)
+    clearing.start()
+    assert holding.wait(10)
+    held = tracker.reserve("w", 0.01, rates=RATES, ttl_sec=60)
+    admitted = len(batches)
+    tracker.commit(held, TokenUsage(prompt_tokens=100))
+    clearing.join(timeout=60)
+    assert len(batches) == 41 and admitted <= 10, (admitted, len(batches))
     assert_exact(path, time.time())
 
 

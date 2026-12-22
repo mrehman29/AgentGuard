@@ -41,6 +41,12 @@ RETENTION_PAUSE_SEC = 0.125
 # up only after this long without once getting the lock.
 RETENTION_POLL_SEC = 0.001
 RETENTION_LOCK_WAIT_SEC = 60.0
+# A reset or a write-off changes at most this many usage rows in one transaction, and
+# then lets go of the write lock for this long, so that calls get in between. Shorter
+# than a prune's pause: every writer of the ledger asks each millisecond (#59), and an
+# HTTP request is waiting for a reset.
+BULK_BATCH_ROWS = 5000
+BULK_PAUSE_SEC = 0.02
 # How long an upgrade, or the repair of a current ledger at start, asks for the
 # write lock (see begin_immediate). Shorter than UPGRADE_WAIT_SEC, so that a start
 # waiting for another one's upgrade outwaits it.
@@ -1333,6 +1339,23 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
     )
 
 
+# Which usage rows a reset or a write-off in several transactions may change, given the
+# newest id of its first one: not the spend settled after it began, but any summary,
+# since a prune at work may fold older rows into a new one. A prune folds only rows at
+# least a day old, so a summary holds no new spend.
+IN_THIS_RUN = "(id <= ? OR summary = 1)"
+
+
+def newest_usage_id(conn: sqlite3.Connection) -> int:
+    """0 without rows. Ids only grow: a deleted one is not used again."""
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM usage").fetchone()[0])
+
+
+def _bulk_pause() -> None:
+    """Called between two transactions of a reset or a write-off, with no lock held."""
+    time.sleep(BULK_PAUSE_SEC)
+
+
 @dataclass(frozen=True)
 class EstimatedTotals:
     """One session's estimated spend, in nano-pounds, cleared by a reset or not."""
@@ -1384,54 +1407,115 @@ def write_off_estimated(
     usage settled, and reservations expired, before that time; retention
     summaries carry only their month, so they are then left out.
 
-    The operator does this after checking the provider's bill.
+    The operator does this after checking the provider's bill. Applied, it is a
+    series of transactions of at most BULK_BATCH_ROWS usage rows, all marked with the
+    same time. After an error or a kill the committed ones stay and are logged; another
+    run does the rest, and marks nothing twice.
     """
+    usage = "estimated = 1 AND written_off_at IS NULL"
+    usage_args: tuple = ()
+    if before is not None:
+        # Summaries are left out: since v5 they carry their month, not a time.
+        usage += " AND summary = 0 AND created_at > 0 AND created_at < ?"
+        usage_args = (before,)
     if apply:
-        begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
-    else:
-        conn.execute("BEGIN")
+        return _apply_write_off(conn, usage, usage_args, before)
+
+    conn.execute("BEGIN")
     with _commit_or_roll_back(conn):
         now = time.time()
-        usage = "estimated = 1 AND written_off_at IS NULL"
-        usage_args: tuple = ()
-        held = (
-            "expires_at <= ? AND written_off_at IS NULL"
-            " AND amount_nano > COALESCE(measured_nano, 0)"
-        )
-        held_args: tuple = (now,)
-        if before is not None:
-            # Summaries are left out: since v5 they carry their month, not a time.
-            usage += " AND summary = 0 AND created_at > 0 AND created_at < ?"
-            usage_args = (before,)
-            held += " AND expires_at < ?"
-            held_args = (now, before)
         # Named: the period indexes of v5 match these rows too, and hold all the others.
         rows, row_nano = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
             f" WHERE {usage}",
             usage_args,
         ).fetchone()
-        reservations, held_nano = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
-            f" FROM reservations WHERE {held}",
-            held_args,
-        ).fetchone()
-        if apply:
-            conn.execute(
-                f"UPDATE usage INDEXED BY usage_estimated SET written_off_at = ? WHERE {usage}",
-                (now, *usage_args),
-            )
-            conn.execute(
-                f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *held_args)
-            )
-    result = WriteOff(rows + reservations, row_nano + held_nano, now, apply)
+        reservations, held_nano = _expired_estimates(conn, now, before, apply=False)
+    return WriteOff(rows + reservations, row_nano + held_nano, now, False)
+
+
+def _expired_estimates(
+    conn: sqlite3.Connection, now: float, before: float | None, *, apply: bool
+) -> tuple[int, int]:
+    """Count and sum of the estimated part of reservations expired at now, and before
+    that time if given. With apply they are marked as written off at now.
+    """
+    held = (
+        "expires_at <= ? AND written_off_at IS NULL"
+        " AND amount_nano > COALESCE(measured_nano, 0)"
+    )
+    args: tuple = (now,)
+    if before is not None:
+        held += " AND expires_at < ?"
+        args = (now, before)
+    count, total = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
+        f" FROM reservations WHERE {held}",
+        args,
+    ).fetchone()
     if apply:
-        logger.warning(
-            "wrote off estimated spend at %s (before: %s): %d records, %.9f GBP",
-            _iso(now), "no limit" if before is None else _iso(before),
-            result.records, result.total_nano / NANO_PER_GBP,
-        )
-    return result
+        conn.execute(f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *args))
+    return count, total
+
+
+def _apply_write_off(
+    conn: sqlite3.Connection, usage: str, usage_args: tuple, before: float | None
+) -> WriteOff:
+    """The write-off itself, of the usage rows that match usage (see BULK_BATCH_ROWS)."""
+    limits = "no limit" if before is None else _iso(before)
+    now = 0.0
+    high = 0
+    records = total_nano = 0  # committed
+    started = False
+    try:
+        while True:
+            begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
+            with _commit_or_roll_back(conn):
+                count = amount = 0
+                if not started:
+                    now = time.time()
+                    high = newest_usage_id(conn)
+                    count, amount = _expired_estimates(conn, now, before, apply=True)
+                limit = BULK_BATCH_ROWS
+                # Named: the period indexes match these rows too, and hold all the others.
+                found = conn.execute(
+                    "SELECT id, cost_nano FROM usage INDEXED BY usage_estimated"
+                    f" WHERE {usage} AND {IN_THIS_RUN} LIMIT ?",
+                    (*usage_args, high, limit),
+                ).fetchall()
+                conn.executemany(
+                    "UPDATE usage SET written_off_at = ? WHERE id = ?",
+                    [(now, row_id) for row_id, _ in found],
+                )
+            started = True
+            records += count + len(found)
+            total_nano += amount + sum(cost for _, cost in found)
+            if len(found) < limit:
+                break
+            logger.warning(
+                "write-off at %s (before: %s): %d records, %.9f GBP written off so far",
+                _iso(now), limits, records, total_nano / NANO_PER_GBP,
+            )
+            _bulk_pause()
+    except BaseException:  # Ctrl-C too: the operator must know what was done
+        if started:
+            retry = (
+                "a plain rerun does the rest, but also writes off what was estimated"
+                " since that time: look at a run without --apply first"
+                if before is None
+                else f"run it again with the same --before ({_iso(before)}) to do the rest"
+            )
+            logger.error(
+                "the write-off started at %s stopped after %d records, %.9f GBP, which"
+                " stay written off: %s",
+                _iso(now), records, total_nano / NANO_PER_GBP, retry,
+            )
+        raise
+    logger.warning(
+        "wrote off estimated spend at %s (before: %s): %d records, %.9f GBP",
+        _iso(now), limits, records, total_nano / NANO_PER_GBP,
+    )
+    return WriteOff(records, total_nano, now, True)
 
 
 @dataclass(frozen=True)

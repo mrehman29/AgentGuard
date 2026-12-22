@@ -146,6 +146,14 @@ def write_lock(path: Path):
         conn.close()
 
 
+def between_batches(monkeypatch, action, *, batch: int = 3) -> None:
+    """Make resets and write-offs change `batch` rows a transaction, and run action()
+    in each gap between two of them, when no lock is held.
+    """
+    monkeypatch.setattr(storage, "BULK_BATCH_ROWS", batch)
+    monkeypatch.setattr(storage, "_bulk_pause", action)
+
+
 class Gate:
     """Makes one tracker method wait in its thread until opened."""
 
