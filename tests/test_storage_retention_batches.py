@@ -95,8 +95,20 @@ def mixed(path):
     )
 
 
+def drift(path):
+    """Where the maintained usage totals (#59) differ from the rows: empty when exact."""
+    conn = sqlite3.connect(path)
+    try:
+        return storage.usage_totals_drift(conn)
+    finally:
+        conn.close()
+
+
 def totals(path):
-    """Everything a cap is computed from: per group, so also per session, client and overall."""
+    """Everything a cap is computed from: per group, so also per session, client and overall.
+    The maintained totals must agree with the rows whenever this is read.
+    """
+    assert drift(path) == []
     groups = query(
         path,
         "SELECT session_id, client_id, cleared, SUM(prompt_tokens), SUM(candidates_tokens),"
@@ -111,6 +123,7 @@ def old_rows(path):
 
 
 def assert_finished(path):
+    assert drift(path) == []
     assert old_rows(path) == 0
     assert query(path, "SELECT COUNT(*) FROM entries WHERE created_at > 0 AND created_at < ?",
                  (time.time() - DAYS * 86400,)) == [(0,)]
@@ -149,6 +162,26 @@ def work_per_transaction(path):
     return result
 
 
+# What the usage totals triggers (#59) write for one usage row, each a change that
+# SQLite's total_changes counts: one UPSERT per scope (global, client, session), or
+# none where the row does not count in that scope.
+SCOPES = 3
+
+
+def changes_bound(batch):
+    """The most rows one retention transaction of `batch` changes.
+
+    A prune batch deletes E <= batch entries and U <= batch usage rows (each firing
+    the delete trigger: SCOPES more), and inserts or updates G <= batch summaries (an
+    insert fires SCOPES, an update 2 * SCOPES: the old part out, the new in), plus the
+    retention window's insert and delete. A merge of doubled summaries updates one
+    summary per group and deletes the others, at most batch rows in all, within the
+    same bound. None of it depends on the size of the ledger.
+    """
+    entries = usage = summaries = batch
+    return entries + usage * (1 + SCOPES) + summaries * (1 + 2 * SCOPES) + 2
+
+
 def ledger_of(shape, n, path):
     if shape == "many sessions":
         names = [f"s{i}" for i in range(n)]
@@ -174,8 +207,7 @@ def test_a_transaction_does_not_grow_with_the_ledger(tmp_path, monkeypatch, shap
         assert totals(path) == before
         assert_finished(path)
         assert len(transactions) >= n // batch
-        # A batch changes at most its entries, its rows and one summary for each.
-        assert max(changed for _, changed in transactions) <= 3 * batch + 2  # and the retention window's insert and delete
+        assert max(changed for _, changed in transactions) <= changes_bound(batch)
         largest.append(max(work for work, _ in transactions))
     assert largest[1] <= 1.5 * largest[0], largest
 

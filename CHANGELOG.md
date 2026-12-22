@@ -22,6 +22,37 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - The tests and the child processes they start no longer read the project `.env`: they
   read a marker file through `ENV_FILE_PATH`, and a test fails if the project file is
   read or a Python child is started without that redirect (#65).
+- Schema version 6: the ledger keeps its usage totals (by session, by client and day,
+  and for the whole ledger by day) in a `usage_totals` table that triggers on `usage`
+  update in the same transaction, so a reservation, a commit and a status read no
+  longer add up the usage rows. The upgrade adds them up once; a start rebuilds them
+  if the table or one of its triggers is missing or altered. Restore refuses a version 6
+  backup whose totals disagree with its rows, and says how to recover (#59).
+- Every ledger writer asks for the write lock every millisecond instead of relying on
+  SQLite's back-off, which misses the short gaps between busy writers: calls up to the
+  same 5 s busy timeout, the start's migration up to 30 s, `unblock` and write-off
+  `--apply` up to 60 s. Writers now take turns: with 4 processes on a small ledger the
+  slowest calls are much faster, but the median reserve and commit is slower (#59).
+- Resets and admin resets of a client leave rows already cleared alone (#59).
+- `scripts/measure_ledger_scale.py` measures the ledger at scale, and
+  `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
+  outside every budget period and measured an empty ledger (#59).
+
+### Fixed
+
+- Under the measured load (500,000 usage rows in the current month, 4 processes × 2
+  threads writing without pause for 60 s × 3 runs, local ext4), reservations are no
+  longer refused and no commit is lost; the time a reservation or commit holds the
+  write lock no longer grows with the ledger (#59).
+
+### Rollback compatibility
+
+- Not compatible: the previous release refuses a version 6 ledger. Roll back with
+  `bash scripts/deploy.sh rollback --restore <copy>`, giving the copy named in the
+  successful upgrade's log line (`backed up the ledger to ...`): `<db>.v5.bak`, or
+  `<db>.v5.bak.<number>` if an earlier failed attempt left the plain name. The spend and
+  audit entries recorded since the upgrade are lost. See
+  [Rolling back a release](docs/backup_and_restore.md#rolling-back-a-release).
 
 ## [0.1.0]
 

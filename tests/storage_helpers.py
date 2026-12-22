@@ -19,6 +19,9 @@ RATES = ModelRates(
 USAGE = TokenUsage(prompt_tokens=400, candidates_tokens=60, thoughts_tokens=20)
 V1_DUMP = Path(__file__).parent / "data" / "ledger_v1.sql"
 V2_DUMP = Path(__file__).parent / "data" / "ledger_v2.sql"
+# A schema-v5 ledger written by the code of main at 72396d5 (#59), with every kind
+# of usage row and reservation at fixed times in December 2025 and January 2026.
+V5_DUMP = Path(__file__).parent / "data" / "ledger_v5.sql"
 
 
 def use_database(monkeypatch, path: Path) -> None:
@@ -36,6 +39,51 @@ def create_v1_database(path: Path, dump_file: Path = V1_DUMP) -> Path:
     conn.executescript(dump_file.read_text())
     conn.close()
     return path
+
+
+def create_v5_database(path: Path, version: int = 5) -> Path:
+    """The committed v5 ledger, or (version 4 or 3) the same with the later
+    additions taken away, as the code of that version would have left it.
+    """
+    create_v1_database(path, V5_DUMP)
+    if version >= 5:
+        return path
+    conn = sqlite3.connect(path, isolation_level=None)
+    for statement in (
+        "DROP INDEX reservations_created_at",
+        "ALTER TABLE reservations DROP COLUMN created_at",
+        "DROP TABLE budget_limits",
+        "DROP TABLE budget_alerts",
+        "DROP INDEX usage_counted_created",
+        "DROP INDEX usage_client_created",
+        "DROP INDEX usage_prunable",
+        "DROP INDEX usage_summary",
+        # The form of v3 and v4, without the month.
+        "CREATE INDEX usage_summary ON usage (session_id, cleared, client_id, estimated,"
+        " written_off_at) WHERE summary = 1 AND written_off_at IS NULL",
+        "DELETE FROM schema_migrations WHERE version = 5",
+    ):
+        conn.execute(statement)
+    if version == 3:
+        for name in storage._TRIGGERS:
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DROP INDEX entries_request_id")
+        conn.execute("DROP TABLE retention_window")
+        for column, _ in storage._V4_ENTRY_COLUMNS:
+            conn.execute(f"ALTER TABLE entries DROP COLUMN {column}")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4")
+    conn.execute(f"PRAGMA user_version = {version}")
+    conn.close()
+    return path
+
+
+def drift(path: Path) -> list:
+    """Where the maintained usage totals (#59) differ from the rows: empty when exact."""
+    conn = sqlite3.connect(path)
+    try:
+        return storage.usage_totals_drift(conn)
+    finally:
+        conn.close()
 
 
 def create_ledger(path: Path, session_id: str, rows: int = 1) -> Path:

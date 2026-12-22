@@ -10,7 +10,8 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
-    RATES, USAGE, create_ledger, create_v1_database, dump, query, use_database, write_lock,
+    RATES, USAGE, V2_DUMP, create_ledger, create_v1_database, create_v5_database, drift, dump,
+    query, use_database, write_lock,
 )
 
 RATE_COLUMNS = ("input_cost_per_1m_usd", "output_cost_per_1m_usd", "usd_to_gbp")
@@ -38,7 +39,7 @@ def backups(path):
 def test_upgrade_from_the_committed_v1_dump(v1):
     before = dump(v1)
     tracker = budget_store.get_tracker()
-    assert query(v1, "PRAGMA user_version") == [(5,)]
+    assert query(v1, "PRAGMA user_version") == [(storage.CURRENT_SCHEMA_VERSION,)]
     [backup] = backups(v1)
     assert backup.name == "ledger.db.v1.bak" and backup.stat().st_mode & 0o777 == 0o600
     assert query(backup, "PRAGMA user_version") == [(0,)] and dump(backup) == before
@@ -102,7 +103,7 @@ def test_a_failed_upgrade_changes_nothing_and_can_be_retried(v1, monkeypatch):
     assert dump(v1) == before and query(v1, "PRAGMA user_version") == [(0,)]
     [first] = backups(v1)
     stamp = first.stat().st_mtime_ns
-    assert migrate(v1) == 5
+    assert migrate(v1) == storage.CURRENT_SCHEMA_VERSION
     # The name was taken: the retry made a new backup and left the first alone.
     assert len(backups(v1)) == 2 and first.stat().st_mtime_ns == stamp
     assert all(dump(b) == before for b in backups(v1))
@@ -169,7 +170,7 @@ def test_concurrent_process_starts_upgrade_once(v1):
     [backup] = backups(v1)
     assert query(backup, "PRAGMA user_version") == [(0,)]
     assert query(backup, "SELECT COUNT(*) FROM usage") == [(20_003,)]
-    assert query(v1, "PRAGMA user_version") == [(5,)]
+    assert query(v1, "PRAGMA user_version") == [(storage.CURRENT_SCHEMA_VERSION,)]
 
 
 def test_a_current_ledger_opens_while_another_process_is_writing(tmp_path, monkeypatch):
@@ -178,3 +179,138 @@ def test_a_current_ledger_opens_while_another_process_is_writing(tmp_path, monke
     use_database(monkeypatch, path)
     with write_lock(path):
         assert budget_store.get_tracker().check_budget("s").prompt_tokens == 1
+
+
+# --- Schema v6: maintained usage totals (#59) ---
+
+
+def ledger_of_version(path, version):
+    if version == 1:
+        return create_v1_database(path)
+    if version == 2:
+        return create_v1_database(path, V2_DUMP)
+    return create_v5_database(path, version)
+
+
+def assert_totals_exact(path):
+    assert drift(path) == []
+    assert query(path, "SELECT COUNT(*) FROM usage_totals WHERE rows != 0") != [(0,)]
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+def test_upgrade_builds_exact_totals(tmp_path, monkeypatch, version):
+    path = ledger_of_version(tmp_path / "ledger.db", version)
+    use_database(monkeypatch, path)
+    budget_store.get_tracker()
+    assert query(path, "PRAGMA user_version") == [(storage.CURRENT_SCHEMA_VERSION,)]
+    assert_totals_exact(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert storage._is_current(conn)
+    finally:
+        conn.close()
+
+
+def test_a_v5_upgrade_is_copied_to_v5_bak_for_rolling_back(tmp_path):
+    path = create_v5_database(tmp_path / "ledger.db")
+    before = dump(path)
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    [backup] = sorted(tmp_path.glob("ledger.db.v*.bak*"))
+    assert backup.name == "ledger.db.v5.bak" and backup.stat().st_mode & 0o777 == 0o600
+    assert query(backup, "PRAGMA user_version") == [(5,)]
+    assert query(backup, "SELECT name FROM sqlite_master WHERE name LIKE 'usage_totals%'") == []
+    assert dump(backup) == before
+
+
+def test_a_failed_v6_upgrade_changes_nothing_and_can_be_retried(tmp_path):
+    path = create_v5_database(tmp_path / "ledger.db")
+    conn = sqlite3.connect(path)
+    # Not a whole number of nano-pounds: an INTEGER column keeps it as a float.
+    row_id = conn.execute(
+        "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
+        " cost_nano, created_at) VALUES ('odd', 0, 0, 0, 1.5, 1767052800.0)"
+    ).lastrowid
+    conn.commit()
+    conn.close()
+    before = dump(path)
+    with pytest.raises(ValueError, match=f"usage row {row_id} holds a non-integer amount"):
+        migrate(path)
+    assert query(path, "PRAGMA user_version") == [(5,)] and dump(path) == before
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE usage SET cost_nano = 2 WHERE id = ?", (row_id,))
+    conn.commit()
+    conn.close()
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    assert_totals_exact(path)
+
+
+def test_an_old_sqlite_is_refused_and_the_ledger_is_unchanged(tmp_path, monkeypatch):
+    path = create_v5_database(tmp_path / "ledger.db")
+    before = dump(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "sqlite_version_info", (3, 29, 0))
+        with pytest.raises(ValueError, match="needs SQLite 3.30 or later"):
+            migrate(path)
+    assert query(path, "PRAGMA user_version") == [(5,)] and dump(path) == before
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 30, 0))
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    # The refused attempt had made its copy: the retry's has a new name.
+    assert len(sorted(tmp_path.glob("ledger.db.v5.bak*"))) == 2
+
+
+TAMPERING = {
+    "table dropped": [
+        *(f"DROP TRIGGER {name}" for name in storage._USAGE_TRIGGERS),
+        "DROP TABLE usage_totals",
+    ],
+    "table altered": [
+        *(f"DROP TRIGGER {name}" for name in storage._USAGE_TRIGGERS),
+        "DROP TABLE usage_totals",
+        storage._USAGE_TOTALS.replace(" CHECK (typeof(rows) = 'integer')", ""),
+        "INSERT INTO usage_totals VALUES ('global', '*', 1, 5, 0, 0, 0, 0, 1)",
+        *storage._USAGE_TRIGGERS.values(),
+    ],
+    "trigger dropped": ["DROP TRIGGER usage_totals_insert"],
+    "trigger altered": [
+        "DROP TRIGGER usage_no_replace",
+        storage._USAGE_TRIGGERS["usage_no_replace"].replace("cannot be replaced", "may not"),
+    ],
+}
+
+
+@pytest.mark.parametrize("how", list(TAMPERING))
+def test_a_start_repairs_totals(tmp_path, monkeypatch, caplog, how):
+    path = create_v5_database(tmp_path / "ledger.db")
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    conn = sqlite3.connect(path, isolation_level=None)
+    for statement in TAMPERING[how]:
+        conn.execute(statement)
+    # Written while the totals were not kept, or kept by a changed table.
+    conn.execute(
+        "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens,"
+        " thoughts_tokens, cost_nano, created_at) VALUES ('k:a', 'k', 1, 1, 1, 777, ?)",
+        (1767052800.0,),
+    )
+    assert not storage._is_current(conn)
+    conn.close()
+    use_database(monkeypatch, path)
+    budget_store.get_tracker()
+    assert "usage totals cannot be trusted" in caplog.text
+    assert_totals_exact(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert storage._is_current(conn)
+        found = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE tbl_name = 'usage'"
+                                  " AND type = 'trigger'").fetchall())
+        assert found == storage._USAGE_TRIGGERS
+    finally:
+        conn.close()
+
+
+def test_a_current_v6_ledger_starts_without_the_write_lock(tmp_path, monkeypatch):
+    path = create_v5_database(tmp_path / "ledger.db")
+    assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+    use_database(monkeypatch, path)
+    with write_lock(path):
+        tracker = budget_store.get_tracker()  # never asks for the write lock
+        assert tracker.check_budget("k:a").session_id == "k:a"
