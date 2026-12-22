@@ -49,6 +49,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   `FASTMCP_*` line there had any effect, but a malformed one stopped the start, as did
   a file that was not UTF-8 or could not be read, and a named pipe called `.env` made
   the start hang. AgentGuard's own settings are read as before (#93).
+- A model reply whose tool arguments nest more than 100 levels deep is unusable: nothing
+  runs, and the agent turn is recorded as `ERROR` at its actual cost. Before, it could be
+  recorded as `OK` and end in an internal error, or lose the step's events (#67).
 
 ### Rollback compatibility
 
