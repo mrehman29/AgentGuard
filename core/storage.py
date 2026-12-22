@@ -793,8 +793,8 @@ def usage_totals_drift(conn: sqlite3.Connection) -> Drift:
     """Where usage_totals differs from the totals of the usage rows: (key, kept,
     expected) for each key, sorted. Empty when exact. Reads only.
 
-    A kept key with no rows and nothing in it (left by a reset, a write-off or a
-    prune) is not a difference; one with no rows but an amount is.
+    A kept key with no rows and nothing in it (left by a reset, until the next prune)
+    is not a difference; one with no rows but an amount is.
     """
     columns = ", ".join(_TOTALS_COLUMNS)
     kept = {row[:3]: row[3:] for row in conn.execute(f"SELECT {columns} FROM usage_totals")}
@@ -1270,6 +1270,43 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
                 room -= max(len(summaries), 1)
 
 
+# A key of usage_totals whose rows have all gone. One with no rows but an amount is
+# drift: it is kept, for a check to report.
+_EMPTY_TOTALS = " AND ".join(f"{column} = 0" for column in _TOTALS_COLUMNS[3:])
+
+
+def _drop_empty_totals(conn: sqlite3.Connection, stop: threading.Event) -> None:
+    """Delete the usage_totals keys that prunes and resets left with nothing in them.
+    A trigger creates a key again when a row needs it.
+    """
+    after: tuple = ("", "", 0)  # before every key: no scope is empty
+    while True:
+        limit = RETENTION_BATCH_ROWS
+        # Read without the write lock, each page from where the last one ended.
+        keys = conn.execute(
+            "SELECT scope, target, day FROM usage_totals"
+            f" WHERE (scope, target, day) > (?, ?, ?) AND {_EMPTY_TOTALS}"
+            " ORDER BY scope, target, day LIMIT ?",
+            (*after, limit),
+        ).fetchall()
+        if not keys:
+            return
+        _let_writers_in(stop)
+        if not _begin_retention(conn, stop):
+            return
+        with _commit_or_roll_back(conn):
+            for key in keys:
+                # Asked again under the lock: a call may have used the key since.
+                conn.execute(
+                    "DELETE FROM usage_totals WHERE scope = ? AND target = ? AND day = ?"
+                    f" AND {_EMPTY_TOTALS}",
+                    key,
+                )
+        if len(keys) < limit:
+            return
+        after = keys[-1]
+
+
 def _begin_retention(conn: sqlite3.Connection, stop: threading.Event) -> bool:
     """Take the write lock, polling for it. False if stop was set first."""
     return begin_immediate(conn, RETENTION_LOCK_WAIT_SEC, stop)
@@ -1289,7 +1326,7 @@ def apply_retention(
     estimated, UTC month), whose created_at is the start of that month, so that a
     month's total is kept. Written-off rows are left as they are. Other rows with created_at = 0 (legacy v1) are never
     deleted, and neither is any reservation: an expired one can still be committed
-    by a late call.
+    by a late call. Usage totals left with no rows are deleted.
 
     The work is a series of short transactions, each of which leaves every total as
     it was. After an error or a kill, what was committed stays and the next run does
@@ -1331,6 +1368,8 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
 
     if not stop.is_set():
         _merge_duplicate_summaries(conn, stop)
+    if not stop.is_set():
+        _drop_empty_totals(conn, stop)
 
     return RetentionStats(
         entries_pruned=entries_pruned,

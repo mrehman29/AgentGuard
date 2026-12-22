@@ -339,12 +339,14 @@ def test_totals_match_direct_sums_after_random_operations(tmp_path, monkeypatch,
     run = Run(monkeypatch, tmp_path, clock, seed)
     for number in range(300):
         if number == 150:
-            # A backup after a reset and a prune holds totals with no rows left, and
-            # must still restore.
-            run.commit()
-            run.tracker.reset_client("a")
+            # A backup after a reset holds totals with no rows left, until the next
+            # prune, and must still restore.
             run.clock.now += 3 * 86400
             run.prune()
+            assert storage_rows(run.path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") == 0
+            held = run.tracker.reserve("a:s0", 0.01, rates=RATES, ttl_sec=60)
+            run.tracker.commit(held, spend(run.rng))
+            run.tracker.reset_client("a")
             assert storage_rows(run.path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") > 0
             run.round_trip()
         else:
@@ -924,6 +926,88 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
     for result in results:
         assert (result["refused"], result["failed"]) == (0, 0), result
     assert_all_recorded(path, results)
+    assert_exact(path, time.time())
+
+
+# --- Totals with no rows left (#92) ---
+
+
+EMPTY = "SELECT COUNT(*) FROM usage_totals WHERE rows = 0"
+
+
+def emptied(path, sessions=8):
+    """A ledger of `sessions` sessions of client k, all reset: every key of theirs is
+    empty. One more session is not.
+    """
+    conn = ledger(path)
+    for number in range(sessions):
+        insert(conn, f"k:{number}", "k", 100, time.time())
+    insert(conn, "kept", None, 5, time.time())
+    conn.execute("UPDATE usage SET cleared = 1 WHERE client_id = 'k'")
+    conn.close()
+    assert storage_rows(path, EMPTY) == sessions + 1  # and the client's day
+    return path
+
+
+def prune(path):
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        return storage.apply_retention(conn, 1)
+    finally:
+        conn.close()
+
+
+def test_a_prune_deletes_only_totals_with_nothing_in_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "RETENTION_BATCH_ROWS", 3)
+    monkeypatch.setattr(storage, "RETENTION_PAUSE_SEC", 0)
+    path = emptied(tmp_path / "ledger.db")
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("UPDATE usage_totals SET prompt_tokens = 4 WHERE target = 'k:5'")  # drift
+    kept = conn.execute("SELECT * FROM usage_totals WHERE rows != 0 ORDER BY 1, 2, 3").fetchall()
+    assert prune(path).usage_pruned == 0
+    assert conn.execute(
+        "SELECT * FROM usage_totals WHERE rows != 0 ORDER BY 1, 2, 3").fetchall() == kept
+    assert conn.execute("SELECT target FROM usage_totals WHERE rows = 0").fetchall() == [("k:5",)]
+    [(key, _, expected)] = storage.usage_totals_drift(conn)
+    assert key == ("session", "k:5", -1) and expected is None
+    conn.close()
+
+
+def test_a_total_used_again_before_its_deletion_is_kept(tmp_path, monkeypatch):
+    path = emptied(tmp_path / "ledger.db")
+    writer = sqlite3.connect(path, isolation_level=None)
+    used = []
+
+    def call(stop):  # the keys have been read, and nothing holds the lock
+        used.append(insert(writer, "k:3", "k", 70, time.time()))
+
+    monkeypatch.setattr(storage, "_let_writers_in", call)
+    prune(path)
+    writer.close()
+    assert len(used) == 1 and storage_rows(path, EMPTY) == 0
+    assert storage_rows(path, "SELECT cost_nano FROM usage_totals WHERE target = 'k:3'") == 70
+    assert_exact(path, time.time())
+
+
+def test_deleting_empty_totals_is_bounded_work_in_each_transaction(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "RETENTION_BATCH_ROWS", 20)
+    monkeypatch.setattr(storage, "RETENTION_PAUSE_SEC", 0)
+    largest = []
+    for sessions in (200, 2000):
+        path = emptied(tmp_path / f"{sessions}.db", sessions)
+        tracker = open_tracker(monkeypatch, path)
+        work = steps_of(tracker, partial(tracker.apply_retention, 1))
+        assert storage_rows(path, EMPTY) == 0 and len(work) >= sessions / 20
+        largest.append(max(work))
+    assert largest[1] <= 1.5 * largest[0], largest
+
+
+def test_a_rebuild_leaves_no_empty_total(tmp_path):
+    path = emptied(tmp_path / "ledger.db")
+    conn = sqlite3.connect(path, isolation_level=None)
+    storage.repair_usage_totals(conn)
+    conn.close()
+    assert storage_rows(path, EMPTY) == 0
     assert_exact(path, time.time())
 
 

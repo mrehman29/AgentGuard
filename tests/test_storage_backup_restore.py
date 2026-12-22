@@ -490,7 +490,7 @@ async def test_async_backup(tmp_path, monkeypatch):
 
 
 def v6_ledger(tmp_path, monkeypatch):
-    """A ledger with totals left without rows: a reset, then a prune of old rows."""
+    """A ledger with totals left without rows: a prune of old rows, then a reset."""
     path = tmp_path / "ledger.db"
     use_database(monkeypatch, path)
     tracker = budget_store.get_tracker()
@@ -505,8 +505,9 @@ def v6_ledger(tmp_path, monkeypatch):
     )
     conn.commit()
     conn.close()
+    tracker.apply_retention(30)  # deletes the totals it empties
+    assert query(path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") == [(0,)]
     tracker.reset_client("k")
-    tracker.apply_retention(30)
     assert query(path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") != [(0,)]
     return tracker, path
 
