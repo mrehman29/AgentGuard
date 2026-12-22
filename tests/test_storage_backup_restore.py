@@ -1,6 +1,7 @@
 """Online backup and restore (#41 AC3)."""
 
 import asyncio
+import errno
 import gc
 import os
 import shutil
@@ -162,18 +163,22 @@ def test_the_ledger_stays_locked_for_the_whole_restore(ledgers, monkeypatch):
             seen.append("locked")
         finally:
             conn.close()
-        with pytest.raises(storage.LedgerInUse):
-            storage.acquire_ledger_lock(target, timeout=0.05)
-        seen.append("refused")
+        try:
+            os.close(storage.acquire_ledger_lock(target, timeout=0.05))
+            seen.append("free")
+        except storage.LedgerInUse:
+            seen.append("refused")
         real(source, destination)
 
     monkeypatch.setattr(storage, "_copy_database", probe)
     storage.restore_database(backup, target, force=True)
-    # Once for the pre-restore copy and once for the restore itself.
-    assert seen == ["locked", "refused"] * 2
+    # The private copy of the backup is made and checked first, with the ledger in
+    # use as before; then the pre-restore copy and the restore itself.
+    assert seen == ["readable", "free"] + ["locked", "refused"] * 2
 
 
-def test_a_restore_that_fails_leaves_the_old_ledger(ledgers, monkeypatch):
+@pytest.mark.parametrize("failing", [1, 2, 3], ids=["staging", "pre-restore", "install"])
+def test_a_restore_that_fails_leaves_the_old_ledger(ledgers, monkeypatch, failing):
     backup, target = ledgers
     before = dump(target)
     real = storage._copy_database
@@ -181,14 +186,162 @@ def test_a_restore_that_fails_leaves_the_old_ledger(ledgers, monkeypatch):
 
     def fail_on_restore(source, destination):
         copies.append(1)
-        if len(copies) == 2:
+        if len(copies) == failing:
             raise OSError("disk full")
         real(source, destination)
 
     monkeypatch.setattr(storage, "_copy_database", fail_on_restore)
     with pytest.raises(OSError, match="disk full"):
         storage.restore_database(backup, target, force=True)
+    assert dump(target) == before and len(copies) == failing
+    assert leftovers(target) == []
+
+
+# --- What was verified is what is installed (#92) ---
+
+
+def leftovers(target):
+    """Staging files, and their journals, of restores to target."""
+    return sorted(target.parent.glob(f"{target.name}.tmp.*"))
+
+
+def drifted(path):
+    """A ledger that restore refuses: its totals are not those of its rows."""
+    create_ledger(path, "swapped", 7)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE usage_totals SET cost_nano = cost_nano + 1")
+    conn.commit()
+    conn.close()
+    assert drift(path) != []
+    return path
+
+
+@pytest.mark.parametrize("kind", ["new", "existing", "unreadable"])
+def test_a_backup_swapped_after_the_check_is_not_installed(tmp_path, monkeypatch, kind):
+    backup = create_ledger(tmp_path / "source.bak", "from-backup", 3)
+    verified = dump(backup)
+    swapped = drifted(tmp_path / "swapped.db")
+    target = tmp_path / "target.db"
+    if kind == "existing":
+        create_ledger(target, "live", 101)
+    elif kind == "unreadable":
+        target.write_text("not a database " * 100)
+    real, modes = storage._verify_backup, []
+
+    def verify_then_swap(*args):
+        modes.extend(mode(p) for p in leftovers(target))
+        real(*args)
+        os.replace(swapped, backup)
+
+    monkeypatch.setattr(storage, "_verify_backup", verify_then_swap)
+    old_umask = os.umask(0o022)
+    try:
+        storage.restore_database(backup, target, force=True)
+    finally:
+        os.umask(old_umask)
+    assert dump(target) == verified and drift(target) == []
+    assert mode(target) == 0o600 and target.stat().st_nlink == 1
+    assert modes and set(modes) == {0o600}
+    assert leftovers(target) == []
+
+
+def test_a_backup_replaced_while_it_is_copied_is_not_mixed_in(tmp_path, monkeypatch):
+    backup = create_ledger(tmp_path / "source.bak", "from-backup", 3)
+    expected = dump(backup)
+    swapped = drifted(tmp_path / "swapped.db")
+    real, copies = storage._copy_database, []
+
+    def swap_then_copy(source, destination):
+        if not copies:
+            os.replace(swapped, backup)
+        copies.append(None)
+        real(source, destination)
+
+    monkeypatch.setattr(storage, "_copy_database", swap_then_copy)
+    target = tmp_path / "target.db"
+    storage.restore_database(backup, target)
+    assert dump(target) == expected and drift(target) == []
+    assert len(copies) == 1  # a new ledger is not copied twice
+
+
+@pytest.mark.parametrize("damage", ["garbage", "empty", "corrupted"])
+def test_a_damaged_backup_is_refused_and_leaves_nothing(tmp_path, damage):
+    backup = tmp_path / "damaged.bak"
+    if damage == "garbage":
+        backup.write_text("not a database " * 1000)
+    elif damage == "empty":
+        backup.touch()
+    else:
+        create_ledger(backup, "s", 5000)
+        with backup.open("r+b") as file:
+            file.seek(backup.stat().st_size // 2)
+            file.write(b"\xff" * 8192)
+    target = create_ledger(tmp_path / "target.db", "live", 5)
+    before = dump(target)
+    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+        storage.restore_database(backup, target, force=True)
+    assert dump(target) == before and leftovers(target) == []
+    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+        storage.restore_database(backup, tmp_path / "new.db")
+    assert list(tmp_path.glob("new.db*")) == []
+
+
+STALLED_RESTORE = """
+import sys, time
+from core import storage
+
+def stall(*args):
+    print("ready", flush=True)  # copied, not yet verified
+    time.sleep(120)
+
+storage._verify_backup = stall
+storage.restore_database(sys.argv[1], sys.argv[2], force=True)
+"""
+
+
+def test_a_restore_killed_while_staging_can_be_run_again(ledgers):
+    backup, target = ledgers
+    before = dump(target)
+    process = subprocess.Popen(
+        [sys.executable, "-c", STALLED_RESTORE, str(backup), str(target)],
+        cwd=PROJECT_ROOT, env=os.environ, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "ready"
+    finally:
+        process.kill()
+        process.communicate(timeout=30)
+    left = leftovers(target)
+    assert left and {mode(p) for p in left} == {0o600}
     assert dump(target) == before
+    storage.restore_database(backup, target, force=True)
+    assert dump(target) == dump(backup)
+    assert leftovers(target) == left  # another restore might be using it
+
+
+def test_a_new_ledger_is_restored_without_hard_links(tmp_path, monkeypatch):
+    backup = create_ledger(tmp_path / "source.bak", "from-backup", 3)
+
+    def refuse(source, destination):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(storage.os, "link", refuse)
+    target = tmp_path / "target.db"
+    storage.restore_database(backup, target)
+    assert dump(target) == dump(backup) and mode(target) == 0o600
+    assert leftovers(target) == []
+
+    # A target that appears meanwhile is still refused, not replaced.
+    late = tmp_path / "late.db"
+
+    def appear(source, destination):
+        late.write_text("someone else's")
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(storage.os, "link", appear)
+    with pytest.raises(FileExistsError):
+        storage.restore_database(backup, late)
+    assert late.read_text() == "someone else's" and leftovers(late) == []
 
 
 def test_restore_needs_force_and_never_overwrites_the_pre_restore_copy(ledgers):

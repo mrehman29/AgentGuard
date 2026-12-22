@@ -1723,47 +1723,71 @@ def backup_database(src_db_path: Path | str, dest_backup_path: Path | str) -> Pa
     return dest
 
 
-def _verify_backup(backup: Path) -> None:
-    conn = sqlite3.connect(backup, timeout=10.0)
+@contextmanager
+def _staged_backup(backup: Path, target: Path) -> Iterator[sqlite3.Connection]:
+    """A verified private copy of backup, beside target, open for as long as needed.
+
+    What is verified is what is installed: backup is opened once, so replacing or
+    changing it after that has no effect. The copy is removed at the end; a kill can
+    leave it behind (<target>.tmp.*, mode 0600).
+    """
+    staging = _private_temp(target)
     try:
-        row = conn.execute("PRAGMA integrity_check").fetchone()
-        if not row or row[0] != "ok":
-            raise ValueError(f"Backup file failed integrity check: {row}")
-
-        version = get_schema_version(conn)
-        if version not in range(CURRENT_SCHEMA_VERSION + 1):
-            raise ValueError(f"Unsupported backup schema version: {version}")
-
-        tables = dict(_BASE_COLUMNS)
-        if version >= 3:
-            tables |= {table: _defined_columns(table) for table in _V3_TABLES}
-            tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
-        if version >= 4:
-            tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
-            tables["retention_window"] = {"id", "cutoff"}
-        if version >= 5:
-            tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
-            tables |= _V5_TABLES
-        if version >= 6:
-            tables["usage_totals"] = set(_TOTALS_COLUMNS)
-        for table, base in tables.items():
-            if not _table_exists(conn, table):
-                raise ValueError(f"Backup file missing required table: {table}")
-            required = set(base)
-            if version == 2:
-                # summary is added by the upgrade if it is absent.
-                required |= {c for t, c, _ in _V2_COLUMNS if t == table and c != "summary"}
-            missing = required - _columns(conn, table)
-            if missing:
-                raise ValueError(
-                    f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
-                )
-        if version >= 4:
-            _triggers_to_create(conn)
-        if version >= 6:
-            _check_backup_totals(conn, backup)
+        staged = sqlite3.connect(staging, timeout=10.0, isolation_level=None)
+        try:
+            # rw: a path that has gone is an error, not a new empty file.
+            source = sqlite3.connect(f"{backup.as_uri()}?mode=rw", uri=True, timeout=10.0)
+            try:
+                _copy_database(source, staged)
+            finally:
+                source.close()
+            _verify_backup(staged, backup)
+            yield staged
+        finally:
+            staged.close()
     finally:
-        conn.close()
+        staging.unlink(missing_ok=True)
+        _remove_sidecars(staging)
+
+
+def _verify_backup(conn: sqlite3.Connection, backup: Path) -> None:
+    """Refuse a copy that cannot be restored. backup is only named in the errors."""
+    row = conn.execute("PRAGMA integrity_check").fetchone()
+    if not row or row[0] != "ok":
+        raise ValueError(f"Backup file failed integrity check: {row}")
+
+    version = get_schema_version(conn)
+    if version not in range(CURRENT_SCHEMA_VERSION + 1):
+        raise ValueError(f"Unsupported backup schema version: {version}")
+
+    tables = dict(_BASE_COLUMNS)
+    if version >= 3:
+        tables |= {table: _defined_columns(table) for table in _V3_TABLES}
+        tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
+    if version >= 4:
+        tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
+        tables["retention_window"] = {"id", "cutoff"}
+    if version >= 5:
+        tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
+        tables |= _V5_TABLES
+    if version >= 6:
+        tables["usage_totals"] = set(_TOTALS_COLUMNS)
+    for table, base in tables.items():
+        if not _table_exists(conn, table):
+            raise ValueError(f"Backup file missing required table: {table}")
+        required = set(base)
+        if version == 2:
+            # summary is added by the upgrade if it is absent.
+            required |= {c for t, c, _ in _V2_COLUMNS if t == table and c != "summary"}
+        missing = required - _columns(conn, table)
+        if missing:
+            raise ValueError(
+                f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
+            )
+    if version >= 4:
+        _triggers_to_create(conn)
+    if version >= 6:
+        _check_backup_totals(conn, backup)
 
 
 # How to restore a backup whose usage totals cannot be trusted: without the usage
@@ -1822,7 +1846,34 @@ def _open_exclusive(target: Path) -> sqlite3.Connection:
     return conn
 
 
-def _replace_unreadable(backup: Path, target: Path, pre_bak: Path) -> None:
+def _install_new(staged: sqlite3.Connection, target: Path) -> None:
+    """Make the staged copy the ledger at target, which must not exist.
+
+    The file itself is linked into place, so the ledger is not copied again.
+    """
+    staging = _get_db_file_path(staged)
+    if staging is None:
+        raise ValueError("The staged backup is not a file.")
+    staged.close()  # folds in and removes its WAL: the file is then complete
+    if not target.exists():
+        _remove_sidecars(target)
+    try:
+        os.link(staging, target)  # atomic, and fails if target exists
+    except FileExistsError:
+        raise
+    except OSError as exc:  # a filesystem without hard links
+        logger.info("cannot link the restored ledger into place (%s): copying it", exc)
+        if target.exists():
+            raise FileExistsError(f"Target database already exists: {target}") from exc
+        source = sqlite3.connect(staging, timeout=10.0)  # still the private copy
+        try:
+            # By rename: without overwrite _snapshot would need a hard link too.
+            _snapshot(source, target, overwrite=True)
+        finally:
+            source.close()
+
+
+def _replace_unreadable(staged: sqlite3.Connection, target: Path, pre_bak: Path) -> None:
     """The target is not a readable database: keep its bytes and replace the file."""
     for suffix in ("", "-wal"):
         original = target.with_name(target.name + suffix)
@@ -1833,11 +1884,7 @@ def _replace_unreadable(backup: Path, target: Path, pre_bak: Path) -> None:
                 os.link(copy, pre_bak.with_name(pre_bak.name + suffix))
             finally:
                 copy.unlink(missing_ok=True)
-    source = sqlite3.connect(backup, timeout=10.0)
-    try:
-        _snapshot(source, target, overwrite=True)
-    finally:
-        source.close()
+    _snapshot(staged, target, overwrite=True)
 
 
 def restore_database(
@@ -1853,6 +1900,9 @@ def restore_database(
       database; both stay locked until the restore ends.
     - Creates <db>.pre-restore.bak (mode 0600, never overwriting an existing one).
 
+    The backup is copied once, to a private file beside the target; that copy is
+    verified and installed, and the backup is not read again.
+
     An existing database is overwritten through SQLite's backup API, in one
     transaction: it ends up as the old ledger or the backup, never a mixture.
     """
@@ -1862,16 +1912,13 @@ def restore_database(
         raise FileNotFoundError(f"Backup file does not exist: {backup}")
     if backup == target or (target.exists() and backup.samefile(target)):
         raise ValueError(f"Backup and target are the same file: {target}")
-    _verify_backup(backup)
-
     target.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_lock(target, exclusive=True):
+    with (
+        _staged_backup(backup, target) as staged,
+        ledger_lock(target, exclusive=True),
+    ):
         if not target.exists():
-            source = sqlite3.connect(backup, timeout=10.0)
-            try:
-                _snapshot(source, target, overwrite=False)
-            finally:
-                source.close()
+            _install_new(staged, target)
             return
 
         if not force:
@@ -1887,16 +1934,12 @@ def restore_database(
                 raise
             raise LedgerInUse(f"Target database is currently locked by a running process: {exc}") from exc
         except sqlite3.DatabaseError:
-            _replace_unreadable(backup, target, pre_bak)
+            _replace_unreadable(staged, target, pre_bak)
             return
 
         try:
             _snapshot(target_conn, pre_bak, overwrite=False)
-            source = sqlite3.connect(backup, timeout=10.0)
-            try:
-                _copy_database(source, target_conn)
-            finally:
-                source.close()
+            _copy_database(staged, target_conn)
             os.chmod(target, 0o600)
             target_conn.execute("PRAGMA journal_mode=WAL")
         finally:
