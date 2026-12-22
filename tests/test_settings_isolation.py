@@ -244,3 +244,79 @@ def test_an_inherited_blank_or_missing_redirect_fails_the_test(monkeypatch):
         monkeypatch.delenv(ENV_FILE_VARIABLE)
         with pytest.raises(AssertionError, match="missing"):
             subprocess.run(command, shell=shell, timeout=60)
+
+
+# Logs each open of a file named .env, then runs the code in argv[2].
+TRACED = (
+    "import os, sys\n"
+    "log = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)\n"
+    "def hook(event, arguments):\n"
+    "    if event == 'open' and isinstance(arguments[0], (str, bytes)):\n"
+    "        path = os.fsdecode(arguments[0])\n"
+    "        if os.path.basename(path) == '.env':\n"
+    "            os.write(log, (path + '\\n').encode())\n"
+    "sys.addaudithook(hook)\n"
+    "exec(sys.argv[2])\n"
+)
+IMPORT_ROOT = f"import sys; sys.path.insert(0, {str(PROJECT_ROOT)!r}); "
+LIBRARY_READ = (
+    "import mcp.server.fastmcp.server as s; s.Settings.model_config['env_file'] = '.env'; s.FastMCP('x')"
+)
+COLLECT = (
+    "import pytest, sys; sys.exit(pytest.main(['--collect-only', '-q', '-p', 'no:cacheprovider',"
+    f" '-c', {str(PROJECT_ROOT / 'pytest.ini')!r}, {str(PROJECT_ROOT / 'tests')!r}]))"
+)
+
+
+def directory_with_dotenv(tmp_path: Path) -> Path:
+    """A working directory whose .env stops any FastMCP that parses it."""
+    directory = tmp_path / "cwd"
+    directory.mkdir()
+    (directory / ".env").write_text(f"FASTMCP_DEPENDENCIES=canary-{uuid.uuid4().hex}\n", encoding="utf-8")
+    return directory
+
+
+def traced(code: str, tmp_path: Path) -> tuple[subprocess.CompletedProcess, str]:
+    log = tmp_path / "opened"
+    log.touch()
+    done = subprocess.run(
+        [sys.executable, "-c", TRACED, str(log), code],
+        cwd=directory_with_dotenv(tmp_path), capture_output=True, text=True, timeout=120,
+    )
+    return done, log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [IMPORT_ROOT + "import app.mcp_server", IMPORT_ROOT + "import app.main", COLLECT],
+    ids=["mcp_server", "main", "collection"],
+)
+def test_no_dotenv_in_the_working_directory_is_opened(code, tmp_path):
+    done, opened = traced(code, tmp_path)
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+    assert opened == ""
+
+
+def test_the_trace_sees_the_library_open_a_dotenv(tmp_path):
+    done, opened = traced(LIBRARY_READ, tmp_path)
+    assert done.returncode != 0 and "SettingsError" in done.stderr
+    assert opened == ".env\n"
+
+
+def test_stdio_ignores_fastmcp_lines_in_any_settings_file(monkeypatch, tmp_path):
+    ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
+    redirected(monkeypatch, tmp_path, f"SQLITE_DB_PATH={ledger}\nFASTMCP_DEPENDENCIES=not-json")
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=[str(PROJECT_ROOT / "app" / "mcp_stdio.py")],
+        cwd=str(directory_with_dotenv(tmp_path)),
+        env=dict(os.environ),
+    )
+    assert asyncio.run(stdio_check_action(parameters))["decision"] == "BLOCK"
+    assert ledger.is_file()
+
+
+@pytest.mark.parametrize("opener", [open, lambda path: os.open(path, os.O_RDONLY)], ids=["open", "os.open"])
+def test_opening_the_project_settings_file_fails_the_test(opener):
+    with pytest.raises(AssertionError, match="project settings file"):
+        opener(str(REAL_PROJECT_ROOT / ".env"))

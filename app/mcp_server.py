@@ -14,6 +14,7 @@ from typing import Any
 
 import mcp as mcp_sdk
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.server import Settings as FastMCPSettings
 from mcp.server.transport_security import TransportSecuritySettings
 
 from core import audit, auth, budget_store, guard_core, limits
@@ -111,6 +112,12 @@ def _withhold_sdk_log_details() -> None:
 
 
 _withhold_sdk_log_details()
+
+# FastMCP would open a .env in the working directory, past the checks of core.config
+# (#93). AgentGuard's settings come only from there, and every FastMCP setting is an
+# argument below or the SDK's default. FastMCP takes no such option, so it is set on
+# the SDK's class, before the first instance.
+FastMCPSettings.model_config["env_file"] = None
 
 mcp = FastMCP(
     "AgentGuard",

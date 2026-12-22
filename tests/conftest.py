@@ -106,7 +106,30 @@ def _guarded_popen_init(self, *args, **kwargs):
 subprocess.Popen.__init__ = _guarded_popen_init
 
 
+# Guard 3: nor may other Python code in this process, such as a library, open the
+# project .env by its path. The open is refused before it happens, even where the
+# error is then caught and the test does not fail. An audit hook cannot be removed,
+# so pytest_unconfigure switches it off.
+_guarding_opens = True
+
+
+def _refuse_project_env_file(event, arguments):
+    if event != "open" or not _guarding_opens or not isinstance(arguments[0], (str, bytes)):
+        return
+    try:
+        path = os.path.abspath(os.fsdecode(arguments[0]))
+    except OSError:  # a relative path in a working directory that was deleted
+        return
+    if path in REAL_ENV_FILES:
+        raise AssertionError(f"a test opened the project settings file {path}; tests read only the marker")
+
+
+sys.addaudithook(_refuse_project_env_file)
+
+
 def pytest_unconfigure(config):
+    global _guarding_opens
+    _guarding_opens = False
     subprocess.Popen.__init__ = _ORIGINAL_POPEN_INIT
     secrets.read_env_file = _ORIGINAL_READ_ENV_FILE
     shutil.rmtree(MARKER_DIR, ignore_errors=True)
