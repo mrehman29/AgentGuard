@@ -1384,6 +1384,33 @@ def test_the_scale_script_runs_small_and_reports_no_loss(tmp_path):
     assert run["pairs"] > 0 and run["oracle"] is True
 
 
+def test_the_scale_script_checks_the_totals_of_sessions(tmp_path):
+    """Wrong tokens of one session of the run: no client or global total shows them."""
+    repo = tmp_path / "checkout"
+    shutil.copytree(PROJECT_ROOT / "core", repo / "core",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    with (repo / "core" / "budget_store.py").open("a") as code:
+        code.write(
+            "\n\n_sound = _usage_totals\n\n\n"
+            "def _usage_totals(db, column, value='', since=None):\n"
+            "    found = _sound(db, column, value, since)\n"
+            "    if column == 'session_id' and value.startswith('load:') and value.endswith('n3'):\n"
+            "        return (*found[:2], found[2] + 1, *found[3:])\n"
+            "    return found\n"
+        )
+    process = subprocess.run(
+        [sys.executable, "scripts/measure_ledger_scale.py", str(tmp_path / "scale"),
+         "--repo", str(repo), "--rows", "0", "--seconds", "2", "--processes", "1",
+         "--threads", "1", "--runs", "1", "--json"],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600,
+    )
+    assert process.returncode == 1, process.stderr
+    found = json.loads(process.stdout)
+    assert (found["lost"], found["drift"], found["errors"]) == (0, 0, 0), found
+    [run] = found["runs"]
+    assert found["ok"] is False and run["oracle"] is False and run["cpu_sec"] > 0
+
+
 def test_the_scale_script_fails_when_a_writer_thread_dies(tmp_path):
     """An error that is not a counted refusal ends the thread: its partial results
     are not a sound run, with or without --strict.
