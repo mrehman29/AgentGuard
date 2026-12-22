@@ -21,8 +21,11 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 
 - The tests and the child processes they start no longer read the project `.env`: they
   read a marker file through `ENV_FILE_PATH`, and a test fails if Python code in the
-  test process opens the project file by its path, or a Python child is started
-  without that redirect (#65, #93).
+  test process opens the project file by its path, or a child that is Python or a
+  shell is started without that redirect (#65, #93, #90).
+- Errors about the settings file say "the settings file" instead of `.env`, which was
+  wrong when `ENV_FILE_PATH` named another one. The documentation says which checks that
+  file gets, when, and that its directory must be trusted (#90).
 - Schema version 6: the ledger keeps its usage totals (by session, by client and day,
   and for the whole ledger by day) in a `usage_totals` table that triggers on `usage`
   update in the same transaction, so a reservation, a commit and a status read no

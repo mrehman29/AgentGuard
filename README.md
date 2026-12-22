@@ -212,12 +212,12 @@ Settings come from `.env` in the project root; real environment variables overri
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENV_FILE_PATH` | unset (`.env` in the project root) | Absolute path of the settings file read instead of the project `.env`; only from the process environment. |
+| `ENV_FILE_PATH` | unset (`.env` in the project root) | Absolute path of the settings file read instead of the project `.env`; only from the process environment. Its directory must be one that no other local account can write to: see [Secrets management](docs/secrets_management.md#the-env-file). |
 | `GEMINI_API_KEY` | empty | Gemini API key. Empty: the classifier blocks everything. |
 | `<KEY>_FILE`, `<KEY>_SECRET` | unset | Instead of any API key here or below: a file only its owner can access, or a `gcp:projects/.../secrets/.../versions/...` reference. See [Secrets management](docs/secrets_management.md), also for rotating keys without a restart. |
 | `SECRET_CACHE_TTL_SEC` | `300` | How long a value from a secret manager is kept (0 to 86400). |
-| `SECRET_PERMISSIONS_MODE` | `warn` | `refuse`: do not start with a `.env` that other users can access, instead of warning. |
-| `SECRET_ALLOW_SYMLINK_FILES` | `0` | `1`: key files and `.env` may be symbolic links. |
+| `SECRET_PERMISSIONS_MODE` | `warn` | `refuse`: do not start with a settings file that other users can access, instead of warning. |
+| `SECRET_ALLOW_SYMLINK_FILES` | `0` | `1`: key files and the settings file may be symbolic links. |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model, unless a role below sets its own. |
 | `INPUT_COST_PER_1M_USD` | `0.30` | Input token rate used for costing. |
 | `OUTPUT_COST_PER_1M_USD` | `2.50` | Output and thought token rate. |
@@ -424,9 +424,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3442 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or a Python child is started without that redirect. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3452 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or a child that is Python or a shell is started without that redirect. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3369 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3379 passed, 73 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
