@@ -779,7 +779,11 @@ def rebuild_usage_totals(conn: sqlite3.Connection) -> None:
     conn.execute(f"INSERT INTO usage_totals ({', '.join(_TOTALS_COLUMNS)}) {_EXPECTED_TOTALS}")
 
 
-def usage_totals_drift(conn: sqlite3.Connection) -> list[tuple[tuple, tuple | None, tuple | None]]:
+# (key, kept, expected) of each key that differs.
+Drift = list[tuple[tuple, tuple | None, tuple | None]]
+
+
+def usage_totals_drift(conn: sqlite3.Connection) -> Drift:
     """Where usage_totals differs from the totals of the usage rows: (key, kept,
     expected) for each key, sorted. Empty when exact. Reads only.
 
@@ -881,6 +885,13 @@ def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
             "the ledger's usage totals cannot be trusted (%s); they are added up again"
             " from the usage rows", "; ".join(problems),
         )
+    _recreate_usage_totals(conn)
+
+
+def _recreate_usage_totals(conn: sqlite3.Connection) -> None:
+    """Make usage_totals and its triggers as this version defines them, and add the
+    totals up from the rows, in the caller's transaction. Reads every usage row.
+    """
     table = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_totals'"
     ).fetchone()
@@ -894,6 +905,35 @@ def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
     rebuild_usage_totals(conn)
     for ddl in _USAGE_TRIGGERS.values():
         conn.execute(ddl)
+
+
+def check_usage_totals(conn: sqlite3.Connection) -> tuple[list[str], Drift]:
+    """What is wrong with the table and triggers of the usage totals, and where the
+    totals differ from the rows. Both empty when exact. Takes no write lock.
+
+    One read transaction, so that writers at work do not look like a difference.
+    """
+    conn.execute("BEGIN")
+    with _commit_or_roll_back(conn):
+        problems = _usage_totals_problems(conn)
+        if any(problem.split()[0] == "usage_totals" for problem in problems):
+            return problems, []  # no table to compare
+        return problems, usage_totals_drift(conn)
+
+
+def repair_usage_totals(conn: sqlite3.Connection) -> None:
+    """Recreate the usage totals and their triggers from the usage rows, which are not
+    changed. One write transaction that reads every row: calls wait for it.
+    """
+    begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
+    with _commit_or_roll_back(conn):
+        _recreate_usage_totals(conn)
+    problems, drift = check_usage_totals(conn)
+    if problems or drift:
+        raise ValueError(
+            "the usage totals are still not those of the rows after a repair:"
+            f" {'; '.join(problems) or f'{len(drift)} keys differ'}"
+        )
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -1802,17 +1842,12 @@ def _verify_backup(conn: sqlite3.Connection, backup: Path) -> None:
         _check_backup_totals(conn, backup)
 
 
-# How to restore a backup whose usage totals cannot be trusted: without the usage
-# triggers, the next start creates them and adds the totals up again from the rows.
+# How to restore a backup whose usage totals cannot be trusted.
 _TOTALS_RECOVERY = (
-    "Restore an older backup, or make a copy of this one, drop its four usage triggers"
-    " in the copy and restore the copy: the next start creates them again and adds the"
-    " totals up from the usage rows. To drop them: python -c \"import sqlite3; c ="
-    " sqlite3.connect('COPY'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in"
-    " ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete',"
-    " 'usage_no_replace')]\" (or: sqlite3 COPY 'DROP TRIGGER IF EXISTS"
-    " usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF"
-    " EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace')."
+    "Restore an older backup, or repair a copy of this one and restore the copy: copy the"
+    " file to COPY, then run python -m core.storage check-totals --repair --db COPY, which"
+    " adds the totals up again from the usage rows. It leaves a lock file, COPY.lock, which"
+    " can be deleted after the restore."
 )
 
 
@@ -1992,6 +2027,55 @@ def _operator_ledger(db_path: Path) -> Iterator[sqlite3.Connection]:
             conn.close()
 
 
+# Shown with --repair. The size leaves a margin of two: see docs/backup_and_restore.md.
+_REPAIR_HOLD = (
+    "Calls wait during a repair and are refused after 5 s: above about 500,000 usage"
+    " rows, stop the servers first."
+)
+DRIFT_SHOWN = 20
+CHECK_FOUND_PROBLEMS = 3  # the exit status; 1 is an error, 2 a wrong command line
+
+
+def _print_totals_check(problems: list[str], drift: Drift) -> None:
+    for problem in problems:
+        print(problem)
+    if drift:
+        print(f"{len(drift)} usage totals differ from the usage rows:")
+    for (scope, target, day), kept, expected in drift[:DRIFT_SHOWN]:
+        period = "" if scope == "session" else f", UTC day {day}"
+        shown = []
+        for number, column in enumerate(_TOTALS_COLUMNS[3:]):
+            have = None if kept is None else kept[number]
+            want = None if expected is None else expected[number]
+            if have != want:
+                shown.append(
+                    f"{column} {'missing' if have is None else have},"
+                    f" expected {'none' if want is None else want}"
+                )
+        print(f"  {scope} {target}{period}: {'; '.join(shown)}")
+    if len(drift) > DRIFT_SHOWN:
+        print(f"  and {len(drift) - DRIFT_SHOWN} more")
+
+
+def _check_totals(conn: sqlite3.Connection, *, repair: bool) -> int:
+    """The check-totals command. Returns its exit status."""
+    problems, drift = check_usage_totals(conn)
+    if not problems and not drift:
+        print("Usage totals are exact.")
+        return 0
+    _print_totals_check(problems, drift)
+    if not repair:
+        print(
+            "To add them up again from the usage rows, run this command with --repair."
+            f" {_REPAIR_HOLD}"
+        )
+        return CHECK_FOUND_PROBLEMS
+    repair_usage_totals(conn)
+    logger.warning("the usage totals were added up again from the usage rows")
+    print("Repaired: the usage totals are now those of the usage rows.")
+    return 0
+
+
 def _print_estimated(conn: sqlite3.Connection) -> None:
     rows = estimated_report(conn)
     print(f"{'client':<20} {'session':<40} {'counted GBP':>16} {'written off GBP':>16}")
@@ -2072,6 +2156,17 @@ def main() -> None:
     )
     unblock_parser.add_argument("--provider", required=True)
     unblock_parser.add_argument("--model", required=True)
+    # operator commands: usage totals
+    totals_parser = subparsers.add_parser(
+        "check-totals",
+        help="Compare the usage totals with the usage rows (read only unless --repair)",
+        description="Compare the usage totals, which the caps are checked against, with the"
+        " usage rows. Exit status: 0 exact or repaired, 3 not exact, 1 error.",
+    )
+    totals_parser.add_argument(
+        "--repair", action="store_true",
+        help=f"Add the totals up again from the usage rows. {_REPAIR_HOLD}",
+    )
     # operator commands: audit export
     export_parser = subparsers.add_parser("audit-export", help="Export filtered audit entries as NDJSON")
     export_parser.add_argument("--client", default=None)
@@ -2086,7 +2181,10 @@ def main() -> None:
     export_parser.add_argument("--until", type=_zoned_time, default=None)
     export_parser.add_argument("--include-input", action="store_true")
     export_parser.add_argument("--out", default=None, help="Output file path (mode 0600, must not exist)")
-    for operator_parser in (estimated_parser, write_off_parser, blocks_parser, unblock_parser, export_parser):
+    for operator_parser in (
+        estimated_parser, write_off_parser, blocks_parser, unblock_parser, totals_parser,
+        export_parser,
+    ):
         operator_parser.add_argument("--db", default=None, help="SQLite DB path (default from settings)")
 
     args = parser.parse_args()
@@ -2120,7 +2218,10 @@ def main() -> None:
             finally:
                 os.close(fd)
 
-        elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock", "audit-export"):
+        elif args.command in (
+            "estimated", "write-off-estimated", "blocks", "unblock", "check-totals",
+            "audit-export",
+        ):
             db_path = Path(args.db) if args.db else get_settings_without_secrets().sqlite_db_path
             with _operator_ledger(db_path) as conn:
                 if args.command == "estimated":
@@ -2132,6 +2233,10 @@ def main() -> None:
                     if not cleared:
                         raise ValueError(f"No block is open for {args.provider} {args.model}")
                     print(f"Cleared {cleared} blocks of {args.provider} {args.model}")
+                elif args.command == "check-totals":
+                    status = _check_totals(conn, repair=args.repair)
+                    if status:
+                        sys.exit(status)
                 elif args.command == "audit-export":
                     query = AuditQuery(
                         client=args.client,

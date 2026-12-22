@@ -22,7 +22,7 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from core.schemas import TokenUsage
-from storage_helpers import RATES, use_database, write_lock
+from storage_helpers import RATES, V2_DUMP, create_v1_database, dump, use_database, write_lock
 
 # 2025-12-30T00:00:00Z and 2026-01-01T00:00:00Z: a midnight and a month start.
 MIDNIGHT = 1767052800.0
@@ -922,6 +922,135 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
         assert (result["refused"], result["failed"]) == (0, 0), result
     assert_all_recorded(path, results)
     assert_exact(path, time.time())
+
+
+# --- The check-totals command (#92) ---
+
+
+def check_totals(path, *options):
+    return subprocess.run(
+        [sys.executable, "-m", "core.storage", "check-totals", "--db", str(path), *options],
+        cwd=PROJECT_ROOT, env=os.environ, capture_output=True, text=True, timeout=60,
+    )
+
+
+def test_check_totals_on_an_exact_ledger_changes_nothing(figures):
+    before = dump(figures)
+    result = check_totals(figures)
+    assert (result.returncode, result.stdout) == (0, "Usage totals are exact.\n"), result.stderr
+    assert dump(figures) == before
+
+
+BROKEN = {
+    "drift": (
+        ["UPDATE usage_totals SET cost_nano = cost_nano + 5 WHERE scope = 'session' AND target = 'k:a'"],
+        "session k:a: cost_nano 1505, expected 1500",
+    ),
+    "missing trigger": (
+        ["DROP TRIGGER usage_totals_insert",
+         "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
+         " cost_nano) VALUES ('uncounted', 1, 1, 1, 40)"],
+        "session uncounted: cost_nano missing, expected 40",
+    ),
+    "altered trigger": (
+        ["DROP TRIGGER usage_no_rekey",
+         storage._USAGE_TRIGGERS["usage_no_rekey"].replace("cannot be changed", "may not")],
+        "usage_no_rekey was altered",
+    ),
+    "missing table": (
+        [*(f"DROP TRIGGER {name}" for name in storage._USAGE_TRIGGERS), "DROP TABLE usage_totals"],
+        "usage_totals is missing",
+    ),
+}
+
+
+@pytest.fixture(params=list(BROKEN))
+def broken(request, figures):
+    """A ledger whose totals cannot be trusted, and what the check must say of it."""
+    statements, message = BROKEN[request.param]
+    conn = sqlite3.connect(figures, isolation_level=None)
+    for statement in statements:
+        conn.execute(statement)
+    conn.close()
+    return figures, message
+
+
+def test_check_totals_reports_a_problem_and_changes_nothing(broken):
+    path, message = broken
+    before = dump(path)
+    result = check_totals(path)
+    assert result.returncode == 3, result.stderr
+    assert message in result.stdout and "--repair" in result.stdout
+    assert "stop the servers first" in result.stdout
+    assert dump(path) == before
+
+
+def test_check_totals_repairs_a_problem(broken):
+    path, message = broken
+    conn = sqlite3.connect(path)
+    rows = conn.execute("SELECT * FROM usage").fetchall()
+    result = check_totals(path, "--repair")
+    assert result.returncode == 0, result.stderr
+    assert message in result.stdout and "Repaired:" in result.stdout
+    assert conn.execute("SELECT * FROM usage").fetchall() == rows
+    assert storage.check_usage_totals(conn) == ([], [])
+    conn.close()
+    assert check_totals(path).stdout == "Usage totals are exact.\n"
+
+
+def test_repairing_an_exact_ledger_needs_no_write_lock(figures):
+    with write_lock(figures):
+        result = check_totals(figures, "--repair")
+    assert (result.returncode, result.stdout) == (0, "Usage totals are exact.\n"), result.stderr
+
+
+def test_check_totals_sees_no_drift_beside_a_writer(figures, monkeypatch):
+    """The totals and the rows are read by two statements: a call that commits between
+    them must not look like drift.
+    """
+    writer = sqlite3.connect(figures, isolation_level=None)
+    written = []
+
+    class Slow(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == storage._EXPECTED_TOTALS:
+                written.append(insert(writer, "k:a", "k", 5))
+            return super().execute(sql, parameters)
+
+    conn = sqlite3.connect(figures, isolation_level=None, factory=Slow)
+    for _ in range(3):
+        assert storage.check_usage_totals(conn) == ([], [])
+    assert len(written) == 3 and not conn.in_transaction
+    conn.close()
+    writer.close()
+    assert_exact(figures, MIDNIGHT + 3600)
+
+
+def test_a_repair_refuses_a_row_that_is_not_whole(figures):
+    conn = sqlite3.connect(figures, isolation_level=None)
+    for name in storage._USAGE_TRIGGERS:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("UPDATE usage SET cost_nano = 0.5 WHERE id = 3")
+    conn.close()
+    before = dump(figures)
+    result = check_totals(figures, "--repair")
+    assert result.returncode == 1 and "usage row 3 holds a non-integer amount" in result.stderr
+    assert dump(figures) == before
+
+
+@pytest.mark.parametrize("case", ["old schema", "mistyped path"])
+def test_check_totals_refuses_what_is_no_current_ledger(tmp_path, case):
+    path = tmp_path / "ledger.db"
+    if case == "old schema":
+        create_v1_database(path, V2_DUMP)
+        before = dump(path)
+    result = check_totals(path, "--repair")
+    assert result.returncode == 1, result.stdout
+    if case == "old schema":
+        assert f"needs schema version {storage.CURRENT_SCHEMA_VERSION}" in result.stderr
+        assert dump(path) == before
+    else:
+        assert "does not exist" in result.stderr and not list(tmp_path.glob("ledger.db*"))
 
 
 # --- T16: the scale script (#59), run small ---

@@ -538,14 +538,10 @@ def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
     with pytest.raises(ValueError) as refused:
         storage.restore_database(backup, target, force=True)
     recovery = (
-        "Restore an older backup, or make a copy of this one, drop its four usage triggers"
-        " in the copy and restore the copy: the next start creates them again and adds the"
-        " totals up from the usage rows. To drop them: python -c \"import sqlite3; c ="
-        " sqlite3.connect('COPY'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in"
-        " ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete',"
-        " 'usage_no_replace')]\" (or: sqlite3 COPY 'DROP TRIGGER IF EXISTS"
-        " usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF"
-        " EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace')."
+        "Restore an older backup, or repair a copy of this one and restore the copy: copy the"
+        " file to COPY, then run python -m core.storage check-totals --repair --db COPY, which"
+        " adds the totals up again from the usage rows. It leaves a lock file, COPY.lock, which"
+        " can be deleted after the restore."
     )
     assert str(refused.value) == (
         f"Backup {backup}: its usage totals disagree with its usage rows (1 keys differ),"
@@ -571,34 +567,25 @@ def test_restore_refuses_a_backup_whose_totals_disagree(tmp_path, monkeypatch):
         f" cannot be trusted. {recovery}"
     )
     assert dump(target) == before
-    # The recovery the message gives, as written, in both forms and repeated.
-    command = recovery.split("python -c ")[1].split(" (or:")[0].strip('"')
-    statements = recovery.split("sqlite3 COPY '")[1].split("')")[0]
-
-    def drop_with_python(copy):
-        subprocess.run([sys.executable, "-c", command.replace("COPY", str(copy))], check=True)
-
-    def drop_with_sql(copy):
-        conn = sqlite3.connect(copy)
-        conn.executescript(statements)
-        conn.close()
-
+    # The recovery the message gives, as written, and repeated.
+    command = recovery.split("then run python ")[1].split(", which")[0].split()
     for damaged in (backup, altered):
-        for drop in (drop_with_python, drop_with_sql):
-            copy = tmp_path / f"{damaged.stem}-{drop.__name__}.bak"
-            shutil.copyfile(damaged, copy)
-            drop(copy)
-            drop(copy)
-            assert query(copy, "SELECT name FROM sqlite_master WHERE type = 'trigger'"
-                               " AND tbl_name = 'usage'") == [("usage_no_rekey",)]
-            fixed = copy.with_suffix(".db")
-            storage.restore_database(copy, fixed)
-            use_database(monkeypatch, fixed)
-            budget_store.get_tracker()
-            assert drift(fixed) == []
-            assert dict(query(fixed, "SELECT name, sql FROM sqlite_master WHERE type ="
-                                     " 'trigger' AND tbl_name = 'usage'")
-                        ) == storage._USAGE_TRIGGERS
+        copy = tmp_path / f"{damaged.stem}-fixed.bak"
+        shutil.copyfile(damaged, copy)
+        for output in ("Repaired:", "Usage totals are exact."):
+            result = subprocess.run(
+                [sys.executable, *(str(copy) if word == "COPY" else word for word in command)],
+                cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0 and output in result.stdout, result.stderr
+        copy.with_name(copy.name + ".lock").unlink()
+        fixed = copy.with_suffix(".db")
+        storage.restore_database(copy, fixed)
+        assert drift(fixed) == []
+        assert dict(query(fixed, "SELECT name, sql FROM sqlite_master WHERE type ="
+                                 " 'trigger' AND tbl_name = 'usage'")
+                    ) == storage._USAGE_TRIGGERS
+        assert query(fixed, "SELECT * FROM usage") == query(damaged, "SELECT * FROM usage")
 
 
 def test_a_first_v6_backup_restores_and_the_next_start_adds_the_guard(tmp_path, monkeypatch):
