@@ -20,8 +20,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 ### Changed
 
 - The tests and the child processes they start no longer read the project `.env`: they
-  read a marker file through `ENV_FILE_PATH`, and a test fails if the project file is
-  read or a Python child is started without that redirect (#65).
+  read a marker file through `ENV_FILE_PATH`, and a test fails if Python code in the
+  test process opens the project file by its path, or a Python child is started
+  without that redirect (#65, #93).
 - Schema version 6: the ledger keeps its usage totals (by session, by client and day,
   and for the whole ledger by day) in a `usage_totals` table that triggers on `usage`
   update in the same transaction, so a reservation, a commit and a status read no
@@ -44,6 +45,10 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   threads writing without pause for 60 s × 3 runs, local ext4), reservations are no
   longer refused and no commit is lost; the time a reservation or commit holds the
   write lock no longer grows with the ledger (#59).
+- The MCP library no longer opens a `.env` in the directory the server starts in. No
+  `FASTMCP_*` line there had any effect, but a malformed one stopped the start, as did
+  a file that was not UTF-8 or could not be read, and a named pipe called `.env` made
+  the start hang. AgentGuard's own settings are read as before (#93).
 
 ### Rollback compatibility
 
