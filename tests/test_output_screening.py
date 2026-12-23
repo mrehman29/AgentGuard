@@ -873,6 +873,51 @@ def test_a_cut_stream_never_decodes_to_fewer_bytes():
         assert len(text.encode()) >= MAX_OUTPUT_CHARS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["regex", "full"])
+async def test_a_long_reply_is_returned_whole(monkeypatch, mode):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", mode)
+    text = "word " * 20_000
+
+    async def fake_caller(_prompt: str, _settings: Any):
+        return TokenUsage(prompt_tokens=10, candidates_tokens=5), text, None
+
+    replies = [_verdict_reply(Decision.ALLOW, OwaspTag.SAFE) for _ in range(2)]
+    provider = _FakeProvider(list(replies))
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider)
+    monkeypatch.setattr(agent_loop, "model_caller", fake_caller)
+    events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-long")]
+    assert [ev.text for ev in events if ev.type == "agent_reply"] == [text]
+
+
+@pytest.mark.asyncio
+async def test_a_long_reply_is_still_screened(monkeypatch):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", "regex")
+
+    async def fake_caller(_prompt: str, _settings: Any):
+        return TokenUsage(prompt_tokens=10), "word " * 20_000 + "<script>alert(1)</script>", None
+
+    provider = _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)])
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider)
+    monkeypatch.setattr(agent_loop, "model_caller", fake_caller)
+    events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-long-block")]
+    assert not [ev for ev in events if ev.type == "agent_reply"]
+
+
+def test_reply_screen_limit_bounds_only_the_growth():
+    floor = guard_core.MAX_OUTPUT_SCREENED_CHARS
+    assert guard_core.reply_screen_limit("short") == floor
+    long = "x" * (4 * floor)
+    assert guard_core.fast_output_rule_check(long) is not None  # sandbox output: unchanged
+    limit = guard_core.reply_screen_limit(long)
+    assert guard_core.fast_output_rule_check(long, max_chars=limit) is None
+    # One character that normalises to 18.
+    grown = "\ufdfa" * floor
+    limit = guard_core.reply_screen_limit(grown)
+    hit = guard_core.fast_output_rule_check(grown, max_chars=limit)
+    assert hit is not None and "too long" in hit.reason
+
+
 def test_output_rules_are_linear_on_a_long_reply():
     import time
 
