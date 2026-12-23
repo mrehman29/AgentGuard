@@ -150,7 +150,9 @@ _guarding = True
 
 
 # 2c: os.spawn* forks and then calls os.exec* in the child, where the refusal shows only
-# as exit status 127.
+# as exit status 127. The event does not tell os.posix_spawnp, which searches this
+# process's PATH, from os.posix_spawn, so a program is looked up in both PATHs. os.execve
+# also takes a file descriptor, which has no name to go by: it always needs the redirect.
 def _check_direct_start(event, arguments):
     if not _guarding or event not in ("os.exec", "os.posix_spawn", "os.system"):
         return
@@ -159,7 +161,9 @@ def _check_direct_start(event, arguments):
         return
     program, command, env = arguments
     effective = _environment(env)
-    if _is_guarded(os.fsdecode(program), effective, "."):
+    if isinstance(program, int) or any(
+        _is_guarded(os.fsdecode(program), search, ".") for search in (effective, dict(os.environ))
+    ):
         _check_redirect(effective, command)
 
 

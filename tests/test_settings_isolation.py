@@ -10,6 +10,7 @@ import asyncio
 import multiprocessing
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -246,8 +247,9 @@ def test_other_children_with_a_scrubbed_environment_are_allowed():
 
 def test_a_shell_child_without_the_redirect_fails_the_test(tmp_path):
     scrubbed = {"PATH": os.environ["PATH"]}
-    started = tmp_path / "started"
-    script = f": >{started}"
+    (tmp_path / "with space").mkdir()
+    started = tmp_path / "with space" / "started"
+    script = f": >{shlex.quote(str(started))}"
     link = tmp_path / "tool"
     link.symlink_to("/bin/sh")
     refused = [scrubbed, *(dict(scrubbed, ENV_FILE_PATH=x) for x in blank_or_project_redirects(tmp_path))]
@@ -296,6 +298,36 @@ def test_a_direct_start_without_the_redirect_is_refused(start, monkeypatch, tmp_
         with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
             os.system(f": >{started}")
     assert not started.exists()
+
+
+def test_a_program_in_this_process_path_needs_the_redirect(monkeypatch, tmp_path):
+    """os.posix_spawnp searches the parent's PATH, whatever PATH the child is given."""
+    (tmp_path / "tool").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    started = tmp_path / "started"
+    command = [sys.executable, "-c", f"open({str(started)!r}, 'w').close()"]
+    child = {"PATH": "/usr/bin:/bin"}
+    with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+        os.waitpid(os.posix_spawnp("tool", command, child), 0)
+    assert not started.exists()
+    child[ENV_FILE_VARIABLE] = str(MARKER_ENV_FILE)
+    _, status = os.waitpid(os.posix_spawnp("tool", command, child), 0)
+    assert status == 0 and started.exists()
+
+
+def test_a_program_given_as_a_descriptor_needs_the_redirect(tmp_path):
+    started = tmp_path / "started"
+    command = [sys.executable, "-c", f"open({str(started)!r}, 'w').close()"]
+    program = os.open(sys.executable, os.O_RDONLY)
+    try:
+        # os.execve(program, ...) in a forked child, where any error is status 127.
+        assert os.spawnve(os.P_WAIT, program, command, {}) == 127
+        assert not started.exists()
+        allowed = {ENV_FILE_VARIABLE: str(MARKER_ENV_FILE)}
+        assert os.spawnve(os.P_WAIT, program, command, allowed) == 0
+        assert started.exists()
+    finally:
+        os.close(program)
 
 
 def spawned(monkeypatch, code: str) -> multiprocessing.process.BaseProcess:
