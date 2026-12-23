@@ -131,6 +131,18 @@ _CREDENTIAL_KEY = (
 _QUOTED_VALUE = r"(?:[^\s\"'\\]|\\[^\s\"']){12,}+"
 CREDENTIAL_TAG = "[REDACTED:credential]"
 
+
+def _replace_credential(match: re.Match[str]) -> str:
+    """The key, then the placeholder. After a quoted key, a value without quotes (a JSON
+    number) gets the key's quotes, so JSON and a Python literal stay valid.
+    """
+    key, quote = match.group(1, 2)
+    opening = match.group(3) or match.group(4)
+    if quote and not opening:
+        return f"{key}{quote}{CREDENTIAL_TAG}{quote}"
+    return f"{key}{opening}{CREDENTIAL_TAG}"
+
+
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "pem_private_key",
@@ -210,13 +222,13 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "credential",
         re.compile(
-            _CREDENTIAL_KEY + _KEY_CLOSE + r"\s*[:=]\s*)"
+            _CREDENTIAL_KEY + "(" + _KEY_CLOSE + r")\s*[:=]\s*)"
             # A quoted value, up to its closing quote (kept, so JSON stays valid).
             + r"(?:(\\?[\"'])(?!\[REDACTED:)" + _QUOTED_VALUE + r"(?=\\?(?:[\"']|\Z))"
             # Any other value: a run of the token alphabet, and what is attached to it.
             + r"|(" + _VALUE_OPEN + r")[A-Za-z0-9_./+=-]{12,}+[^\s\"'\\,;&<>(){}\[\]]*+)"
         ),
-        lambda m: f"{m.group(1)}{m.group(2) or m.group(3) or ''}{CREDENTIAL_TAG}",
+        _replace_credential,
     ),
 )
 _DICT_CREDENTIAL_KEY = re.compile(_CREDENTIAL_KEY + r")\Z")
@@ -315,7 +327,9 @@ def _unfinished_start(text: str, run: int) -> int:
     """Where the first secret starts that the end of the text may cut, in its last run.
 
     A start before the run (a key, then whitespace) is deliberately not considered: the
-    value is then longer than _UNFINISHED_RUN, and the patterns treat it as if uncut.
+    value is then longer than _UNFINISHED_RUN, enough for the patterns. If the value
+    itself holds a start, it is cut there: when that is within its first 12 characters,
+    those before it are too few for the credential pattern, and stay.
     """
     starts = [len(text)]
     for start, stop in (

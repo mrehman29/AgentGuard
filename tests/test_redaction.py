@@ -1,5 +1,6 @@
 """Tests for core.redaction, audit redaction, and log filtering (Issue #36 AC2)."""
 
+import ast
 import hashlib
 import io
 import json
@@ -698,6 +699,7 @@ def test_credential_value_is_removed_to_its_end():
         '"password": null, "token": 123',
         "tokenizer: abcdefghijklmnop",
         "mypassword=abcdefghijklmnop",
+        "password=p@ssw0rd!long1234",  # a documented limit: a symbol comes too early
         '"token": "[REDACTED:openai_key]"',
         "OPENAI_API_KEY=[REDACTED:openai_key]",
         '"Authorization": "Bearer [REDACTED:auth_header]"',
@@ -714,16 +716,34 @@ def test_redacted_json_stays_valid(options):
         "db": {"DB_PASSWORD": _OPAQUE, "list": [{"clientSecret": "a\\b" + _OPAQUE}]},
         "Authorization": f"Bearer {_OPAQUE}", "plain": 'say "hi"', "token": 7,
     }
-    text = json.dumps(doc, **options)
+    # Numbers of 12 or more characters: whole, negative, and with an exponent.
+    numbers = {"next_page_token": 1234567890123456, "api_key": -123456789012,
+               "secret": 1.234567890123e300}
+    text = json.dumps(doc | numbers, **options)
     expected = {
         "db": {"DB_PASSWORD": "[REDACTED:credential]",
                "list": [{"clientSecret": "[REDACTED:credential]"}]},
         "Authorization": "Bearer [REDACTED:auth_header]", "plain": 'say "hi"', "token": 7,
     }
-    assert json.loads(redact_secrets(text).text) == expected
-    # The same document, as a dict and inside a JSON string.
+    in_text = expected | dict.fromkeys(numbers, "[REDACTED:credential]")
+    redacted = redact_secrets(text)
+    assert json.loads(redacted.text) == in_text
+    assert redact_secrets(redacted.text).count == 0
+    # The same document: inside a JSON string, as a Python literal, and as a dict.
+    nested = redact_secrets(json.dumps({"body": text})).text
+    assert _OPAQUE not in nested and json.loads(json.loads(nested)["body"]) == in_text
+    assert ast.literal_eval(redact_secrets(repr(doc | numbers)).text) == in_text
     assert redact_value(doc) == expected
-    assert _OPAQUE not in redact_secrets(json.dumps({"body": text})).text
+
+
+@pytest.mark.parametrize(
+    ("before", "quote"),
+    [('"token": ', '"'), ("{'token':", "'"), ('\\"token\\": ', '\\"'), ("token: ", ""), ("token=", "")],
+)
+def test_a_value_without_quotes_gets_those_of_its_key(before, quote):
+    redacted = redact_secrets(f"{before}123456789012, x").text
+    assert redacted == f"{before}{quote}[REDACTED:credential]{quote}, x"
+    assert redact_secrets(redacted).text == redacted
 
 
 def test_redact_value_uses_the_key_of_a_value():
