@@ -811,6 +811,68 @@ async def test_quoted_placeholder_in_sandbox_output_and_reply_is_not_blocked(mon
     assert [ev.text for ev in replies] == ['Set OPENAI_API_KEY="[REDACTED:openai_key]"']
 
 
+def _screened_run(monkeypatch, tmp_path, stdout: str, stderr: str = ""):
+    """The pipeline's result for a sandbox that cut its output, and the ledger's text."""
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    monkeypatch.setattr(
+        guard_core, "get_provider",
+        lambda _m: _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)]),
+    )
+    monkeypatch.setattr(
+        pipeline, "get_sandbox_provider",
+        lambda _p=None: _FakeSandbox(stdout=stdout, stderr=stderr, truncated=True),
+    )
+    return pipeline.execute_guarded("run", "execute_python", {"code": "print(1)"}, "sess-cut")
+
+
+def _cut_stream(secret: str, kept: int) -> str:
+    """A full stream whose last ``kept`` characters are the start of ``secret``."""
+    return ("word " * MAX_OUTPUT_CHARS)[: MAX_OUTPUT_CHARS - kept - 1] + "\n" + secret[:kept]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("mode", ["off", "regex"])
+async def test_a_secret_cut_by_the_provider_is_not_returned(monkeypatch, tmp_path, stream, mode):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", mode)
+    cut = _cut_stream("AIza" + "C" * 35, 30)
+    res = await _screened_run(monkeypatch, tmp_path, **{"stdout": "ok", stream: cut})
+    assert res.sandbox is not None and res.sandbox.truncated is True
+    kept = getattr(res.sandbox, stream)
+    assert "AIza" not in kept and kept == cut[:-30]
+    if stream == "stderr":
+        assert res.sandbox.stdout == "ok"  # shorter than the limit: it was not cut
+
+
+@pytest.mark.asyncio
+async def test_a_private_key_cut_by_the_provider_is_not_stored(monkeypatch, tmp_path):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", "full")
+    key = "-----BEGIN PRIVATE " + "KEY-----\n" + ("Kx7" * 20 + "\n") * 40
+    res = await _screened_run(monkeypatch, tmp_path, _cut_stream(key, 1500))
+    assert res.sandbox is not None and "Kx7" not in res.sandbox.stdout
+    page = await budget_store.get_tracker().aaudit_page(
+        AuditQuery(), limit=50, include_input=True
+    )
+    stored = [row.get("input_text") or "" for row in page.rows]
+    assert any("word word" in text for text in stored)  # the output is stored
+    assert not any("Kx7" in text for text in stored)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_stream_is_unchanged_without_redaction(monkeypatch, tmp_path):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "0")
+    cut = _cut_stream("AIza" + "C" * 35, 30)
+    res = await _screened_run(monkeypatch, tmp_path, cut)
+    assert res.sandbox is not None and res.sandbox.stdout == cut
+
+
+def test_a_cut_stream_never_decodes_to_fewer_bytes():
+    whole = "é€😀".encode() * (MAX_OUTPUT_CHARS // 9 + 1)
+    for data in (whole, b"\xff" + whole, b"\xf0\x9f" * MAX_OUTPUT_CHARS, bytes(range(256)) * 64):
+        text = data[:MAX_OUTPUT_CHARS].decode("utf-8", errors="replace")
+        assert len(text.encode()) >= MAX_OUTPUT_CHARS
+
+
 def test_output_rules_are_linear_on_a_long_reply():
     import time
 

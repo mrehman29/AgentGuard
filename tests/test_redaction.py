@@ -12,6 +12,7 @@ from core import audit
 from core.config import ConfigError, get_settings, get_settings_without_secrets
 from core.redaction import (
     SecretRedactingFilter,
+    drop_unfinished_secret,
     install_log_redaction,
     redact_secrets,
     redact_value,
@@ -743,3 +744,66 @@ def test_audit_redacts_a_credential_named_by_its_key(monkeypatch):
     raw = _stored("login", raw=json.dumps(args))
     for text in (tr.input_text, raw.input_text):
         assert text is not None and _OPAQUE not in text and "[REDACTED:credential]" in text
+
+
+def _cut_samples() -> list[tuple[str, str]]:
+    """(text, the secret bytes in it)."""
+    long_password = "p@ss!" + "k#9$" * 200
+    named = [(s, s) for _, s in _synthetic_secrets() if s.startswith(("ag", "sk-", "AIza", "AKIA", "xoxb"))]
+    return [
+        *named,
+        ("ghp_" + "d" * 36, "d" * 36),
+        ("eyJ" + "a" * 900 + ".eyJ" + "b" * 90 + "." + "c" * 43, "a" * 900),
+        ("postgres://admin:supersecret123@db.example/x", "supersecret123"),
+        ("Authorization: Bearer " + _OPAQUE, _OPAQUE),
+        (f'"db_password": "{_OPAQUE}"', _OPAQUE),
+        (f'{{"password":"{long_password}"}}', long_password),
+        # The key is before the last run, and the value is longer than a short run.
+        (f'"password": "{long_password}"', long_password),
+        ("DB_PASSWORD = " + _OPAQUE * 12, _OPAQUE * 12),
+        ("-----BEGIN PRIVATE " + "KEY-----\n" + ("Kx7" * 20 + "\n") * 9 + "-----END PRIVATE KEY-----",
+         "Kx7" * 20),
+    ]
+
+
+@pytest.mark.parametrize("before", ["words before ", '{"n":"' + "y" * 400 + '","b":', "",
+     '{"url":"https://a.example:80/x","token":"' + "y" * 400 + '","max_tokens":1,"b":'])
+def test_no_cut_leaves_a_fragment_of_a_secret(before):
+    for sample, secret in _cut_samples():
+        text = before + sample
+        at = text.index(secret)
+        for end in range(at + 6, len(text) + 1):
+            kept = redact_secrets(drop_unfinished_secret(text[:end])).text
+            assert secret[:6] not in kept, (sample[:20], end)
+
+
+def test_a_cut_keeps_ordinary_output_in_one_long_run():
+    """Minified JSON: only the element at the cut may go, whatever its other text holds."""
+    row = {"url": "https://a.example/x", "max_tokens": 100, "id": "task-1", "risk_level": 2,
+           "at": "http://localhost:8080/tags_a/shelf_b", "disk-name": "tokenizer", "pwd": "/srv"}
+    text = json.dumps([row] * 20, separators=(",", ":"))
+    assert " " not in text
+    start = text.index(',"', len(text) // 2)
+    for end in range(start, start + 400):
+        last = max(text.rfind(',"', 0, end), text.rfind("{", 0, end))
+        kept = drop_unfinished_secret(text[:end])
+        assert text.startswith(kept) and len(kept) >= last, end
+
+
+def test_a_cut_keeps_text_that_holds_no_secret():
+    assert drop_unfinished_secret("a" * 16384) == "a" * 16384
+    assert drop_unfinished_secret("one two thr") == "one two "
+    pem = "-----BEGIN PRIVATE " + "KEY-----\nMIIB\n-----END PRIVATE KEY-----"
+    assert redact_secrets(drop_unfinished_secret(pem + "\nmore te")).text == (
+        "[REDACTED:pem_private_key]\nmore "
+    )
+
+
+@pytest.mark.parametrize("name", sorted(_adversarial_inputs()))
+def test_dropping_an_unfinished_secret_is_linear(name):
+    import time
+
+    text = _adversarial_inputs()[name]
+    start = time.perf_counter()
+    drop_unfinished_secret(text)
+    assert time.perf_counter() - start < 2.0, name

@@ -1,5 +1,6 @@
 """Secret redaction for outputs, audit records, and logs (zero-I/O)."""
 
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import logging
@@ -275,6 +276,70 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(redact_value(item) for item in value)
     return value
+
+
+# Where a secret can start whose end the text may lack. Each start counts only if
+# nothing after it has ended the value. A pattern added to _PATTERNS also needs its
+# start and the characters that end its value here, and a sample in the cut tests.
+_TOKEN_START = re.compile(
+    r"\b(?:ags?_|sk-|AIza|AKIA|ASIA|gh[pousr]_|github_pat_|xox[baprs]-|[rs]k_(?:live|test)_|hf_)"
+)
+_TOKEN_STOP = re.compile(r"[^A-Za-z0-9_-]")
+_JWT_START = re.compile(r"\beyJ")
+_JWT_STOP = re.compile(r"[^A-Za-z0-9_.-]")
+# Only with a user part: most URLs hold no password. A final "@" does not end one,
+# because the pattern needs a host after it.
+_URL_START = re.compile(_URL_SCHEMES + r"[^:\s/@]*+(?::|\Z)")
+_URL_STOP = re.compile(r"[\s\"']|@(?!\Z)")
+_CREDENTIAL_START = re.compile(_CREDENTIAL_KEY + _KEY_CLOSE + r"\s*+[:=]\s*+)(\\?[\"'])?")
+_QUOTED_STOP = re.compile(r"[\s\"']")
+_UNQUOTED_STOP = re.compile(r"[\s\"'\\,;&<>(){}\[\]]")
+_UNFINISHED_RUN = 256
+
+
+def drop_unfinished_private_key(text: str) -> str:
+    """The text without a private key that starts in it but does not end there."""
+    last = deque(PEM_PRIVATE_KEY_BEGIN.finditer(text), maxlen=1)
+    if last and PEM_PRIVATE_KEY.match(text, last[0].start()) is None:
+        return text[: last[0].start()]
+    return text
+
+
+def _tail(stop: re.Pattern[str], text: str, start: int) -> int:
+    """Where the text after the last ``stop`` begins, looking from ``start`` on."""
+    last = deque(stop.finditer(text, start), maxlen=1)
+    return last[0].end() if last else start
+
+
+def _unfinished_start(text: str, run: int) -> int:
+    """Where the first secret starts that the end of the text may cut, in its last run.
+
+    A start before the run (a key, then whitespace) is deliberately not considered: the
+    value is then longer than _UNFINISHED_RUN, and the patterns treat it as if uncut.
+    """
+    starts = [len(text)]
+    for start, stop in (
+        (_TOKEN_START, _TOKEN_STOP), (_JWT_START, _JWT_STOP), (_URL_START, _URL_STOP)
+    ):
+        if (match := start.search(text, _tail(stop, text, run))) is not None:
+            starts.append(match.start())
+    quoted, unquoted = _tail(_QUOTED_STOP, text, run), _tail(_UNQUOTED_STOP, text, run)
+    for match in _CREDENTIAL_START.finditer(text, run):
+        if match.end() >= (quoted if match.group(2) else unquoted):
+            starts.append(match.start())
+            break
+    return min(starts)
+
+
+def drop_unfinished_secret(text: str) -> str:
+    """The start of a longer text, without a secret that the cut may have left
+    unfinished: the patterns may not recognise a fragment.
+    """
+    run = max(text.rfind(char) for char in " \t\r\n") + 1
+    if len(text) - run > _UNFINISHED_RUN:
+        run = _unfinished_start(text, run)
+    # Last: the cut above can take the END line of a complete key.
+    return drop_unfinished_private_key(text[:run])
 
 
 class SecretRedactingFilter(logging.Filter):

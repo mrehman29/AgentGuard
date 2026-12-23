@@ -3019,3 +3019,42 @@ def test_image_worker_shared_memory_is_bounded_only_by_the_instance():
         assert (result["stdout"], result["exit_code"]) == ("past 64 MiB\n", 137), result["stderr"]
         assert post(url, "print(1)")["stdout"] == "1\n"
         assert running(name)
+
+
+CUT_SECRET = """
+import sys
+pad = 'word ' * 3300
+sys.stdout.write(pad[:{size} - 31] + '\\n' + 'AIza' + 'C' * 35 + ' tail')
+"""
+
+
+async def _guarded_run(monkeypatch, tmp_path, provider):
+    from core import budget_store, guard_core, pipeline
+
+    async def allow(*_args, **_kwargs):
+        return schemas.GuardEvaluation(
+            decision="ALLOW", risk_score=0, owasp_tag=schemas.OwaspTag.SAFE, reason="ok",
+            stage="OWASP_LLM", latency_ms=0,
+        )
+
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "guard.db"))
+    monkeypatch.setattr(budget_store, "_tracker", None)
+    monkeypatch.setattr(guard_core, "evaluate_action", allow)
+    code = CUT_SECRET.format(size=schemas.MAX_OUTPUT_CHARS)
+    result = await pipeline.execute_guarded(
+        "run", "execute_python", {"code": code}, "sess-cut", provider=provider
+    )
+    assert result.sandbox is not None
+    assert result.sandbox.exit_code == 0 and result.sandbox.truncated is True
+    assert result.sandbox.stdout.endswith("\n") and "AIza" not in result.sandbox.stdout
+    assert len(result.sandbox.stdout) == schemas.MAX_OUTPUT_CHARS - 30
+
+
+@needs_docker
+async def test_docker_cut_secret_is_not_returned(containers, monkeypatch, tmp_path):
+    await _guarded_run(monkeypatch, tmp_path, "docker")
+
+
+async def test_cloudrun_cut_secret_is_not_returned(worker_url, auth, monkeypatch, tmp_path):
+    monkeypatch.setenv("CLOUDRUN_SANDBOX_URL", worker_url)
+    await _guarded_run(monkeypatch, tmp_path, "cloudrun")
