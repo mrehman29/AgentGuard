@@ -600,9 +600,12 @@ def test_the_documented_way_to_resolve_the_key_database_path(tmp_path):
 
 def test_the_documented_scheduled_jobs_run_in_the_project():
     jobs = [x for x in GUIDE.read_text().splitlines() if " * * " in x and "core.storage" in x]
-    assert len(jobs) == 3
-    for job in jobs:
+    assert len(jobs) == 4
+    for job in jobs[:3]:
         assert " cd /path/to/project && .venv/bin/python -m core.storage " in job
+    # The check of the totals prints only what is wrong, and never repairs (#92).
+    assert " cd /path/to/project && { out=$(.venv/bin/python -m core.storage check-totals " in jobs[3]
+    assert "--repair" not in jobs[3]
 
 
 # --- settings and startup (A1, A4) ---

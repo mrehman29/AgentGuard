@@ -1477,9 +1477,10 @@ def test_retention_keeps_estimated_apart_and_leaves_written_off_rows(tracker, da
     assert tracker.write_off_estimated(apply=True).records == 2
     estimate_row(tracker, "s")
     age(database)
-    after = caps(tracker)
+    # check compares with these from here on.
+    before, grouped = caps(tracker), query(database, GROUPED)
     tracker.apply_retention(5)
-    assert caps(tracker) == after
+    assert caps(tracker) == before
     assert query(database, "SELECT COUNT(*) FROM usage WHERE summary = 1 AND session_id = 's'"
                            " AND estimated = 1") == [(2,)]
 
