@@ -153,6 +153,9 @@ _guarding = True
 # as exit status 127. The event does not tell os.posix_spawnp, which searches this
 # process's PATH, from os.posix_spawn, so a program is looked up in both PATHs. os.execve
 # also takes a file descriptor, which has no name to go by: it always needs the redirect.
+# Known limit: os.posix_spawn and os.execv take a bare name from the working directory,
+# not from PATH. One can so be refused without the redirect because a PATH entry of that
+# name is Python or a recognized shell, although the file it would run is another program.
 def _check_direct_start(event, arguments):
     if not _guarding or event not in ("os.exec", "os.posix_spawn", "os.system"):
         return

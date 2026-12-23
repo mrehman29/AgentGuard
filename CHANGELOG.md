@@ -21,8 +21,10 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 
 - The tests and the child processes they start no longer read the project `.env`: they
   read a marker file through `ENV_FILE_PATH`, and a test fails if Python code in the
-  test process opens the project file by its path, or a child that is Python or a
-  shell is started without that redirect (#65, #93, #90).
+  test process opens the project file by its path, or if a test directly starts
+  Python or a recognized shell (`sh`, `bash`, `dash`, `ksh` or `zsh`) without that
+  redirect. Other shells, and programs that a child starts itself, are not checked
+  (#65, #93, #90).
 - Errors about the settings file say "the settings file" instead of `.env`, which was
   wrong when `ENV_FILE_PATH` named another one. The documentation says which checks that
   file gets, when, and that its directory must be trusted (#90).
