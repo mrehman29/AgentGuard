@@ -38,6 +38,10 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - `scripts/measure_ledger_scale.py` measures the ledger at scale, and
   `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
   outside every budget period and measured an empty ledger (#59).
+- The sandbox worker does not start if its own user owns a purged directory, or if it
+  keeps another user's entry in one that its user can write to without the sticky bit.
+  Paths in its messages are quoted and escaped, so a file name cannot forge a log
+  line. The deployment checklist explains the startup refusals (#68).
 
 ### Fixed
 

@@ -148,7 +148,7 @@ After each run, once every process of the code is dead:
 
 - the run's directory is removed. In the image, also at startup, every entry of `/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm` and `/dev/mqueue` that the worker's user owns is removed, with everything in it;
 - in the image, also at startup, other users' entries there are kept and checked, at any depth that can be reached. The worker **does not start**, or stops, if one of them is a directory or file its user can write to, belongs to its user (inside another user's directory), or is a directory it can enter but not list. Symbolic links are not followed;
-- in the image, the entries kept in those directories at startup are recorded by name and file. The worker stops if a later run leaves one that was not there, or a different file under a recorded name, even a read-only one: a hard link the code makes to another user's file looks just like that. At startup the worker **does not start** if a kept entry other than a directory has more than one name, which is how such a link from an earlier worker process on the same filesystem would show;
+- in the image, the entries kept in those directories at startup are recorded by name and file. The worker stops if a later run leaves one that was not there, or a different file under a recorded name, even a read-only one: a hard link the code makes to another user's file looks just like that. At startup the worker **does not start** if a kept entry other than a directory has more than one name, which is how such a link from an earlier worker process on the same filesystem would show. It also **does not start** if its user owns one of the five directories, even an empty or sticky one: the owner can rename or remove what it keeps, and set its mode and times, which a later request could read. Nor does it start if it keeps an entry in one that its user can write to without the sticky bit; such a directory of another user is accepted while it keeps nothing;
 - every thread of the worker is compared with the limits, nice value, I/O priority, CPU affinity and scheduling recorded at startup.
 
 The purge covers these five directories only. A failed removal or check (image), any difference, or any error while ending the code's processes or comparing the state stops the worker. A legitimate outside change, for example of CPU affinity, also restarts it. Code can force a restart by making cleanup exceed its deadline; that costs its own request.
@@ -158,7 +158,7 @@ The purge covers these five directories only. A failed removal or check (image),
 | Limit | Value |
 |---|---|
 | Data (`RLIMIT_DATA`) | 512 MB |
-| Stack, of each thread too (`RLIMIT_STACK`) | 8 MB |
+| Stack (`RLIMIT_STACK`) | 8 MB: the main thread's limit, and the default stack size of new threads unless the code sets another with `threading.stack_size()`. Thread stacks count as data, so `RLIMIT_DATA` (512 MB) still bounds them together |
 | File size | 32 MB |
 | Open files | 1024 |
 | Processes | 128 |
@@ -173,7 +173,8 @@ A hard limit that is already lower is kept. They are per process and do **not** 
 - **Signals:** the code has the worker's user id and the filter does not block signals. With the worker as process 1 in local Docker, `SIGTERM` or `SIGINT` from the code let that request answer, then the container **exited with status 0** and the next request failed to connect. A restart policy that acts only on failures leaves such a worker down. `SIGSTOP`, `SIGKILL`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` and `SIGQUIT` had no effect there. Where the worker is not process 1 (a developer machine, or a platform that adds an init process), `SIGKILL` or `SIGSTOP` may work, and a stopped worker hangs instead of restarting; not probed.
 - Other ways for a process to alter another of the same user may exist. The tests cover the known calls, and the state check only the attributes it records.
 - `AF_UNIX` stays available: a platform socket would be reachable, whether on disk or in the abstract namespace (no file; listed in `/proc/net/unix` with a name starting with `@`).
-- Entries present at startup are trusted. A link the code made before an earlier worker process ended is accepted if its target has since lost its other names. In a purged directory without the sticky bit that the worker can write to (none in the local image), code could remove a recorded entry, which a later request could notice.
+- Entries present at startup are trusted. A link the code made before an earlier worker process ended is accepted if its target has since lost its other names. The checks of the five directories' owner and sticky bit are made at startup only: they rely on nobody but root changing the mode or owner later.
+- A purged directory's modification time advances when code adds an entry and when the purge removes it. A later request can read it, which gives a few bits about when an earlier one ran.
 - A place the code can write to **outside** the five purged directories would carry files to the next request. The local image has none; the platform is unverified.
 - The kernel is shared (under `runc`, rootless or not).
 
@@ -181,7 +182,12 @@ A hard limit that is already lower is kept. They are per process and do **not** 
 
 For the owner, at deployment (#14). All unverified.
 
-- [ ] The worker starts: the platform accepts the filter, the self-test passes and the purge accepts the platform's files. If it does not start (for example `... survives the purge and the worker's user can change it`), do not work around it; that needs a new decision. Note any `int 0x80` warning in the log.
+- [ ] The worker starts: the platform accepts the filter, the self-test passes and the purge accepts the platform's files. If it does not start (for example `... survives the purge and the worker's user can change it`), do not work around it; that needs a new decision. Note any `int 0x80` warning in the log. Names in these messages are quoted and escaped as in Python (`\n`, `\x1b`, `\udcff` for a byte that is not UTF-8).
+- [ ] No refusal with `... survives the purge and the worker's user can rename or remove it` or `... belongs to the worker's user, who can change it`. The first means that one of the five directories holds a file at startup and lacks the sticky bit; the second, that user 65534 owns one of them. Make root its owner with mode `1777`. One that is not sticky may also start empty; one that user 65534 owns may not.
+- [ ] No refusal with `... has more than one name: it may be a link left by code`. The named file, which another user owns, has a second hard link, and the worker cannot tell a link made by code from one made by the platform.
+  - **Once, then the next instance starts:** code may have made the link before an earlier worker process ended. Keep the log, and check `/proc/sys/fs/protected_hardlinks`: with `0`, code can make such links.
+  - **At every restart of the same container:** expected. The worker may not remove another user's file, so restarting cannot clear it. Replace the container: in local Docker, `docker rm` it and `docker run` a new one instead of `docker restart` or a restart policy. On Cloud Run, deploy a new revision to get new instances (unverified). Do not keep the five directories on a volume.
+  - **On new instances that have run no code:** the image or the platform made the link. As root in a container of that image, `find / -xdev -samefile <the named file>` lists its other names. If the image has it, replace the link with a copy or remove it, and rebuild. If the platform adds it, do not work around it: that needs a new decision.
 - [ ] No `AGENTGUARD_WORKER_ALLOW_*` variable on the service, and `AGENTGUARD_WORKER_IMAGE` not overridden.
 - [ ] Is the worker process 1 in the instance? If not, see the signal risk above.
 - [ ] After code sends the worker `SIGTERM` (`os.kill(os.getppid(), 15)`), which ends it with status 0, the service serves the next request from a new instance.
