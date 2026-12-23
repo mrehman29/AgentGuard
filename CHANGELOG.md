@@ -38,6 +38,12 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - `scripts/measure_ledger_scale.py` measures the ledger at scale, and
   `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
   outside every budget period and measured an empty ledger (#59).
+- Secret redaction covers quoted keys (`"password": "..."`), prefixed and camelCase
+  keys (`DB_PASSWORD`, `dbPassword`), quoted `Authorization` keys, and values named by
+  their key in `tool_args` and stored audit input. Output such as
+  `AWS_SECRET_ACCESS_KEY=...` that was withheld is now returned with the whole value
+  redacted (#87).
+- A long agent reply is no longer withheld for its size (#87).
 
 ### Fixed
 
@@ -49,6 +55,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   `FASTMCP_*` line there had any effect, but a malformed one stopped the start, as did
   a file that was not UTF-8 or could not be read, and a named pipe called `.env` made
   the start hang. AgentGuard's own settings are read as before (#93).
+- A secret cut in two by the 16 KB output limit is no longer returned, or kept in the
+  ledger with `AUDIT_STORE_INPUT=1` (#87).
+- An output rule no longer takes quadratic time on long runs of spaces (#87).
 
 ### Rollback compatibility
 
