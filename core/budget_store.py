@@ -1164,7 +1164,14 @@ class SessionBudgetTracker:
         that are one transaction. Spend settled after the first one stays counted.
         Raises PartialReset if it fails with some rows cleared.
         """
-        rows = high = last_alert = 0
+        where, values = alerts
+        # Told apart by their times, not by rowid: SQLite uses that of a deleted row again.
+        markers = (
+            "SELECT scope, target, window, period_key, threshold_pct, triggered_at"
+            f" FROM budget_alerts WHERE {where}"
+        )
+        before: set[tuple] = set()
+        rows = high = 0
         first = True
         raised: dict[str, list[tuple[BudgetStatus, BudgetAlert]]] = {}
         try:
@@ -1172,9 +1179,7 @@ class SessionBudgetTracker:
                 with self._transaction() as db:
                     if first:
                         high = storage.newest_usage_id(db)
-                        (last_alert,) = db.execute(
-                            "SELECT COALESCE(MAX(rowid), 0) FROM budget_alerts"
-                        ).fetchone()
+                        before = set(db.execute(markers, values))
                         # Before any row: one settled between two transactions keeps this.
                         db.execute(
                             f"UPDATE reservations SET cleared = 1 WHERE {column} = ?"
@@ -1189,14 +1194,10 @@ class SessionBudgetTracker:
                     ).rowcount
                     if done := cleared < limit:
                         uncap(db)
-                        where, values = alerts
-                        found = db.execute(
-                            "SELECT rowid, scope, target, window, period_key, threshold_pct,"
-                            f" triggered_at FROM budget_alerts WHERE {where}", values,
-                        ).fetchall()
+                        found = set(db.execute(markers, values))
                         db.execute(f"DELETE FROM budget_alerts WHERE {where}", values)
                         if not first:
-                            during = {row[1:6]: row[6] for row in found if row[0] > last_alert}
+                            during = {row[:5]: row[5] for row in found - before}
                             raised = self._raise_kept_alerts(db, column, value, high, during)
                         returned = result(db)
                 if done:

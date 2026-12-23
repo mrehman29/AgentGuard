@@ -168,6 +168,34 @@ def test_an_alert_raised_during_a_reset_is_not_raised_twice(
 
 
 @RESET_SCOPES
+@pytest.mark.parametrize("other", ["another client", "the same scope"])
+def test_a_second_reset_in_a_gap_does_not_double_an_alert(
+    monkeypatch, tracker, scope, old_spend, other
+):
+    """It deletes the newest marker, so the next one gets a rowid used before."""
+    if other == "another client":
+        charge(tracker, "bob:t", 0.00085)
+        with sqlite3.connect(tracker._path) as db:
+            db.execute("DELETE FROM budget_alerts WHERE target LIKE 'alice%'")
+        assert [row[1][:3] for row in alert_rows(tracker)] == ["bob"]
+    seen = len(alert_entries(tracker))
+
+    def reset_and_call():
+        if other == "another client":
+            tracker.reset_client("bob")
+        else:
+            reset(tracker, scope)
+        assert alert_rows(tracker) == []
+        charge(tracker, "alice:s", 0.00085)
+
+    in_the_last_gap(monkeypatch, reset_and_call)
+    reset(tracker, scope)
+    assert len(alert_entries(tracker)) == seen + 1
+    assert [a.scope for _, a in tracker.take_new_alerts("alice:s")] == [scope]
+    assert [row[0] for row in alert_rows(tracker)] == [scope]
+
+
+@RESET_SCOPES
 def test_a_reset_in_batches_rearms_an_alert_no_longer_active(
     monkeypatch, tracker, scope, old_spend
 ):
