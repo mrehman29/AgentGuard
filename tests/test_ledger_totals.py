@@ -1310,6 +1310,17 @@ def test_check_totals_repairs_a_problem(broken):
     assert check_totals(path).stdout == "Usage totals are exact.\n"
 
 
+def test_a_repair_prints_the_problem_before_it_logs_the_repair(broken):
+    path, message = broken
+    result = subprocess.run(
+        [sys.executable, "-m", "core.storage", "check-totals", "--repair", "--db", str(path)],
+        cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+    )
+    steps = [message, "were added up again", "Repaired:"]
+    places = [result.stdout.find(step) for step in steps]
+    assert -1 not in places and places == sorted(places), result.stdout
+
+
 def test_repairing_an_exact_ledger_needs_no_write_lock(figures):
     with write_lock(figures):
         result = check_totals(figures, "--repair")

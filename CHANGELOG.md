@@ -63,6 +63,8 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - `restore` installs exactly the copy that it checked: a backup file replaced between the
   check and the copy used to be installed unchecked. A backup refused for its usage totals
   is now recovered with `check-totals --repair` on a copy (#92).
+- `restore` gives up after 10 s if another program has the backup file locked, instead of
+  waiting for ever (#92).
 
 ### Rollback compatibility
 

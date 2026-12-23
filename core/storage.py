@@ -596,6 +596,10 @@ def _remove_sidecars(db_path: Path) -> None:
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
 
 
+# How long a restore waits for a backup file that another program has locked.
+BACKUP_LOCK_WAIT_SEC = 10.0
+
+
 def _copy_database(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
     source.backup(target)
 
@@ -1911,8 +1915,12 @@ def _staged_backup(backup: Path, target: Path) -> Iterator[sqlite3.Connection]:
         staged = sqlite3.connect(staging, timeout=10.0, isolation_level=None)
         try:
             # rw: a path that has gone is an error, not a new empty file.
-            source = sqlite3.connect(f"{backup.as_uri()}?mode=rw", uri=True, timeout=10.0)
+            source = sqlite3.connect(
+                f"{backup.as_uri()}?mode=rw", uri=True, timeout=BACKUP_LOCK_WAIT_SEC,
+                isolation_level=None,
+            )
             try:
+                _lock_for_reading(source, backup)
                 _copy_database(source, staged)
             finally:
                 source.close()
@@ -1923,6 +1931,19 @@ def _staged_backup(backup: Path, target: Path) -> Iterator[sqlite3.Connection]:
     finally:
         staging.unlink(missing_ok=True)
         _remove_sidecars(staging)
+
+
+def _lock_for_reading(source: sqlite3.Connection, backup: Path) -> None:
+    """Start a read transaction, kept until source is closed: nobody can then lock the
+    file against the copy. SQLite's backup API would wait for such a lock for ever.
+    """
+    try:
+        source.execute("BEGIN")
+        source.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+        raise LedgerInUse(f"Backup file is locked by another program: {backup}: {exc}") from exc
 
 
 def _verify_backup(conn: sqlite3.Connection, backup: Path) -> None:
@@ -2193,6 +2214,7 @@ def _check_totals(conn: sqlite3.Connection, *, repair: bool) -> int:
             f" {_REPAIR_HOLD}"
         )
         return CHECK_FOUND_PROBLEMS
+    sys.stdout.flush()  # before the wait, and before what is logged
     repair_usage_totals(conn)
     logger.warning("the usage totals were added up again from the usage rows")
     print("Repaired: the usage totals are now those of the usage rows.")

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 
@@ -262,6 +263,39 @@ def test_a_backup_replaced_while_it_is_copied_is_not_mixed_in(tmp_path, monkeypa
     storage.restore_database(backup, target)
     assert dump(target) == expected and drift(target) == []
     assert len(copies) == 1  # a new ledger is not copied twice
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["existing", "new"])
+def test_a_locked_backup_is_refused_in_time(ledgers, tmp_path, monkeypatch, exists):
+    """SQLite's backup API asks again for ever, whatever the connection's timeout."""
+    backup, target = ledgers
+    if not exists:
+        target = tmp_path / "new.db"
+    before = dump(target) if exists else None
+    monkeypatch.setattr(storage, "BACKUP_LOCK_WAIT_SEC", 0.2)
+    holder = sqlite3.connect(backup, isolation_level=None)
+    holder.execute("PRAGMA journal_mode=DELETE")  # with a WAL, readers are let in
+    holder.execute("BEGIN EXCLUSIVE")
+    found = []
+
+    def restore():
+        try:
+            storage.restore_database(backup, target, force=True)
+        except Exception as exc:
+            found.append(exc)
+
+    thread = threading.Thread(target=restore)
+    thread.start()
+    thread.join(20)
+    waiting = thread.is_alive()
+    holder.execute("ROLLBACK")
+    holder.close()
+    thread.join(60)
+    assert not waiting, "still asking for the lock"
+    [error] = found
+    assert isinstance(error, storage.LedgerInUse) and str(backup) in str(error)
+    assert (dump(target) == before) if exists else not target.exists()
+    assert leftovers(target) == []
 
 
 @pytest.mark.parametrize("damage", ["garbage", "empty", "corrupted"])
