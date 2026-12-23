@@ -16,6 +16,8 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - `ENV_FILE_PATH`, read only from the process environment, names the settings file to
   read in place of the project `.env`. The file gets the same checks as `.env`, and if
   it does not exist no settings file is read (#65).
+- `python -m core.storage check-totals [--repair]` compares the usage totals with the
+  usage rows. Exit status 3 means that they differ; `--repair` adds them up again (#92).
 
 ### Changed
 
@@ -35,6 +37,15 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   `--apply` up to 60 s. Writers now take turns: with 4 processes on a small ledger the
   slowest calls are much faster, but the median reserve and commit is slower (#59).
 - Resets and admin resets of a client leave rows already cleared alone (#59).
+- Resets and `write-off-estimated --apply` change at most 5,000 usage rows in one
+  transaction, so calls get in between; larger ones are no longer atomic. One that stops
+  part way keeps what it did and can be run again. A partly failed reset is audited as
+  `reset` with outcome `ERROR` and the number of rows cleared (#92).
+- The ledger no longer keeps the indexes `usage_counted` and `usage_counted_created`,
+  which nothing read, and refuses any change of a usage row's `id`. A version 6 ledger
+  from an unreleased build is changed at its first start, which logs one warning and adds
+  the totals up again (#92).
+- A prune also deletes usage totals that have no rows left (#92).
 - `scripts/measure_ledger_scale.py` measures the ledger at scale, and
   `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
   outside every budget period and measured an empty ledger (#59).
@@ -49,6 +60,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   `FASTMCP_*` line there had any effect, but a malformed one stopped the start, as did
   a file that was not UTF-8 or could not be read, and a named pipe called `.env` made
   the start hang. AgentGuard's own settings are read as before (#93).
+- `restore` installs exactly the copy that it checked: a backup file replaced between the
+  check and the copy used to be installed unchecked. A backup refused for its usage totals
+  is now recovered with `check-totals --repair` on a copy (#92).
 
 ### Rollback compatibility
 

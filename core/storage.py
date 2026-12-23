@@ -2150,9 +2150,9 @@ def _operator_ledger(db_path: Path) -> Iterator[sqlite3.Connection]:
             conn.close()
 
 
-# Shown with --repair. The size leaves a margin of two: see docs/backup_and_restore.md.
+# Shown with --repair. The size leaves a margin for a busy disk: see docs/backup_and_restore.md.
 _REPAIR_HOLD = (
-    "Calls wait during a repair and are refused after 5 s: above about 500,000 usage"
+    "Calls wait during a repair and are refused after 5 s: above about 250,000 usage"
     " rows, stop the servers first."
 )
 DRIFT_SHOWN = 20

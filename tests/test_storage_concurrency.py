@@ -27,7 +27,7 @@ SERVER = Path(__file__).parent / "storage_server.py"
 LAG_BOUND_MS = 100.0
 # While the write lock is held for LOCKED_SEC with 30 requests arriving. A ledger call
 # on the event loop stops it for almost all of that time; a busy machine alone does not
-# (88 to 273 ms, #92). At a timing scale of 7 or more this bound passes LOCKED_SEC and
+# (60 to 273 ms, #59 and #92). At a timing scale of 7 or more this bound passes LOCKED_SEC and
 # no longer catches such a call by itself: `violations == []` does, at any scale.
 LOCKED_SEC = 2.0
 LOCKED_LAG_BOUND_MS = 300.0

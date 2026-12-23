@@ -110,14 +110,52 @@ Version 5 (Story #39) adds budget periods: each reservation's creation time (`0.
 
 ### Upgrading to schema version 6
 
-Version 6 (#59) keeps the ledger's usage totals in the `usage_totals` table: one row per session, per client and UTC day, and per UTC day for the whole ledger. Four triggers on `usage` keep it, in the same transaction as each change to a row: three add and take away each row's part, and `usage_no_replace` refuses an `INSERT OR REPLACE` of an existing row, which would otherwise take a row away without its trigger. Reservations, commits and status reads read these totals instead of adding up the rows, so the time they hold the write lock no longer grows with the ledger. No existing row, column or index changes.
+Version 6 (#59) keeps the ledger's usage totals in the `usage_totals` table: one row per session, per client and UTC day, and per UTC day for the whole ledger. Triggers on `usage` keep it, in the same transaction as each change to a row: three add and take away each row's part, and two are guards. `usage_no_replace` refuses an `INSERT OR REPLACE` of an existing row, and `usage_no_rekey` any change of a row's `id`: either could otherwise take a row away without its trigger. Reservations, commits and status reads read these totals instead of adding up the rows, so the time they hold the write lock no longer grows with the ledger. No existing row or column changes. Two indexes that nothing reads any more, `usage_counted` and `usage_counted_created`, are dropped (#92): without them a 500,000-row ledger is 18 % smaller and a bulk insert takes 15 % less CPU. Single calls are not faster, because the disk sync dominates them.
 
 - It needs SQLite 3.30 or later (the image and CI use 3.53.1). With an older library the upgrade is refused and the ledger is unchanged; the copy described next may already have been made.
 - Stop every process first, as for version 3. The upgrade copies the ledger to `<db>.v5.bak` and then adds up the totals from the rows, in one transaction that either completes or changes nothing. Measured on a local ext4 disk: 500,000 usage rows (an 88 MB ledger) took 2.7 s, of which the copy took 0.5 s. The next start took 0.16 s.
 - A row whose cost or token count is not a whole number (only an edit outside AgentGuard makes one) stops the upgrade with its id, and nothing changes: correct the row and start again.
 - **Rolling back:** older code refuses a version 6 ledger; restore the copy that the successful upgrade named in its log line (`backed up the ledger to ...`), losing spend recorded since. It is `<db>.v5.bak`, or `<db>.v5.bak.<number>` if an earlier failed attempt had already taken the plain name; the plain one is then the older copy.
-- **A start repairs the totals.** If the `usage_totals` table or one of its triggers is missing or differs from what this version creates (for example after a manual edit), the start logs `the ledger's usage totals cannot be trusted (...)` and adds them up again from the rows, under the write lock: 2.4 s for 500,000 rows on the same disk, during which calls wait (past 5 s, they fail closed). A start waits up to 30 s for the write lock, and then fails. Until a start repairs them, the caps are checked against the stale totals: a dropped trigger lets spend go uncounted by the caps. Do not edit `usage_totals` or its triggers by hand. Do not change the `id` of a usage row either: `usage_no_replace` covers `INSERT OR REPLACE` only, and `UPDATE OR REPLACE usage SET id = <existing id>` removes the row that had that id without its delete trigger. The totals then drift, and no start notices, because the triggers are intact (a guard is tracked in #92).
-- Admin resets and write-offs of many rows take longer: the triggers run for each row they change (in a probe on a local ext4 disk, a `reset_client` of 100,000 rows took 0.84 s without the triggers and 1.83 s with them), and they hold the write lock throughout.
+- **A version 6 ledger from an unreleased build before #92** has the two indexes and no `usage_no_rekey`. Its first start drops the indexes, adds the guard and adds the totals up again, and logs one warning, `the ledger has no usage_no_rekey guard`. That took 1.7 to 2.6 s for 500,000 rows, and calls wait meanwhile.
+- **A start repairs the totals.** If the `usage_totals` table or one of its triggers is missing or differs from what this version creates (for example after a manual edit), the start logs `the ledger's usage totals cannot be trusted (...)` and adds them up again from the rows, under the write lock: 2.4 s for 500,000 rows on the same disk, during which calls wait (past 5 s, they fail closed). A start waits up to 30 s for the write lock, and then fails. Until a start repairs them, the caps are checked against the stale totals: a dropped trigger lets spend go uncounted by the caps. Do not edit `usage_totals` or its triggers by hand. A start looks only at the table's and the triggers' definitions; [`check-totals`](#checking-the-usage-totals) also compares the amounts.
+- **Totals with no rows left** (after a reset, or once a prune has folded a day's rows) are deleted at the end of each prune, 500 at a time. With retention off they stay, and do no harm. A session that still has spend keeps its total, as it keeps its rows.
+
+### Resets and write-offs of many rows
+
+An admin reset and `write-off-estimated --apply` change at most 5,000 usage rows in one transaction and pause 20 ms between two of them, so that calls get in (#92). With fewer rows a reset is one transaction, as before. Measured beside 4 writers that never pause, on a local ext4 disk:
+
+| Rows changed | Longest hold of the write lock | Total time | Calls refused |
+|---|---|---|---|
+| 250,000, one transaction (before) | 10 to 14 s | 10 to 14 s | 5 to 6 |
+| 250,000, in batches | 0.27 to 0.31 s | 11 to 13 s | 0 |
+| 500,000, one transaction (before) | 14 to 22 s | 14 to 23 s | 5 to 13 |
+| 500,000, in batches | 0.42 to 0.88 s | 29 to 36 s | 0 |
+
+(One run each of a session reset, a client reset and a write-off, 2026-12-22, on a machine that was also doing other work: load average 5 to 11 on 8 threads.)
+
+- **While a large reset runs,** spend falls in steps and the caps go on being enforced on the rest. A lowered session cap applies until the end. Spend settled after the reset began stays counted.
+- **Each transaction waits for the write lock anew:** up to 5 s in a reset, up to 60 s in a write-off. On a very busy ledger a reset of many batches can take the sum of its waits, and an HTTP proxy with a short timeout may give up before it ends; it runs on all the same.
+- **A reset that fails part way** (a full disk, or no lock in time) answers 500, and what it cleared stays cleared. The log says how many rows, and the audit trail has a `reset` entry with outcome `ERROR` and the reason `partial reset: <rows> usage rows cleared, then <error type>`. Run it again: the second reset adds its own `OK` entry. It is a new reset, so it also clears the spend settled since the first one. A killed process records nothing; run the reset again.
+- **A write-off that stops part way** (an error, Ctrl-C) logs its start time, how much it wrote off, and how to go on. After each batch it logs the amount so far, which is what is known after a kill. No row is written off twice.
+  - **With `--before`,** run the same command again, with the same `--before`: it does the rest and nothing more.
+  - **Without `--before`,** a plain rerun does the rest, but also writes off what was estimated since the first run started. Look at a run without `--apply` first. Do not add the first run's start time as `--before`: that leaves out the retention summaries it had not reached.
+- With `--before`, rows that a prune summarises while the write-off runs are left out, as if the prune had come first.
+
+### Checking the usage totals
+
+```bash
+.venv/bin/python -m core.storage check-totals [--repair] [--db PATH]
+```
+
+Compares `usage_totals`, which the caps are checked against, with the usage rows, and its table and triggers with what this version creates. Servers keep running, and it needs a ledger of the current version.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | The totals are exact, or `--repair` made them so |
+| 3 | They are not: what is wrong is printed (the first 20 totals that differ), and nothing is changed |
+| 1 | Error, such as a path that is not a ledger |
+
+`--repair` adds the totals up again from the rows, in one transaction, and never changes a row. If they are exact it does nothing. The check takes no write lock, but **a repair holds it throughout**: on a local ext4 disk 0.8 s for 250,000 rows, 1.5 to 3.6 s for 500,000, 3.8 to 14.7 s for 1,000,000 and 9.3 to 13.8 s for 2,000,000, the longest on a machine that was also doing other work. Calls wait for it and are refused after 5 s. **Above about 250,000 usage rows, stop the servers first.** Repairing a copy of a live ledger is no way round that: the servers must be stopped before the copy is made, or the spend recorded after it is lost.
 
 ### Performing a Hot Online Backup
 
@@ -147,9 +185,11 @@ Restoring replaces the target database with a verified backup.
 1. **Stop every process that uses the ledger** (web server, MCP stdio servers, CLI jobs). Each AgentGuard process holds a shared lock on `<db>.lock` while it has the ledger open, and restore needs it exclusively, so restore refuses while any of them is running, even if idle. Restore also takes SQLite's exclusive lock, which refuses while another program holds the database open. Both locks are held until the restore ends. Never delete the `.lock` file.
    - Not detected: a server running code from before this lock (older than Story #41), or another tool, that has no connection open at that moment. Stop those yourself.
    - The lock needs a local POSIX filesystem.
-2. **Integrity & Schema Verification**: The backup must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5+, `budget_limits` and `budget_alerts`; at version 6, `usage_totals`) with the columns its version needs, and have `user_version` 0 to 6. At version 6 its usage totals must equal those of its rows, and its usage triggers must be those this version creates (see below). An older backup is upgraded at the next start.
+2. **Integrity & Schema Verification**: The backup is copied once, to a private file beside the target (`<db>.tmp.<number>`, mode `0600`). That copy is checked and then installed, so replacing the backup file meanwhile has no effect. It must pass `PRAGMA integrity_check`, contain the tables `usage`, `reservations`, `session_caps` and `entries` (and, at version 3+, `model_blocks`; at version 4+, `retention_window`; at version 5+, `budget_limits` and `budget_alerts`; at version 6, `usage_totals`) with the columns its version needs, and have `user_version` 0 to 6. At version 6 its usage totals must equal those of its rows, and its usage triggers must be those this version creates (see below). An older backup is upgraded at the next start.
 3. **Safety Snapshot**: Overwriting an existing database requires `--force`. First `<db>.pre-restore.bak` (mode `0600`) is made. If that file exists, restore refuses; move it elsewhere first.
-4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced.
+4. **One piece**: An existing database is overwritten through SQLite's backup API in a single transaction, so it ends as either the old ledger or the backup. If the target is not a readable database, its bytes are copied to the pre-restore file and the file is replaced. Over an existing file, restore needs room for the pre-restore copy and one more copy of the ledger.
+   - A restore that is killed can leave `<db>.tmp.*` files. Delete them when no AgentGuard command is running.
+   - A backup with an unfinished `-wal` or `-journal` file beside it is completed by SQLite when it is opened, which can change the backup file. To keep it byte for byte, restore a copy made together with that file.
 5. **Forgotten Spend Warning**: Restoring reverts the budget state to the moment of the backup. Calls committed since then are lost from the ledger. Model blocks and write-off marks are those the backup held: a block made or cleared since, or a later write-off, is undone. The key database is separate (section 4).
 
 ### Restoring from Backup
@@ -169,17 +209,15 @@ restore_database("backups/guard_state_backup.bak", "data/guard_state.db", force=
 
 #### A backup refused for its usage totals
 
-A version 6 backup whose usage totals disagree with its rows was edited or damaged, and restore refuses it (`its usage totals disagree with its usage rows`, or `its trigger ... was altered`). Restore an older backup if you have one. Otherwise restore a copy of it without its four usage triggers: the next start creates all four again and adds the totals up from the rows. Dropping them is safe to repeat, and works if some are already gone.
+A version 6 backup whose usage totals disagree with its rows was edited or damaged, and restore refuses it (`its usage totals disagree with its usage rows`, or `its trigger ... was altered`). Restore an older backup if you have one. Otherwise [repair](#checking-the-usage-totals) a copy of it and restore the copy. No server uses the copy, so the length of the repair does not matter.
 
 ```bash
 cp backups/guard_state_backup.bak backups/guard_state_fixed.bak    # the backup itself is left as it was
-.venv/bin/python -c "import sqlite3; c = sqlite3.connect('backups/guard_state_fixed.bak'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete', 'usage_no_replace')]"
-# or, where the sqlite3 shell is installed:
-# sqlite3 backups/guard_state_fixed.bak 'DROP TRIGGER IF EXISTS usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace'
+.venv/bin/python -m core.storage check-totals --repair --db backups/guard_state_fixed.bak
 .venv/bin/python -m core.storage restore backups/guard_state_fixed.bak data/guard_state.db --force
 ```
 
-The totals rebuilt this way are those of the backup's rows; whatever was edited in the rows stays.
+The totals rebuilt this way are those of the backup's rows; whatever was edited in the rows stays. The repair creates a lock file beside the copy, `guard_state_fixed.bak.lock`; delete it after the restore, or leave it.
 
 ---
 
@@ -231,13 +269,17 @@ To schedule daily backups and weekly retention pruning, standard cron entries ca
 
 # Weekly retention prune (prunes records older than 30 days) on Sunday at 03:00
 0 3 * * 0 cd /path/to/project && .venv/bin/python -m core.storage prune --days 30
+
+# Weekly check of the usage totals on Sunday at 04:00: prints nothing unless they are wrong.
+# Without --repair: a repair makes calls wait, so choose its moment yourself (section 2).
+0 4 * * 0 cd /path/to/project && { out=$(.venv/bin/python -m core.storage check-totals 2>&1) || echo "$out"; }
 ```
 
 ---
 
 ## 6. Estimated spend and model blocks
 
-Operator commands. They need a version 4 ledger and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
+Operator commands. They need a ledger of the current version and never upgrade one, take the ledger's lock shared (servers keep running) and refuse a path that is not a ledger. There is no HTTP route or MCP tool for them.
 
 ```bash
 .venv/bin/python -m core.storage estimated
@@ -246,7 +288,7 @@ Operator commands. They need a version 4 ledger and never upgrade one, take the 
 .venv/bin/python -m core.storage unblock --provider PROVIDER --model MODEL
 ```
 
-What they do, when to use them, and what to change before unblocking: [Spend accounting](../README.md#spend-accounting). A write-off is one write transaction: measured among 500,000 usage rows, 10,000 estimated rows took 0.04 s and 500,000 took 1.6 s. Calls wait up to 5 s for it.
+What they do, when to use them, and what to change before unblocking: [Spend accounting](../README.md#spend-accounting). A write-off is a series of short transactions, so calls go on meanwhile: see [Resets and write-offs of many rows](#resets-and-write-offs-of-many-rows), also for what to do if one stops part way.
 
 ### Schema version 4 and the audit trail
 

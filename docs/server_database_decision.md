@@ -67,6 +67,21 @@ percentile fell from 0.6-2.4 s to under 0.3 s. The cause is asking for the lock 
 millisecond: writers take turns, where SQLite's back-off let one writer run ahead while
 the others slept. The 1-process rows vary between runs.
 
+**What asking every millisecond costs (#92).** Waiting for the lock uses CPU. With a
+back-off from 1 to 5 ms instead (a scratch copy of the code; 100,000 rows, 4 processes
+that never pause, one run of 30 s each, 2026-12-23, load average about 3):
+
+| Threads a process | CPU s at 1 ms | CPU s, 1 to 5 ms | Pair p99 ms at 1 ms | p99 ms, 1 to 5 ms | max ms at 1 ms | max ms, 1 to 5 ms |
+|---|---|---|---|---|---|---|
+| 2 | 27.6 | 20.7 | 549 | 654 | 796 | 1,070 |
+| 4 | 37.1 | 23.3 | 1,157 | 1,270 | 1,610 | 2,145 |
+| 8 | 49.8 | 28.5 | 2,162 | 2,433 | 3,294 | 3,648 |
+
+(CPU of the 4 writer processes together, their own work included.) Backing off saves a
+quarter to two fifths of it, but lengthens the slowest calls every time, towards the 5 s
+at which a call is blocked. The cost arises only while calls wait, and a process has at
+most 8 writer threads, so AgentGuard keeps asking every millisecond.
+
 ### Sustained writers at scale (#59)
 
 `scripts/measure_ledger_scale.py NEW_DIRECTORY` fills 500,000 usage rows of the
