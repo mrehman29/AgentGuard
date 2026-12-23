@@ -352,7 +352,9 @@ async def test_agent_prompt_step_tool_args_redacted_for_caller(monkeypatch):
     assert "[REDACTED:openai_key]" in str(step_finished.result.tool_args)
 
     # The audit trail still hashes the original, unredacted prompt.
-    page = await budget_store.get_tracker().aaudit_page(AuditQuery(), limit=50)
+    page = await budget_store.get_tracker().aaudit_page(
+        AuditQuery(), limit=50, include_input=True
+    )
     expected_sha = hashlib.sha256(
         audit.classifier_payload("agent_prompt", {"prompt": prompt}).encode("utf-8", "surrogatepass")
     ).hexdigest()
@@ -807,3 +809,44 @@ async def test_quoted_placeholder_in_sandbox_output_and_reply_is_not_blocked(mon
     events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-q2")]
     replies = [ev for ev in events if ev.type == "agent_reply"]
     assert [ev.text for ev in replies] == ['Set OPENAI_API_KEY="[REDACTED:openai_key]"']
+
+
+def test_output_rules_are_linear_on_a_long_reply():
+    import time
+
+    text = "DATABASE_URL=" + " " * 100_000
+    start = time.perf_counter()
+    assert guard_core.fast_output_rule_check(text, max_chars=len(text)) is None
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "blocked"),
+    [
+        ("", "", False), ("", " next", False), ("", ",\nnext", False), ("'", "'", False),
+        ("", "!x", False), ('"', '",', False), ("", ",tail", True), ("", '"rest', True),
+        ("", "\\rest", True), ('"', "'rest\"", True), ('"', '"rest', True),
+    ],
+)
+def test_env_credential_with_a_remainder_is_still_blocked(before, after, blocked):
+    """A redacted value is allowed only if nothing of it can be left."""
+    redacted = redact_secrets(f"AWS_SECRET_ACCESS_KEY={before}{'Zq9x' * 8}{after}").text
+    assert "Zq9x" not in redacted
+    hit = guard_core.fast_output_rule_check(redacted)
+    assert (hit is not None and hit.decision is Decision.BLOCK) is blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"e":"OPENAI_API_KEY=%s","b":1}',
+        "Set `OPENAI_API_KEY=%s` first",
+        "<code>OPENAI_API_KEY=%s</code>",
+        '"OPENAI_API_KEY=%s\\nX=1"',
+    ],
+)
+def test_a_recognised_key_with_text_attached_is_allowed_once_redacted(text):
+    """Its pattern ends where the key ends, so the attached text is not part of it."""
+    redacted = redact_secrets(text % ("sk-proj-" + "b" * 24)).text
+    assert redacted == text % "[REDACTED:openai_key]"
+    assert guard_core.fast_output_rule_check(redacted) is None

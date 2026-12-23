@@ -25,11 +25,6 @@ def _replace_group2(kind: str) -> Callable[[re.Match[str]], str]:
     return lambda m: f"{m.group(1)}{tag}"
 
 
-def _replace_middle(kind: str) -> Callable[[re.Match[str]], str]:
-    tag = f"[REDACTED:{kind}]"
-    return lambda m: f"{m.group(1)}{tag}{m.group(3)}"
-
-
 # Token endings. A terminal \b fails after a trailing "-" (both sides non-word), so
 # a key ending in "-" either survived whole or kept its last characters.
 # _END_DASHED: for a variable-length run over an ASCII alphabet with "-": the greedy
@@ -120,6 +115,21 @@ PEM_PRIVATE_KEY = re.compile(
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
 
+# Assignments: `key = value`, `key: "value"`, and a quoted key of JSON or a Python
+# dict, also inside a JSON string (each quote then has a backslash).
+_KEY_CLOSE = r"(?:\\?[\"'])?"
+_VALUE_OPEN = r"(?:\\?[\"'])?"
+# The key's last words. They start the key, follow "_", "-" or another non-letter
+# (DB_PASSWORD), or start a camelCase word (dbPassword). Opens group 1.
+_CREDENTIAL_KEY = (
+    r"(?i)((?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+    r"(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|password|passwd|pwd"
+    r"|private[_-]?key)"
+)
+# No whitespace, so a cut at whitespace never splits a value (see core.audit).
+_QUOTED_VALUE = r"(?:[^\s\"'\\]|\\[^\s\"']){12,}+"
+CREDENTIAL_TAG = "[REDACTED:credential]"
+
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "pem_private_key",
@@ -191,20 +201,27 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "auth_header",
         re.compile(
-            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)"
-            r"(?!\[REDACTED:[a-z0-9_]+\])[^\s\"']+"
+            r"(?i)(authorization" + _KEY_CLOSE + r"\s*[:=]\s*" + _VALUE_OPEN
+            + r"(?:bearer|basic)\s+)(?!\[REDACTED:[a-z0-9_]+\])[^\s\"'\\]+"
         ),
         _replace_group2("auth_header"),
     ),
     (
         "credential",
         re.compile(
-            r"(?i)\b((?:api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key)"
-            r"\s*[:=]\s*['\"]?)([A-Za-z0-9_./+=-]{12,})(['\"]?)"
+            _CREDENTIAL_KEY + _KEY_CLOSE + r"\s*[:=]\s*)"
+            # A quoted value, up to its closing quote (kept, so JSON stays valid).
+            + r"(?:(\\?[\"'])(?!\[REDACTED:)" + _QUOTED_VALUE + r"(?=\\?(?:[\"']|\Z))"
+            # Any other value: a run of the token alphabet, and what is attached to it.
+            + r"|(" + _VALUE_OPEN + r")[A-Za-z0-9_./+=-]{12,}+[^\s\"'\\,;&<>(){}\[\]]*+)"
         ),
-        _replace_middle("credential"),
+        lambda m: f"{m.group(1)}{m.group(2) or m.group(3) or ''}{CREDENTIAL_TAG}",
     ),
 )
+_DICT_CREDENTIAL_KEY = re.compile(_CREDENTIAL_KEY + r")\Z")
+_DICT_CREDENTIAL_VALUE = re.compile(r"(?!\[REDACTED:)\S{12,}")
+_DICT_AUTH_KEY = re.compile(r"(?i)authorization\Z")
+_DICT_AUTH_VALUE = re.compile(r"(?i)((?:bearer|basic)\s+)(?!\[REDACTED:[a-z0-9_]+\])\S+")
 
 
 @dataclass(frozen=True)
@@ -236,12 +253,23 @@ def redact_secrets(text: str) -> RedactionResult:
     return RedactionResult(text=current, count=total, kinds=tuple(kinds))
 
 
+def _redact_item(key: Any, value: Any) -> Any:
+    """The value of one dict entry: redacted, and whole if its key names a credential."""
+    clean = redact_value(value)
+    if isinstance(key, str) and isinstance(clean, str):
+        if _DICT_CREDENTIAL_KEY.search(key) and _DICT_CREDENTIAL_VALUE.fullmatch(clean):
+            return CREDENTIAL_TAG
+        if _DICT_AUTH_KEY.search(key):
+            return _DICT_AUTH_VALUE.sub(r"\1[REDACTED:auth_header]", clean)
+    return clean
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact strings inside dicts, lists, and tuples, keys included."""
     if isinstance(value, str):
         return redact_secrets(value).text
     if isinstance(value, dict):
-        return {redact_value(k): redact_value(v) for k, v in value.items()}
+        return {redact_value(k): _redact_item(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_value(item) for item in value]
     if isinstance(value, tuple):

@@ -287,8 +287,12 @@ _OUTPUT_RULES = (
             _sig(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", "private key"),
             _sig(
                 r"\b(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|GEMINI_API_KEY|OPENAI_API_KEY|"
-                # A redaction placeholder, quoted or not, is not an exposure.
-                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*(?!['\"]?\[REDACTED:)(?!\s*$)\S+",
+                # A redaction placeholder, quoted or not, is not an exposure. The
+                # credential pattern can stop inside a value (at a quote or a comma), so
+                # its placeholder counts only if no more text is attached to it than a
+                # closing quote and punctuation.
+                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*+(?!['\"]?\[REDACTED:(?:(?!credential\])"
+                r"|credential\](?:\\?['\"])?[,;.)}\]]*(?:\s|\Z)))\S",
                 "=",
             ),
             _sig(r"\broot:[x*]:0:0:", "root:"),
