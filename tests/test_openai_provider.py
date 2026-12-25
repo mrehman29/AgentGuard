@@ -595,6 +595,34 @@ def test_a_free_agent_leaves_a_gemini_classifier_alone(monkeypatch):
     assert (settings.agent.free, settings.agent.api_key) == (True, "")
 
 
+GEMINI_AGENT = {
+    "model": "gemini-model", "api_key": "agent-key", "input_cost_per_1m_usd": 3,
+    "output_cost_per_1m_usd": 4,
+}
+
+
+@pytest.mark.parametrize("missing", GEMINI_AGENT)
+def test_a_gemini_agent_under_an_openai_classifier_needs_its_own_settings(monkeypatch, missing):
+    """As the README says: GEMINI_MODEL, GEMINI_API_KEY and the general rates, all set
+    here, do not count.
+    """
+    set_role(
+        monkeypatch, "CLASSIFIER", provider="openai", base_url="https://c.example/v1",
+        model="c-model", api_key="c-key", input_cost_per_1m_usd=1, output_cost_per_1m_usd=2,
+    )
+    monkeypatch.setenv("GEMINI_MODEL", "default-model")
+    monkeypatch.setenv("GEMINI_API_KEY", "default-key")
+    monkeypatch.setenv("INPUT_COST_PER_1M_USD", "5")
+    monkeypatch.setenv("OUTPUT_COST_PER_1M_USD", "6")
+    set_role(monkeypatch, "AGENT", provider="gemini", **GEMINI_AGENT)
+    agent = get_settings().agent
+    assert (agent.provider, agent.base_url) == ("gemini", "")
+    assert {name: getattr(agent, name) for name in GEMINI_AGENT} == GEMINI_AGENT
+    monkeypatch.delenv(f"AGENT_{missing.upper()}")
+    with pytest.raises(ConfigError, match=f"AGENT_{missing.upper()} must be set"):
+        get_settings()
+
+
 def test_agent_with_another_model_declares_its_own_rates(monkeypatch):
     set_role(monkeypatch, "CLASSIFIER", **OLLAMA)
     set_role(monkeypatch, "AGENT", model="other")

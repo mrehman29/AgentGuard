@@ -1269,6 +1269,95 @@ async def test_arguments_that_are_not_an_object_run_nothing(
     assert (cost == pytest.approx(AGENT_COST)) is (rates is FakeOpenAI)
 
 
+def nested_arguments(shape: str, depth: int) -> str:
+    """JSON arguments of this many containers, one inside another, their object included."""
+    opening, closing = ("[", "]") if shape == "list" else ('{"a":', "}")
+    inner = depth - 1
+    return f'{{"code":{opening * inner}"MARKER"{closing * inner}}}'
+
+
+def nested_reply(fake, arguments: str) -> bytes:
+    """A tool call reply with these arguments, built as text: json.dumps would recurse."""
+    if fake is FakeGemini:
+        body = json.dumps(fake.reply(tool_call=("execute_python", {"x": "HERE"})))
+        return body.replace('{"x": "HERE"}', arguments).encode()
+    body = fake.reply(tool_call=("execute_python", {}))
+    [call] = body["choices"][0]["message"]["tool_calls"]
+    call["function"]["arguments"] = arguments
+    return json.dumps(body).encode()
+
+
+# The first is just over the limit. An event with the second cannot be serialised, and
+# redacting the third exceeds Python's recursion limit.
+@pytest.mark.parametrize("depth", [agent_loop.MAX_TOOL_ARGS_DEPTH + 1, 300, 600])
+@pytest.mark.parametrize("shape", ["list", "dict"])
+async def test_deeply_nested_tool_arguments_are_unusable(
+    rates, server, sandbox, monkeypatch, caplog, shape, depth
+):
+    server.body = nested_reply(rates, nested_arguments(shape, depth))
+    assert (await agent_turn()).tool_call is not None  # refused by the caller, not the provider
+    events = await run_agent(monkeypatch)
+    assert [(e.type, e.index) for e in events] == [
+        ("run_started", None), ("step_started", 0), ("step_finished", 0), ("run_error", None),
+    ]
+    assert events[-1].message == "Guard error. Failing closed."
+    lines = "".join(event.to_ndjson() for event in events)
+    assert "MARKER" not in lines + caplog.text
+    assert "tool arguments nested deeper than" in caplog.text
+    assert "Workflow execution error" not in caplog.text
+    assert sandbox == []
+    assert agent_entries() == [("ERROR", pytest.approx(AGENT_COST))] and estimates() == [False]
+    assert spent() == pytest.approx(AGENT_COST) and reserved() == 0
+
+
+async def test_tool_arguments_too_deep_to_parse_run_nothing(rates, server, sandbox, monkeypatch):
+    """The Gemini SDK cannot read the reply, so its usage is unknown: charged at the
+    reservation. The openai provider knows the usage, so it charges that.
+    """
+    server.body = nested_reply(rates, nested_arguments("list", 5000))
+    events = await run_agent(monkeypatch)
+    assert [(e.type, e.index) for e in events] == [
+        ("run_started", None), ("step_started", 0), ("step_finished", 0), ("run_error", None),
+    ]
+    [(outcome, cost)] = agent_entries()
+    assert outcome == "ERROR" and spent() == cost > 0 and reserved() == 0 and sandbox == []
+    assert estimates() == [rates is FakeGemini]
+    assert (cost == pytest.approx(AGENT_COST)) is (rates is FakeOpenAI)
+
+
+@pytest.mark.parametrize("shape", ["list", "dict"])
+async def test_tool_arguments_at_the_nesting_limit_reach_the_guard(
+    rates, server, sandbox, monkeypatch, shape
+):
+    """Every later step can handle what the caller accepts."""
+    server.body = nested_reply(
+        rates, nested_arguments(shape, agent_loop.MAX_TOOL_ARGS_DEPTH)
+    )
+    events = await run_agent(monkeypatch)
+    assert [(e.type, e.index) for e in events][-3:] == [
+        ("step_started", 1), ("step_finished", 1), ("run_finished", None),
+    ]
+    assert events[-2].result.guard.reason == "Invalid arguments."
+    assert all(event.to_ndjson() for event in events)
+    assert agent_entries()[0][0] == "OK" and reserved() == 0 and sandbox == []
+
+
+def test_deeply_nested_tool_arguments_over_http(rates, server, sandbox, monkeypatch):
+    allow_every_action(monkeypatch)
+    server.body = nested_reply(rates, nested_arguments("list", 300))
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/run", headers={"X-Requested-With": "AgentGuard"}, json={"prompt": "do it"}
+        )
+    assert response.status_code == 200
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert [e["type"] for e in events] == [
+        "run_started", "step_started", "step_finished", "run_error",
+    ]
+    assert agent_entries() == [("ERROR", pytest.approx(AGENT_COST))]
+    assert reserved() == 0 and sandbox == []
+
+
 @pytest.mark.parametrize("arguments", [None, "print(1)", ["print(1)"]])
 async def test_caller_rejects_arguments_that_are_not_an_object(monkeypatch, arguments):
     class Provider:
