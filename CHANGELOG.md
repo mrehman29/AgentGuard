@@ -23,8 +23,13 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 
 - The tests and the child processes they start no longer read the project `.env`: they
   read a marker file through `ENV_FILE_PATH`, and a test fails if Python code in the
-  test process opens the project file by its path, or a Python child is started
-  without that redirect (#65, #93).
+  test process opens the project file by its path, or if a test directly starts
+  Python or a recognized shell (`sh`, `bash`, `dash`, `ksh` or `zsh`) without that
+  redirect. Other shells, and programs that a child starts itself, are not checked
+  (#65, #93, #90).
+- Errors about the settings file say "the settings file" instead of `.env`, which was
+  wrong when `ENV_FILE_PATH` named another one. The documentation says which checks that
+  file gets, when, and that its directory must be trusted (#90).
 - Schema version 6: the ledger keeps its usage totals (by session, by client and day,
   and for the whole ledger by day) in a `usage_totals` table that triggers on `usage`
   update in the same transaction, so a reservation, a commit and a status read no
@@ -49,6 +54,10 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
 - `scripts/measure_ledger_scale.py` measures the ledger at scale, and
   `scripts/measure_storage.py` fills rows of the current period: rows dated 1970 were
   outside every budget period and measured an empty ledger (#59).
+- The sandbox worker does not start if its own user owns a purged directory, or if it
+  keeps another user's entry in one that its user can write to without the sticky bit.
+  Paths in its messages are quoted and escaped, so a file name cannot forge a log
+  line. The deployment checklist explains the startup refusals (#68).
 
 ### Fixed
 
@@ -60,6 +69,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   `FASTMCP_*` line there had any effect, but a malformed one stopped the start, as did
   a file that was not UTF-8 or could not be read, and a named pipe called `.env` made
   the start hang. AgentGuard's own settings are read as before (#93).
+- A model reply whose tool arguments nest more than 100 levels deep is unusable: nothing
+  runs, and the agent turn is recorded as `ERROR` at its actual cost. Before, it could be
+  recorded as `OK` and end in an internal error, or lose the step's events (#67).
 - `restore` installs exactly the copy that it checked: a backup file replaced between the
   check and the copy used to be installed unchecked. A backup refused for its usage totals
   is now recovered with `check-totals --repair` on a copy (#92).
