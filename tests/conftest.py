@@ -1,5 +1,6 @@
 import functools
 import inspect
+import multiprocessing.util
 import os
 import re
 import shutil
@@ -33,14 +34,22 @@ def _guarded_read_env_file(path):
 secrets.read_env_file = _guarded_read_env_file
 
 
-# Guard 2: a Python child (or any shell=True child) fails before it starts when the
-# ENV_FILE_PATH it would see is missing, blank, not absolute or the project .env.
-# The value is taken from env when given, else from os.environ, which it inherits.
-# Known limit: a non-Python program started without shell=True and with a scrubbed
-# environment that then starts Python itself (bash deploy.sh -> python) is not seen.
-# The only such case is the deploy fake host, whose python never imports core.config.
+# Guard 2: a child that is Python or a shell (or any shell=True child) fails before it
+# starts when the ENV_FILE_PATH it would see is missing, blank, not absolute or the
+# project .env. A shell counts because it may start Python. The value is taken from env
+# when given, else from os.environ, which the child inherits. The program is looked up as
+# the child would: in the child's PATH and working directory.
+# It covers subprocess and asyncio (2a), multiprocessing (2b), and os.exec*, os.spawn*,
+# os.posix_spawn and os.system (2c).
+# Known limit: another program that then starts Python or a shell itself is not seen: a
+# script started by its own name, or env, timeout or docker. The product starts docker and
+# gcloud so, with a scrubbed environment on purpose. Nor is a copy or hard link of Python
+# or a shell under another name, or a shell not named in _GUARDED_PROGRAM (ash, mksh,
+# rbash, fish).
 _ORIGINAL_POPEN_INIT = subprocess.Popen.__init__
 _POPEN_SIGNATURE = inspect.signature(_ORIGINAL_POPEN_INIT)
+_ORIGINAL_SPAWNV = multiprocessing.util.spawnv_passfds
+_GUARDED_PROGRAM = re.compile(r"python[0-9.]*|(ba|da|k|z)?sh")
 
 
 def _child_program(arguments) -> str | None:
@@ -56,24 +65,32 @@ def _child_program(arguments) -> str | None:
         return None
 
 
-def _is_python(program: str, path: str | None) -> bool:
-    resolved = program if os.sep in program else (shutil.which(program, path=path) or program)
-    return (
-        os.path.realpath(resolved) == os.path.realpath(sys.executable)
-        or re.fullmatch(r"python[0-9.]*", os.path.basename(resolved)) is not None
+def _environment(env) -> dict[str, str]:
+    if env is None:
+        return dict(os.environ)
+    return {os.fsdecode(key): os.fsdecode(value) for key, value in env.items()}
+
+
+def _resolve(program: str, effective: dict[str, str], cwd: str) -> str:
+    """The file a child in `cwd` would run for `program`."""
+    if os.sep in program:
+        return os.path.join(cwd, program)
+    for directory in os.get_exec_path(effective):
+        candidate = os.path.join(cwd, directory, program)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return program
+
+
+def _is_guarded(program: str, effective: dict[str, str], cwd: str) -> bool:
+    resolved = _resolve(program, effective, cwd)
+    real = os.path.realpath(resolved)
+    return real == os.path.realpath(sys.executable) or any(
+        _GUARDED_PROGRAM.fullmatch(os.path.basename(path)) for path in (program, resolved, real)
     )
 
 
-def _check_child(arguments) -> None:
-    env = arguments.get("env")
-    if env is None:
-        effective = dict(os.environ)
-    else:
-        effective = {os.fsdecode(key): os.fsdecode(value) for key, value in env.items()}
-    if not arguments.get("shell", False):
-        program = _child_program(arguments)
-        if program is None or not _is_python(program, effective.get("PATH")):
-            return
+def _check_redirect(effective: dict[str, str], command) -> None:
     value = effective.get(ENV_FILE_VARIABLE)
     if value is not None:
         value = value.strip()  # as core.config.env_file_path reads it
@@ -89,10 +106,21 @@ def _check_child(arguments) -> None:
         return
     raise AssertionError(
         f"child process would read the project settings file: {ENV_FILE_VARIABLE} is {problem};"
-        f" command: {arguments.get('args')!r}"
+        f" command: {command!r}"
     )
 
 
+def _check_child(arguments) -> None:
+    effective = _environment(arguments.get("env"))
+    if not arguments.get("shell", False):
+        program = _child_program(arguments)
+        cwd = os.fsdecode(os.fspath(arguments.get("cwd") or "."))
+        if program is None or not _is_guarded(program, effective, cwd):
+            return
+    _check_redirect(effective, arguments.get("args"))
+
+
+# 2a
 @functools.wraps(_ORIGINAL_POPEN_INIT)
 def _guarded_popen_init(self, *args, **kwargs):
     try:
@@ -106,15 +134,55 @@ def _guarded_popen_init(self, *args, **kwargs):
 subprocess.Popen.__init__ = _guarded_popen_init
 
 
+# 2b: the spawn and forkserver methods start Python here, with os.environ.
+@functools.wraps(_ORIGINAL_SPAWNV)
+def _guarded_spawnv(path, args, passfds):
+    _check_redirect(dict(os.environ), args)
+    return _ORIGINAL_SPAWNV(path, args, passfds)
+
+
+multiprocessing.util.spawnv_passfds = _guarded_spawnv
+
+
+# Whether the audit hooks below act. A hook cannot be removed, so pytest_unconfigure
+# switches them off.
+_guarding = True
+
+
+# 2c: os.spawn* forks and then calls os.exec* in the child, where the refusal shows only
+# as exit status 127. The event does not tell os.posix_spawnp, which searches this
+# process's PATH, from os.posix_spawn, so a program is looked up in both PATHs. os.execve
+# also takes a file descriptor, which has no name to go by: it always needs the redirect.
+# Known limit: os.posix_spawn and os.execv take a bare name from the working directory,
+# not from PATH. One can so be refused without the redirect because a PATH entry of that
+# name is Python or a recognized shell, although the file it would run is another program.
+def _check_direct_start(event, arguments):
+    if not _guarding or event not in ("os.exec", "os.posix_spawn", "os.system"):
+        return
+    if event == "os.system":
+        _check_redirect(dict(os.environ), arguments[0])
+        return
+    program, command, env = arguments
+    effective = _environment(env)
+    if isinstance(program, int) or any(
+        _is_guarded(os.fsdecode(program), search, ".") for search in (effective, dict(os.environ))
+    ):
+        _check_redirect(effective, command)
+
+
+sys.addaudithook(_check_direct_start)
+
+
 # Guard 3: nor may other Python code in this process, such as a library, open the
 # project .env by its path. The open is refused before it happens, even where the
-# error is then caught and the test does not fail. An audit hook cannot be removed,
-# so pytest_unconfigure switches it off.
-_guarding_opens = True
-
-
+# error is then caught and the test does not fail.
+# Known limit: Python does not tell the hook an open's dir_fd, so a relative path is
+# taken from the working directory. In the project root, os.open(".env", dir_fd=other) is
+# refused although it names another file. Elsewhere, an open of the project .env through
+# a dir_fd of the project root is not seen. Only sandbox/worker.py opens by dir_fd, and
+# only directories, as it removes the files of a run.
 def _refuse_project_env_file(event, arguments):
-    if event != "open" or not _guarding_opens or not isinstance(arguments[0], (str, bytes)):
+    if event != "open" or not _guarding or not isinstance(arguments[0], (str, bytes)):
         return
     try:
         path = os.path.abspath(os.fsdecode(arguments[0]))
@@ -128,9 +196,10 @@ sys.addaudithook(_refuse_project_env_file)
 
 
 def pytest_unconfigure(config):
-    global _guarding_opens
-    _guarding_opens = False
+    global _guarding
+    _guarding = False
     subprocess.Popen.__init__ = _ORIGINAL_POPEN_INIT
+    multiprocessing.util.spawnv_passfds = _ORIGINAL_SPAWNV
     secrets.read_env_file = _ORIGINAL_READ_ENV_FILE
     shutil.rmtree(MARKER_DIR, ignore_errors=True)
 
