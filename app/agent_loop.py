@@ -684,6 +684,7 @@ async def _run_standard_workflow(
                     on_event=on_reply_event,
                     record=True,
                     trace=reply_trace,
+                    max_chars=guard_core.reply_screen_limit(redacted_reply),
                 )
                 if output_guard.decision is Decision.BLOCK or (
                     output_guard.decision is Decision.FLAG and settings.output_block_on_flag

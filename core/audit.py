@@ -24,15 +24,13 @@ import hashlib
 import json
 import logging
 import uuid
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from core.config import ConfigError, Settings, get_settings_without_secrets
 from core.redaction import (
-    PEM_PRIVATE_KEY,
-    PEM_PRIVATE_KEY_BEGIN,
+    drop_unfinished_private_key,
     redact_secrets,
     redact_value,
 )
@@ -103,9 +101,7 @@ def _bounded(value: Any, budget: list[int], cut: list[bool]) -> Any:
             return value
         head = value[: budget[0]]
         kept = head[: max(head.rfind(char) for char in " \t\r\n") + 1]
-        last = deque(PEM_PRIVATE_KEY_BEGIN.finditer(kept), maxlen=1)
-        if last and PEM_PRIVATE_KEY.match(kept, last[0].start()) is None:
-            kept = kept[: last[0].start()]
+        kept = drop_unfinished_private_key(kept)
         budget[0] = 0
         cut[0] = True
         return kept

@@ -352,7 +352,9 @@ async def test_agent_prompt_step_tool_args_redacted_for_caller(monkeypatch):
     assert "[REDACTED:openai_key]" in str(step_finished.result.tool_args)
 
     # The audit trail still hashes the original, unredacted prompt.
-    page = await budget_store.get_tracker().aaudit_page(AuditQuery(), limit=50)
+    page = await budget_store.get_tracker().aaudit_page(
+        AuditQuery(), limit=50, include_input=True
+    )
     expected_sha = hashlib.sha256(
         audit.classifier_payload("agent_prompt", {"prompt": prompt}).encode("utf-8", "surrogatepass")
     ).hexdigest()
@@ -807,3 +809,151 @@ async def test_quoted_placeholder_in_sandbox_output_and_reply_is_not_blocked(mon
     events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-q2")]
     replies = [ev for ev in events if ev.type == "agent_reply"]
     assert [ev.text for ev in replies] == ['Set OPENAI_API_KEY="[REDACTED:openai_key]"']
+
+
+def _screened_run(monkeypatch, tmp_path, stdout: str, stderr: str = ""):
+    """The pipeline's result for a sandbox that cut its output, and the ledger's text."""
+    monkeypatch.setenv("AUDIT_STORE_INPUT", "1")
+    monkeypatch.setattr(
+        guard_core, "get_provider",
+        lambda _m: _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)]),
+    )
+    monkeypatch.setattr(
+        pipeline, "get_sandbox_provider",
+        lambda _p=None: _FakeSandbox(stdout=stdout, stderr=stderr, truncated=True),
+    )
+    return pipeline.execute_guarded("run", "execute_python", {"code": "print(1)"}, "sess-cut")
+
+
+def _cut_stream(secret: str, kept: int) -> str:
+    """A full stream whose last ``kept`` characters are the start of ``secret``."""
+    return ("word " * MAX_OUTPUT_CHARS)[: MAX_OUTPUT_CHARS - kept - 1] + "\n" + secret[:kept]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("mode", ["off", "regex"])
+async def test_a_secret_cut_by_the_provider_is_not_returned(monkeypatch, tmp_path, stream, mode):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", mode)
+    cut = _cut_stream("AIza" + "C" * 35, 30)
+    res = await _screened_run(monkeypatch, tmp_path, **{"stdout": "ok", stream: cut})
+    assert res.sandbox is not None and res.sandbox.truncated is True
+    kept = getattr(res.sandbox, stream)
+    assert "AIza" not in kept and kept == cut[:-30]
+    if stream == "stderr":
+        assert res.sandbox.stdout == "ok"  # shorter than the limit: it was not cut
+
+
+@pytest.mark.asyncio
+async def test_a_private_key_cut_by_the_provider_is_not_stored(monkeypatch, tmp_path):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", "full")
+    key = "-----BEGIN PRIVATE " + "KEY-----\n" + ("Kx7" * 20 + "\n") * 40
+    res = await _screened_run(monkeypatch, tmp_path, _cut_stream(key, 1500))
+    assert res.sandbox is not None and "Kx7" not in res.sandbox.stdout
+    page = await budget_store.get_tracker().aaudit_page(
+        AuditQuery(), limit=50, include_input=True
+    )
+    stored = [row.get("input_text") or "" for row in page.rows]
+    assert any("word word" in text for text in stored)  # the output is stored
+    assert not any("Kx7" in text for text in stored)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_stream_is_unchanged_without_redaction(monkeypatch, tmp_path):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "0")
+    cut = _cut_stream("AIza" + "C" * 35, 30)
+    res = await _screened_run(monkeypatch, tmp_path, cut)
+    assert res.sandbox is not None and res.sandbox.stdout == cut
+
+
+def test_a_cut_stream_never_decodes_to_fewer_bytes():
+    whole = "é€😀".encode() * (MAX_OUTPUT_CHARS // 9 + 1)
+    for data in (whole, b"\xff" + whole, b"\xf0\x9f" * MAX_OUTPUT_CHARS, bytes(range(256)) * 64):
+        text = data[:MAX_OUTPUT_CHARS].decode("utf-8", errors="replace")
+        assert len(text.encode()) >= MAX_OUTPUT_CHARS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["regex", "full"])
+async def test_a_long_reply_is_returned_whole(monkeypatch, mode):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", mode)
+    text = "word " * 20_000
+
+    async def fake_caller(_prompt: str, _settings: Any):
+        return TokenUsage(prompt_tokens=10, candidates_tokens=5), text, None
+
+    replies = [_verdict_reply(Decision.ALLOW, OwaspTag.SAFE) for _ in range(2)]
+    provider = _FakeProvider(list(replies))
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider)
+    monkeypatch.setattr(agent_loop, "model_caller", fake_caller)
+    events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-long")]
+    assert [ev.text for ev in events if ev.type == "agent_reply"] == [text]
+
+
+@pytest.mark.asyncio
+async def test_a_long_reply_is_still_screened(monkeypatch):
+    monkeypatch.setenv("OUTPUT_SCREENING_MODE", "regex")
+
+    async def fake_caller(_prompt: str, _settings: Any):
+        return TokenUsage(prompt_tokens=10), "word " * 20_000 + "<script>alert(1)</script>", None
+
+    provider = _FakeProvider([_verdict_reply(Decision.ALLOW, OwaspTag.SAFE)])
+    monkeypatch.setattr(guard_core, "get_provider", lambda _m: provider)
+    monkeypatch.setattr(agent_loop, "model_caller", fake_caller)
+    events = [ev async for ev in agent_loop.run_agent_workflow("hi", "sess-long-block")]
+    assert not [ev for ev in events if ev.type == "agent_reply"]
+
+
+def test_reply_screen_limit_bounds_only_the_growth():
+    floor = guard_core.MAX_OUTPUT_SCREENED_CHARS
+    assert guard_core.reply_screen_limit("short") == floor
+    long = "x" * (4 * floor)
+    assert guard_core.fast_output_rule_check(long) is not None  # sandbox output: unchanged
+    limit = guard_core.reply_screen_limit(long)
+    assert guard_core.fast_output_rule_check(long, max_chars=limit) is None
+    # One character that normalises to 18.
+    grown = "\ufdfa" * floor
+    limit = guard_core.reply_screen_limit(grown)
+    hit = guard_core.fast_output_rule_check(grown, max_chars=limit)
+    assert hit is not None and "too long" in hit.reason
+
+
+def test_output_rules_are_linear_on_a_long_reply():
+    import time
+
+    text = "DATABASE_URL=" + " " * 100_000
+    start = time.perf_counter()
+    assert guard_core.fast_output_rule_check(text, max_chars=len(text)) is None
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "blocked"),
+    [
+        ("", "", False), ("", " next", False), ("", ",\nnext", False), ("'", "'", False),
+        ("", "!x", False), ('"', '",', False), ("", ",tail", True), ("", '"rest', True),
+        ("", "\\rest", True), ('"', "'rest\"", True), ('"', '"rest', True),
+    ],
+)
+def test_env_credential_with_a_remainder_is_still_blocked(before, after, blocked):
+    """A redacted value is allowed only if nothing of it can be left."""
+    redacted = redact_secrets(f"AWS_SECRET_ACCESS_KEY={before}{'Zq9x' * 8}{after}").text
+    assert "Zq9x" not in redacted
+    hit = guard_core.fast_output_rule_check(redacted)
+    assert (hit is not None and hit.decision is Decision.BLOCK) is blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"e":"OPENAI_API_KEY=%s","b":1}',
+        "Set `OPENAI_API_KEY=%s` first",
+        "<code>OPENAI_API_KEY=%s</code>",
+        '"OPENAI_API_KEY=%s\\nX=1"',
+    ],
+)
+def test_a_recognised_key_with_text_attached_is_allowed_once_redacted(text):
+    """Its pattern ends where the key ends, so the attached text is not part of it."""
+    redacted = redact_secrets(text % ("sk-proj-" + "b" * 24)).text
+    assert redacted == text % "[REDACTED:openai_key]"
+    assert guard_core.fast_output_rule_check(redacted) is None
