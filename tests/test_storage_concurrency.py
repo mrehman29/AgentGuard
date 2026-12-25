@@ -25,6 +25,12 @@ from storage_helpers import create_ledger, reserve, use_database, write_lock
 
 SERVER = Path(__file__).parent / "storage_server.py"
 LAG_BOUND_MS = 100.0
+# While the write lock is held for LOCKED_SEC with 30 requests arriving. A ledger call
+# on the event loop stops it for almost all of that time; a busy machine alone does not
+# (60 to 273 ms, #59 and #92). At a timing scale of 7 or more this bound passes LOCKED_SEC and
+# no longer catches such a call by itself: `violations == []` does, at any scale.
+LOCKED_SEC = 2.0
+LOCKED_LAG_BOUND_MS = 300.0
 API = {"X-Requested-With": "AgentGuard"}
 
 
@@ -134,7 +140,7 @@ async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_e
                                 asyncio.create_task(timed(run(client, session_id="race-web", **web_args)))
                                 for _ in range(calls)
                             ] + [asyncio.create_task(timed(check())) for _ in range(calls)]
-                            await asyncio.sleep(1.0)
+                            await asyncio.sleep(LOCKED_SEC)
                             released = time.monotonic()
                         results = await asyncio.gather(*load)
                         loaded = (await client.get("/__test__/state")).json()
@@ -157,7 +163,7 @@ async def test_real_server_under_a_write_lock_keeps_the_loop_free_and_the_caps_e
 
     assert min(finished) >= released, "a call finished without waiting for the write lock"
     print(f"max loop lag under load: {loaded['max_lag_ms']:.1f} ms")
-    assert loaded["max_lag_ms"] < LAG_BOUND_MS * timing_scale
+    assert loaded["max_lag_ms"] < LOCKED_LAG_BOUND_MS * timing_scale
     assert final["violations"] == []
     for method in (
         "_create_schema", "check_budget", "try_reserve", "commit", "charge_estimated",

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from fractions import Fraction
 from functools import partial
@@ -22,7 +23,9 @@ import pytest
 from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from core.schemas import TokenUsage
-from storage_helpers import RATES, use_database, write_lock
+from storage_helpers import (
+    RATES, V2_DUMP, between_batches, create_v1_database, dump, use_database, write_lock,
+)
 
 # 2025-12-30T00:00:00Z and 2026-01-01T00:00:00Z: a midnight and a month start.
 MIDNIGHT = 1767052800.0
@@ -109,6 +112,27 @@ def test_replacing_a_usage_row_is_refused_and_totals_stay_exact(tmp_path):
     assert conn.execute(
         "SELECT cost_nano FROM usage_totals WHERE scope = 'global'"
     ).fetchall() == [(509,)]
+    conn.close()
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE OR REPLACE usage SET id = 2 WHERE id = 1",
+    "UPDATE OR REPLACE usage SET rowid = 2 WHERE id = 1",
+    "UPDATE OR REPLACE usage SET _rowid_ = 2 WHERE id = 1",
+    "UPDATE usage SET id = 9 WHERE id = 1",
+], ids=["id", "rowid", "_rowid_", "a free id"])
+def test_the_id_of_a_usage_row_cannot_be_changed(tmp_path, statement):
+    conn = ledger(tmp_path / "ledger.db")
+    insert(conn, cost=500)
+    insert(conn, cost=70)
+    kept = conn.execute("SELECT * FROM usage").fetchall()
+    with pytest.raises(sqlite3.IntegrityError, match="usage row ids cannot be changed"):
+        conn.execute(statement)
+    assert conn.execute("SELECT * FROM usage").fetchall() == kept
+    assert storage.usage_totals_drift(conn) == []
+    # Setting an id to what it is changes nothing, and other columns may change.
+    conn.execute("UPDATE usage SET id = id, cost_nano = 71 WHERE id = 2")
+    assert storage.usage_totals_drift(conn) == []
     conn.close()
 
 
@@ -315,12 +339,14 @@ def test_totals_match_direct_sums_after_random_operations(tmp_path, monkeypatch,
     run = Run(monkeypatch, tmp_path, clock, seed)
     for number in range(300):
         if number == 150:
-            # A backup after a reset and a prune holds totals with no rows left, and
-            # must still restore.
-            run.commit()
-            run.tracker.reset_client("a")
+            # A backup after a reset holds totals with no rows left, until the next
+            # prune, and must still restore.
             run.clock.now += 3 * 86400
             run.prune()
+            assert storage_rows(run.path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") == 0
+            held = run.tracker.reserve("a:s0", 0.01, rates=RATES, ttl_sec=60)
+            run.tracker.commit(held, spend(run.rng))
+            run.tracker.reset_client("a")
             assert storage_rows(run.path, "SELECT COUNT(*) FROM usage_totals WHERE rows = 0") > 0
             run.round_trip()
         else:
@@ -903,6 +929,453 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
     assert_exact(path, time.time())
 
 
+# --- Totals with no rows left (#92) ---
+
+
+EMPTY = "SELECT COUNT(*) FROM usage_totals WHERE rows = 0"
+
+
+def emptied(path, sessions=8):
+    """A ledger of `sessions` sessions of client k, all reset: every key of theirs is
+    empty. One more session is not.
+    """
+    conn = ledger(path)
+    for number in range(sessions):
+        insert(conn, f"k:{number}", "k", 100, time.time())
+    insert(conn, "kept", None, 5, time.time())
+    conn.execute("UPDATE usage SET cleared = 1 WHERE client_id = 'k'")
+    conn.close()
+    assert storage_rows(path, EMPTY) == sessions + 1  # and the client's day
+    return path
+
+
+def prune(path):
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        return storage.apply_retention(conn, 1)
+    finally:
+        conn.close()
+
+
+def test_a_prune_deletes_only_totals_with_nothing_in_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "RETENTION_BATCH_ROWS", 3)
+    monkeypatch.setattr(storage, "RETENTION_PAUSE_SEC", 0)
+    path = emptied(tmp_path / "ledger.db")
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("UPDATE usage_totals SET prompt_tokens = 4 WHERE target = 'k:5'")  # drift
+    kept = conn.execute("SELECT * FROM usage_totals WHERE rows != 0 ORDER BY 1, 2, 3").fetchall()
+    assert prune(path).usage_pruned == 0
+    assert conn.execute(
+        "SELECT * FROM usage_totals WHERE rows != 0 ORDER BY 1, 2, 3").fetchall() == kept
+    assert conn.execute("SELECT target FROM usage_totals WHERE rows = 0").fetchall() == [("k:5",)]
+    [(key, _, expected)] = storage.usage_totals_drift(conn)
+    assert key == ("session", "k:5", -1) and expected is None
+    conn.close()
+
+
+def test_a_total_used_again_before_its_deletion_is_kept(tmp_path, monkeypatch):
+    path = emptied(tmp_path / "ledger.db")
+    writer = sqlite3.connect(path, isolation_level=None)
+    used = []
+
+    def call(stop):  # the keys have been read, and nothing holds the lock
+        used.append(insert(writer, "k:3", "k", 70, time.time()))
+
+    monkeypatch.setattr(storage, "_let_writers_in", call)
+    prune(path)
+    writer.close()
+    assert len(used) == 1 and storage_rows(path, EMPTY) == 0
+    assert storage_rows(path, "SELECT cost_nano FROM usage_totals WHERE target = 'k:3'") == 70
+    assert_exact(path, time.time())
+
+
+def test_deleting_empty_totals_is_bounded_work_in_each_transaction(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "RETENTION_BATCH_ROWS", 20)
+    monkeypatch.setattr(storage, "RETENTION_PAUSE_SEC", 0)
+    largest = []
+    for sessions in (200, 2000):
+        path = emptied(tmp_path / f"{sessions}.db", sessions)
+        tracker = open_tracker(monkeypatch, path)
+        work = steps_of(tracker, partial(tracker.apply_retention, 1))
+        assert storage_rows(path, EMPTY) == 0 and len(work) >= sessions / 20
+        largest.append(max(work))
+    assert largest[1] <= 1.5 * largest[0], largest
+
+
+def test_a_rebuild_leaves_no_empty_total(tmp_path):
+    path = emptied(tmp_path / "ledger.db")
+    conn = sqlite3.connect(path, isolation_level=None)
+    storage.repair_usage_totals(conn)
+    conn.close()
+    assert storage_rows(path, EMPTY) == 0
+    assert_exact(path, time.time())
+
+
+# --- Resets in several transactions (#92) ---
+
+
+def spender(path, rows=10):
+    """`rows` rows of session k:a, one cleared row, others of its client and of nobody."""
+    conn = ledger(path)
+    for number in range(rows):
+        insert(conn, "k:a", "k", 100 + number, MIDNIGHT + number, estimated=number % 2)
+    insert(conn, "k:a", "k", 9, MIDNIGHT, cleared=1)
+    insert(conn, "other", None, 1000, MIDNIGHT)
+    conn.close()
+    return path
+
+
+def reset(tracker, operation):
+    return tracker.reset("k:a") if operation == "reset" else tracker.reset_client("k")
+
+
+def uncleared(path):
+    return storage_rows(path, "SELECT COUNT(*) FROM usage WHERE client_id = 'k' AND cleared = 0")
+
+
+RESETS = pytest.mark.parametrize("operation", ["reset", "reset_client"])
+
+
+@RESETS
+def test_a_reset_in_batches_ends_as_one_transaction_would(tmp_path, monkeypatch, clock, operation):
+    clock.now = MIDNIGHT + 3600
+    found, pauses = [], []
+    for batch in (5000, 3):
+        path = busy_ledger(tmp_path / f"{batch}.db", 200)
+        tracker = open_tracker(monkeypatch, path)
+        tracker.set_session_cap("k:busy", 0.5)
+        held = tracker.reserve("k:busy", 0.01, rates=RATES, ttl_sec=60)
+        conn = sqlite3.connect(path, isolation_level=None)
+        conn.execute("UPDATE reservations SET expires_at = 1, id = 'held' WHERE id = ?", (held,))
+        conn.execute("INSERT INTO budget_alerts VALUES ('session', 'k:busy', 'session', '', 80, 1)")
+        conn.close()
+        between_batches(monkeypatch, lambda: pauses.append(None), batch=batch)
+        status = tracker.reset("k:busy") if operation == "reset" else tracker.reset_client("k")
+        assert_exact(path, clock.now)
+        found.append((status, storage_dump(path)))
+    assert len(pauses) > 20  # all of them in the second run
+    assert found[0] == found[1]
+
+
+def storage_dump(path):
+    """The ledger's content, without when it was made."""
+    return [line for line in dump(path) if '"schema_migrations"' not in line]
+
+
+@RESETS
+def test_a_small_reset_is_one_transaction(tmp_path, monkeypatch, operation):
+    tracker = open_tracker(monkeypatch, spender(tmp_path / "ledger.db", rows=10))
+    between_batches(monkeypatch, lambda: pytest.fail("paused"), batch=11)
+    assert len(steps_of(tracker, partial(reset, tracker, operation))) == 1
+    assert uncleared(tmp_path / "ledger.db") == 0
+
+
+@RESETS
+def test_a_call_settled_between_batches_stays_counted(tmp_path, monkeypatch, operation):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    costs = []
+
+    def call():
+        held = tracker.reserve("k:a", 0.01, rates=RATES, ttl_sec=60)
+        costs.append(tracker.commit(held, TokenUsage(prompt_tokens=100)).cost_gbp)
+
+    between_batches(monkeypatch, call)
+    reset(tracker, operation)
+    assert len(costs) == 3  # 10 rows, 3 at a time
+    status = tracker.check_budget("k:a")
+    assert budget_store.to_nano(status.spent_gbp) == budget_store.to_nano(sum(costs))
+    assert status.client_daily_spent_gbp == status.spent_gbp
+    assert_exact(path, time.time())
+
+
+def fold_once(path):
+    """An action for between_batches: the first time, prune every old row."""
+    newest = []
+
+    def prune():
+        if newest:
+            return
+        newest.append(storage_rows(path, "SELECT MAX(id) FROM usage"))
+        conn = sqlite3.connect(path, isolation_level=None)
+        assert storage.apply_retention(conn, 1).usage_pruned > 0
+        conn.close()
+
+    return prune, newest
+
+
+def test_a_prune_between_batches_hides_nothing_from_a_reset(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    prune, newest = fold_once(path)
+    between_batches(monkeypatch, prune)
+    tracker.reset_client("k")
+    # What was left had moved to summaries newer than the reset's first transaction.
+    assert storage_rows(path, f"SELECT COUNT(*) FROM usage WHERE id > {newest[0]}"
+                              " AND summary = 1 AND client_id = 'k' AND cleared = 1") > 0
+    assert uncleared(path) == 0 and tracker.check_budget("k:a").spent_gbp == 0
+    assert_exact(path, time.time())
+
+
+@RESETS
+def test_a_reset_that_fails_between_batches_can_be_finished(
+    tmp_path, monkeypatch, caplog, operation
+):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    tracker.set_session_cap("k:a", 0.5)
+
+    def fail():
+        raise OSError("disk full")
+
+    between_batches(monkeypatch, fail)
+    with pytest.raises(budget_store.PartialReset) as stopped:
+        reset(tracker, operation)
+    assert stopped.value.rows == 3 and isinstance(stopped.value.__cause__, OSError)
+    assert "stopped after 3 usage rows were cleared (OSError): run it again" in caplog.text
+    assert uncleared(path) == 7
+    assert tracker.check_budget("k:a").cap_gbp == 0.5  # until the reset is complete
+    assert_exact(path, time.time())
+    between_batches(monkeypatch, lambda: None)
+    reset(tracker, operation)
+    assert uncleared(path) == 0 and tracker.check_budget("k:a").cap_gbp == 1000
+    assert_exact(path, time.time())
+
+
+STALLED_RESET = CHILD + """
+from core import storage
+
+def stall():
+    open(sys.argv[1], "w").close()
+    time.sleep(120)
+
+storage.BULK_BATCH_ROWS = 3
+storage._bulk_pause = stall
+budget_store.get_tracker().reset_client("k")
+"""
+
+
+def test_a_reset_killed_between_batches_can_be_finished(tmp_path, monkeypatch):
+    path, signal_file = spender(tmp_path / "ledger.db"), tmp_path / "between"
+    tracker = open_tracker(monkeypatch, path)
+    process = child(STALLED_RESET, path, signal_file)
+    try:
+        deadline = time.monotonic() + 60
+        while not signal_file.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        process.kill()
+        process.communicate(timeout=30)
+    assert uncleared(path) == 7
+    assert_exact(path, time.time())
+    tracker.reset_client("k")
+    assert uncleared(path) == 0
+    assert_exact(path, time.time())
+
+
+@pytest.mark.parametrize("operation", ["reset", "reset_client", "write_off"])
+def test_batched_transactions_do_not_grow_with_the_rows(tmp_path, monkeypatch, operation):
+    between_batches(monkeypatch, lambda: None, batch=40)
+    largest = []
+    for rows in (1000, 8000):
+        tracker = open_tracker(monkeypatch, busy_ledger(tmp_path / f"{rows}.db", rows))
+        work = steps_of(tracker, {
+            "reset": partial(tracker.reset, "k:busy"),
+            "reset_client": partial(tracker.reset_client, "k"),
+            "write_off": partial(tracker.write_off_estimated, apply=True),
+        }[operation])
+        assert len(work) > rows / 10 / 40
+        largest.append(max(work))
+    assert largest[1] <= 1.5 * largest[0], largest
+
+
+def test_a_reservation_settled_between_batches_stays_cleared(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db")
+    tracker = open_tracker(monkeypatch, path)
+    late = [tracker.reserve("k:a", 0.01, rates=RATES, ttl_sec=0.001)]
+    time.sleep(0.01)  # it has expired: spend from before the reset
+
+    def settle():
+        if late:
+            tracker.commit(late.pop(), TokenUsage(prompt_tokens=100))
+
+    between_batches(monkeypatch, settle)
+    assert tracker.reset("k:a").spent_gbp == 0 and not late
+    assert tracker.check_budget("k:a").spent_gbp == 0
+    assert_exact(path, time.time())
+
+
+def test_a_waiting_call_gets_the_lock_between_batches(tmp_path, monkeypatch):
+    path = spender(tmp_path / "ledger.db", rows=40)
+    tracker = open_tracker(monkeypatch, path)
+    monkeypatch.setattr(storage, "BULK_BATCH_ROWS", 1)  # with the product's own pause
+    real, batches, holding = tracker._transaction, [], threading.Event()
+    clearing = threading.Thread(target=tracker.reset, args=("k:a",))
+
+    def slow(mode="IMMEDIATE"):
+        @contextmanager
+        def transaction():
+            with real(mode) as db:
+                if threading.current_thread() is clearing:
+                    batches.append(None)
+                    holding.set()
+                    time.sleep(0.03)
+                yield db
+
+        return transaction()
+
+    monkeypatch.setattr(tracker, "_transaction", slow)
+    clearing.start()
+    assert holding.wait(10)
+    held = tracker.reserve("w", 0.01, rates=RATES, ttl_sec=60)
+    admitted = len(batches)
+    tracker.commit(held, TokenUsage(prompt_tokens=100))
+    clearing.join(timeout=60)
+    assert len(batches) == 41 and admitted <= 10, (admitted, len(batches))
+    assert_exact(path, time.time())
+
+
+# --- The check-totals command (#92) ---
+
+
+def check_totals(path, *options):
+    return subprocess.run(
+        [sys.executable, "-m", "core.storage", "check-totals", "--db", str(path), *options],
+        cwd=PROJECT_ROOT, env=os.environ, capture_output=True, text=True, timeout=60,
+    )
+
+
+def test_check_totals_on_an_exact_ledger_changes_nothing(figures):
+    before = dump(figures)
+    result = check_totals(figures)
+    assert (result.returncode, result.stdout) == (0, "Usage totals are exact.\n"), result.stderr
+    assert dump(figures) == before
+
+
+BROKEN = {
+    "drift": (
+        ["UPDATE usage_totals SET cost_nano = cost_nano + 5 WHERE scope = 'session' AND target = 'k:a'"],
+        "session k:a: cost_nano 1505, expected 1500",
+    ),
+    "missing trigger": (
+        ["DROP TRIGGER usage_totals_insert",
+         "INSERT INTO usage (session_id, prompt_tokens, candidates_tokens, thoughts_tokens,"
+         " cost_nano) VALUES ('uncounted', 1, 1, 1, 40)"],
+        "session uncounted: cost_nano missing, expected 40",
+    ),
+    "altered trigger": (
+        ["DROP TRIGGER usage_no_rekey",
+         storage._USAGE_TRIGGERS["usage_no_rekey"].replace("cannot be changed", "may not")],
+        "usage_no_rekey was altered",
+    ),
+    "missing table": (
+        [*(f"DROP TRIGGER {name}" for name in storage._USAGE_TRIGGERS), "DROP TABLE usage_totals"],
+        "usage_totals is missing",
+    ),
+}
+
+
+@pytest.fixture(params=list(BROKEN))
+def broken(request, figures):
+    """A ledger whose totals cannot be trusted, and what the check must say of it."""
+    statements, message = BROKEN[request.param]
+    conn = sqlite3.connect(figures, isolation_level=None)
+    for statement in statements:
+        conn.execute(statement)
+    conn.close()
+    return figures, message
+
+
+def test_check_totals_reports_a_problem_and_changes_nothing(broken):
+    path, message = broken
+    before = dump(path)
+    result = check_totals(path)
+    assert result.returncode == 3, result.stderr
+    assert message in result.stdout and "--repair" in result.stdout
+    assert "stop the servers first" in result.stdout
+    assert dump(path) == before
+
+
+def test_check_totals_repairs_a_problem(broken):
+    path, message = broken
+    conn = sqlite3.connect(path)
+    rows = conn.execute("SELECT * FROM usage").fetchall()
+    result = check_totals(path, "--repair")
+    assert result.returncode == 0, result.stderr
+    assert message in result.stdout and "Repaired:" in result.stdout
+    assert conn.execute("SELECT * FROM usage").fetchall() == rows
+    assert storage.check_usage_totals(conn) == ([], [])
+    conn.close()
+    assert check_totals(path).stdout == "Usage totals are exact.\n"
+
+
+def test_a_repair_prints_the_problem_before_it_logs_the_repair(broken):
+    path, message = broken
+    result = subprocess.run(
+        [sys.executable, "-m", "core.storage", "check-totals", "--repair", "--db", str(path)],
+        cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+    )
+    steps = [message, "were added up again", "Repaired:"]
+    places = [result.stdout.find(step) for step in steps]
+    assert -1 not in places and places == sorted(places), result.stdout
+
+
+def test_repairing_an_exact_ledger_needs_no_write_lock(figures):
+    with write_lock(figures):
+        result = check_totals(figures, "--repair")
+    assert (result.returncode, result.stdout) == (0, "Usage totals are exact.\n"), result.stderr
+
+
+def test_check_totals_sees_no_drift_beside_a_writer(figures, monkeypatch):
+    """The totals and the rows are read by two statements: a call that commits between
+    them must not look like drift.
+    """
+    writer = sqlite3.connect(figures, isolation_level=None)
+    written = []
+
+    class Slow(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == storage._EXPECTED_TOTALS:
+                written.append(insert(writer, "k:a", "k", 5))
+            return super().execute(sql, parameters)
+
+    conn = sqlite3.connect(figures, isolation_level=None, factory=Slow)
+    for _ in range(3):
+        assert storage.check_usage_totals(conn) == ([], [])
+    assert len(written) == 3 and not conn.in_transaction
+    conn.close()
+    writer.close()
+    assert_exact(figures, MIDNIGHT + 3600)
+
+
+def test_a_repair_refuses_a_row_that_is_not_whole(figures):
+    conn = sqlite3.connect(figures, isolation_level=None)
+    for name in storage._USAGE_TRIGGERS:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("UPDATE usage SET cost_nano = 0.5 WHERE id = 3")
+    conn.close()
+    before = dump(figures)
+    result = check_totals(figures, "--repair")
+    assert result.returncode == 1 and "usage row 3 holds a non-integer amount" in result.stderr
+    assert dump(figures) == before
+
+
+@pytest.mark.parametrize("case", ["old schema", "mistyped path"])
+def test_check_totals_refuses_what_is_no_current_ledger(tmp_path, case):
+    path = tmp_path / "ledger.db"
+    if case == "old schema":
+        create_v1_database(path, V2_DUMP)
+        before = dump(path)
+    result = check_totals(path, "--repair")
+    assert result.returncode == 1, result.stdout
+    if case == "old schema":
+        assert f"needs schema version {storage.CURRENT_SCHEMA_VERSION}" in result.stderr
+        assert dump(path) == before
+    else:
+        assert "does not exist" in result.stderr and not list(tmp_path.glob("ledger.db*"))
+
+
 # --- T16: the scale script (#59), run small ---
 
 
@@ -920,6 +1393,33 @@ def test_the_scale_script_runs_small_and_reports_no_loss(tmp_path):
     assert [size["rows"] for size in found["steps"]] == [0, 2000]
     [run] = found["runs"]
     assert run["pairs"] > 0 and run["oracle"] is True
+
+
+def test_the_scale_script_checks_the_totals_of_sessions(tmp_path):
+    """Wrong tokens of one session of the run: no client or global total shows them."""
+    repo = tmp_path / "checkout"
+    shutil.copytree(PROJECT_ROOT / "core", repo / "core",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    with (repo / "core" / "budget_store.py").open("a") as code:
+        code.write(
+            "\n\n_sound = _usage_totals\n\n\n"
+            "def _usage_totals(db, column, value='', since=None):\n"
+            "    found = _sound(db, column, value, since)\n"
+            "    if column == 'session_id' and value.startswith('load:') and value.endswith('n3'):\n"
+            "        return (*found[:2], found[2] + 1, *found[3:])\n"
+            "    return found\n"
+        )
+    process = subprocess.run(
+        [sys.executable, "scripts/measure_ledger_scale.py", str(tmp_path / "scale"),
+         "--repo", str(repo), "--rows", "0", "--seconds", "2", "--processes", "1",
+         "--threads", "1", "--runs", "1", "--json"],
+        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=600,
+    )
+    assert process.returncode == 1, process.stderr
+    found = json.loads(process.stdout)
+    assert (found["lost"], found["drift"], found["errors"]) == (0, 0, 0), found
+    [run] = found["runs"]
+    assert found["ok"] is False and run["oracle"] is False and run["cpu_sec"] > 0
 
 
 def test_the_scale_script_fails_when_a_writer_thread_dies(tmp_path):

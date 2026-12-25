@@ -11,7 +11,7 @@ import pytest
 from app.main import app, lifespan
 from core import auth, budget_store
 from core.schemas import BudgetAlert, BudgetStatus, TokenUsage
-from storage_helpers import RATES, reserve
+from storage_helpers import RATES, between_batches, reserve
 import test_auth
 from test_auth import TestClient, call, mcp_over_http, run
 
@@ -92,6 +92,121 @@ def test_an_alert_clears_when_use_falls_and_a_reset_raises_it_again(tracker):
     tracker.charge_estimated(reserve(tracker, "alice:s", 0.0009))
     assert len(alert_entries(tracker)) == 2
     assert [a for _, a in tracker.take_new_alerts("alice:s")][-1].scope == "session"
+
+
+def charge(tracker, session, amount):
+    tracker.charge_estimated(reserve(tracker, session, amount))
+
+
+RESET_SCOPES = pytest.mark.parametrize("scope", ["session", "client"])
+
+
+def reset(tracker, scope):
+    return tracker.reset("alice:s") if scope == "session" else tracker.reset_client("alice")
+
+
+@pytest.fixture
+def old_spend(monkeypatch, tracker, scope):
+    """Seven rows of spend at 84% of the scope's cap, its alert raised and collected."""
+    if scope == "client":
+        monkeypatch.setenv("SESSION_BUDGET_CAP_GBP", "100")
+        monkeypatch.setenv("CLIENT_DAILY_BUDGET_CAP_GBP", "0.001")
+    for _ in range(7):
+        charge(tracker, "alice:s", 0.00012)
+    assert [a.scope for _, a in tracker.take_new_alerts("alice:s")] == [scope]
+
+
+def in_the_last_gap(monkeypatch, action):
+    """Clear 3, 3 and 1 of the seven rows, and run action() before the last one."""
+    gaps = [action, lambda: None]
+    between_batches(monkeypatch, lambda: gaps.pop()())
+
+
+@RESET_SCOPES
+@pytest.mark.parametrize("settled", [True, False], ids=["settled", "in flight"])
+def test_spend_kept_by_a_reset_in_batches_raises_its_alert(
+    monkeypatch, tracker, scope, old_spend, settled
+):
+    """As if the call had come after the reset, which it was not cleared by."""
+    act = charge if settled else reserve
+
+    def outcome(run):
+        seen = len(alert_entries(tracker))
+        run()
+        return (
+            alert_entries(tracker)[seen:], [a for _, a in tracker.take_new_alerts("alice:s")],
+            alert_rows(tracker), tracker.check_budget("alice:s").alerts,
+        )
+
+    in_the_last_gap(monkeypatch, lambda: act(tracker, "alice:s", 0.00085))
+    batched = outcome(lambda: reset(tracker, scope))
+    between_batches(monkeypatch, lambda: None)
+
+    def reset_then_call():
+        with sqlite3.connect(tracker._path) as db:
+            db.execute("DELETE FROM reservations")  # a reset would keep the hold
+        reset(tracker, scope)
+        act(tracker, "alice:s", 0.00085)
+
+    assert batched == outcome(reset_then_call)
+    entries, events, markers, active = batched
+    assert len(entries) == len(markers) == 1 and events == active and len(active) == 1
+    assert active[0].scope == scope and active[0].pct == 85
+
+
+@RESET_SCOPES
+def test_an_alert_raised_during_a_reset_is_not_raised_twice(
+    monkeypatch, tracker, scope, old_spend
+):
+    with sqlite3.connect(tracker._path) as db:
+        db.execute("DELETE FROM budget_alerts")  # the call below raises it at once
+    seen = len(alert_entries(tracker))
+    in_the_last_gap(monkeypatch, lambda: charge(tracker, "alice:s", 0.00085))
+    reset(tracker, scope)
+    assert len(alert_entries(tracker)) == seen + 1
+    assert len(tracker.take_new_alerts("alice:s")) == len(alert_rows(tracker)) == 1
+
+
+@RESET_SCOPES
+@pytest.mark.parametrize("other", ["another client", "the same scope"])
+def test_a_second_reset_in_a_gap_does_not_double_an_alert(
+    monkeypatch, tracker, scope, old_spend, other
+):
+    """It deletes the newest marker, so the next one gets a rowid used before."""
+    if other == "another client":
+        charge(tracker, "bob:t", 0.00085)
+        with sqlite3.connect(tracker._path) as db:
+            db.execute("DELETE FROM budget_alerts WHERE target LIKE 'alice%'")
+        assert [row[1][:3] for row in alert_rows(tracker)] == ["bob"]
+    seen = len(alert_entries(tracker))
+
+    def reset_and_call():
+        if other == "another client":
+            tracker.reset_client("bob")
+        else:
+            reset(tracker, scope)
+        assert alert_rows(tracker) == []
+        charge(tracker, "alice:s", 0.00085)
+
+    in_the_last_gap(monkeypatch, reset_and_call)
+    reset(tracker, scope)
+    assert len(alert_entries(tracker)) == seen + 1
+    assert [a.scope for _, a in tracker.take_new_alerts("alice:s")] == [scope]
+    assert [row[0] for row in alert_rows(tracker)] == [scope]
+
+
+@RESET_SCOPES
+def test_a_reset_in_batches_rearms_an_alert_no_longer_active(
+    monkeypatch, tracker, scope, old_spend
+):
+    seen = len(alert_entries(tracker))
+    between_batches(monkeypatch, lambda: charge(tracker, "alice:s", 0.00001))
+    reset(tracker, scope)
+    assert alert_rows(tracker) == [] and tracker.take_new_alerts("alice:s") == []
+    assert len(alert_entries(tracker)) == seen
+    charge(tracker, "alice:s", 0.0008)
+    assert len(alert_entries(tracker)) == seen + 1
+    assert [a.scope for _, a in tracker.take_new_alerts("alice:s")] == [scope]
 
 
 def test_raising_a_cap_clears_its_alert(tracker):

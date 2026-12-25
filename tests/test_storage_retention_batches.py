@@ -264,6 +264,13 @@ def test_every_retention_statement_has_a_bounded_plan(tmp_path):
         "UPDATE usage SET": {by_rowid},
         "INSERT INTO usage": {()},
         "DELETE FROM usage": {by_rowid},
+        # Totals with no rows left: a page of keys in order, then each key.
+        "SELECT scope, target,": {
+            ("SEARCH usage_totals USING PRIMARY KEY ((scope,target,day)>(?,?,?))",),
+        },
+        "DELETE FROM usage_totals": {
+            ("SEARCH usage_totals USING PRIMARY KEY (scope=? AND target=? AND day=?)",),
+        },
     }
 
 

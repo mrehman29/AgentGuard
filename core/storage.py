@@ -41,6 +41,12 @@ RETENTION_PAUSE_SEC = 0.125
 # up only after this long without once getting the lock.
 RETENTION_POLL_SEC = 0.001
 RETENTION_LOCK_WAIT_SEC = 60.0
+# A reset or a write-off changes at most this many usage rows in one transaction, and
+# then lets go of the write lock for this long, so that calls get in between. Shorter
+# than a prune's pause: every writer of the ledger asks each millisecond (#59), and an
+# HTTP request is waiting for a reset.
+BULK_BATCH_ROWS = 5000
+BULK_PAUSE_SEC = 0.02
 # How long an upgrade, or the repair of a current ledger at start, asks for the
 # write lock (see begin_immediate). Shorter than UPGRADE_WAIT_SEC, so that a start
 # waiting for another one's upgrade outwaits it.
@@ -164,11 +170,7 @@ _V3_INDEXES = (
     # (written_off_at only so that the index alone answers the search for doubles.)
     " ON usage (session_id, cleared, client_id, estimated, created_at, written_off_at)"
     " WHERE summary = 1 AND written_off_at IS NULL",
-    # The global total, read for every status: summed from this narrow index.
-    "CREATE INDEX IF NOT EXISTS usage_counted ON usage (cost_nano)"
-    " WHERE written_off_at IS NULL",
-    # What a write-off may mark, so that it holds the write lock only briefly, and
-    # the estimated part of the global total.
+    # What a write-off may mark, so that it holds the write lock only briefly.
     "CREATE INDEX IF NOT EXISTS usage_estimated ON usage (created_at, cost_nano)"
     " WHERE estimated = 1 AND written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS model_blocks_open ON model_blocks (provider, model)"
@@ -235,9 +237,6 @@ _BASE_COLUMNS = {
 # once expired, in a UTC day and month. Older reservations get 0.0: in no period.
 _V5_RESERVATION_COLUMN = ("created_at", "REAL NOT NULL DEFAULT 0.0")
 _V5_INDEXES = (
-    # The global total of a period, summed from this narrow index.
-    "CREATE INDEX IF NOT EXISTS usage_counted_created ON usage (created_at, cost_nano)"
-    " WHERE written_off_at IS NULL",
     "CREATE INDEX IF NOT EXISTS usage_client_created ON usage (client_id, cleared, created_at)",
     "CREATE INDEX IF NOT EXISTS reservations_created_at ON reservations (created_at)",
     # What retention may fold. Since summaries carry their month (created_at > 0),
@@ -245,6 +244,9 @@ _V5_INDEXES = (
     "CREATE INDEX IF NOT EXISTS usage_prunable ON usage (created_at)"
     " WHERE written_off_at IS NULL AND summary = 0",
 )
+# Kept by ledgers from before #92, and read by nothing since usage_totals (v6): each
+# only made the ledger larger and its writes dearer.
+_DROPPED_INDEXES = ("usage_counted", "usage_counted_created")
 # Admin overrides of the caps, and of the alert threshold (cap_nano holds the
 # percentage for scope 'alert'). No row: the environment's value.
 _BUDGET_LIMITS = """CREATE TABLE IF NOT EXISTS budget_limits (
@@ -344,8 +346,10 @@ def _contribution(row: str, sign: str) -> str:
     return " ".join(statements)
 
 
-# The three that keep usage_totals, and a guard: INSERT OR REPLACE would remove the
-# old row without a delete trigger (recursive_triggers is off), so it is refused.
+# The three that keep usage_totals, and two guards. INSERT OR REPLACE, and UPDATE OR
+# REPLACE of an id, would remove the row that had the id without a delete trigger
+# (recursive_triggers is off), so they are refused. usage_no_rekey names no column:
+# SQLite does not fire BEFORE UPDATE OF id for SET rowid or SET _rowid_.
 # Written without IF NOT EXISTS, and compared at open, like _TRIGGERS.
 _USAGE_MAINTAINERS = ("usage_totals_insert", "usage_totals_update", "usage_totals_delete")
 _USAGE_TRIGGERS = {
@@ -367,6 +371,11 @@ _USAGE_TRIGGERS = {
         "CREATE TRIGGER usage_no_replace BEFORE INSERT ON usage"
         " WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM usage WHERE id = NEW.id)"
         " BEGIN SELECT RAISE(ABORT, 'usage rows cannot be replaced'); END"
+    ),
+    "usage_no_rekey": (
+        "CREATE TRIGGER usage_no_rekey BEFORE UPDATE ON usage"
+        " WHEN NEW.id IS NOT OLD.id"
+        " BEGIN SELECT RAISE(ABORT, 'usage row ids cannot be changed'); END"
     ),
 }
 
@@ -587,6 +596,10 @@ def _remove_sidecars(db_path: Path) -> None:
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
 
 
+# How long a restore waits for a backup file that another program has locked.
+BACKUP_LOCK_WAIT_SEC = 10.0
+
+
 def _copy_database(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
     source.backup(target)
 
@@ -676,6 +689,8 @@ def _is_current(conn: sqlite3.Connection) -> bool:
         {statement.split()[5] for statement in (*_V3_INDEXES, *_V5_INDEXES)}
         | {"model_blocks", "retention_window", "entries_request_id", *_V5_TABLES}
     )
+    if not names.isdisjoint(_DROPPED_INDEXES):
+        return False
     if not wanted <= names or any(
         not _defined_columns(table) <= _columns(conn, table) for table in _V3_TABLES
     ):
@@ -747,6 +762,8 @@ def _add_v5(conn: sqlite3.Connection) -> None:
         conn.execute(next(s for s in _V3_INDEXES if " usage_summary" in s))
     for statement in _V5_INDEXES:
         conn.execute(statement)
+    for name in _DROPPED_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
     conn.execute(_BUDGET_LIMITS)
     conn.execute(_BUDGET_ALERTS)
 
@@ -772,12 +789,16 @@ def rebuild_usage_totals(conn: sqlite3.Connection) -> None:
     conn.execute(f"INSERT INTO usage_totals ({', '.join(_TOTALS_COLUMNS)}) {_EXPECTED_TOTALS}")
 
 
-def usage_totals_drift(conn: sqlite3.Connection) -> list[tuple[tuple, tuple | None, tuple | None]]:
+# (key, kept, expected) of each key that differs.
+Drift = list[tuple[tuple, tuple | None, tuple | None]]
+
+
+def usage_totals_drift(conn: sqlite3.Connection) -> Drift:
     """Where usage_totals differs from the totals of the usage rows: (key, kept,
     expected) for each key, sorted. Empty when exact. Reads only.
 
-    A kept key with no rows and nothing in it (left by a reset, a write-off or a
-    prune) is not a difference; one with no rows but an amount is.
+    A kept key with no rows and nothing in it (left by a reset, until the next prune)
+    is not a difference; one with no rows but an amount is.
     """
     columns = ", ".join(_TOTALS_COLUMNS)
     kept = {row[:3]: row[3:] for row in conn.execute(f"SELECT {columns} FROM usage_totals")}
@@ -806,9 +827,8 @@ def direct_totals(
     """
     if column is None:
         period, args = ("", ()) if since is None else (" AND created_at >= ?", (since,))
-        index = "usage_counted" if since is None else "usage_counted_created"
         (spent,) = conn.execute(
-            f"SELECT COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY {index}"
+            "SELECT COALESCE(SUM(cost_nano), 0) FROM usage"
             f" WHERE written_off_at IS NULL{period}",
             args,
         ).fetchone()
@@ -864,11 +884,24 @@ def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
     problems = _usage_totals_problems(conn)
     if not upgrading and not problems:
         return
-    if problems and not upgrading:
+    if problems == ["usage_no_rekey is missing"] and not upgrading:
+        # A version 6 ledger from before #92 has never had it: nothing was damaged.
+        logger.warning(
+            "the ledger has no usage_no_rekey guard; it is added, and the usage totals"
+            " are added up again from the usage rows"
+        )
+    elif problems and not upgrading:
         logger.error(
             "the ledger's usage totals cannot be trusted (%s); they are added up again"
             " from the usage rows", "; ".join(problems),
         )
+    _recreate_usage_totals(conn)
+
+
+def _recreate_usage_totals(conn: sqlite3.Connection) -> None:
+    """Make usage_totals and its triggers as this version defines them, and add the
+    totals up from the rows, in the caller's transaction. Reads every usage row.
+    """
     table = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_totals'"
     ).fetchone()
@@ -882,6 +915,35 @@ def _add_v6(conn: sqlite3.Connection, *, upgrading: bool) -> None:
     rebuild_usage_totals(conn)
     for ddl in _USAGE_TRIGGERS.values():
         conn.execute(ddl)
+
+
+def check_usage_totals(conn: sqlite3.Connection) -> tuple[list[str], Drift]:
+    """What is wrong with the table and triggers of the usage totals, and where the
+    totals differ from the rows. Both empty when exact. Takes no write lock.
+
+    One read transaction, so that writers at work do not look like a difference.
+    """
+    conn.execute("BEGIN")
+    with _commit_or_roll_back(conn):
+        problems = _usage_totals_problems(conn)
+        if any(problem.split()[0] == "usage_totals" for problem in problems):
+            return problems, []  # no table to compare
+        return problems, usage_totals_drift(conn)
+
+
+def repair_usage_totals(conn: sqlite3.Connection) -> None:
+    """Recreate the usage totals and their triggers from the usage rows, which are not
+    changed. One write transaction that reads every row: calls wait for it.
+    """
+    begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
+    with _commit_or_roll_back(conn):
+        _recreate_usage_totals(conn)
+    problems, drift = check_usage_totals(conn)
+    if problems or drift:
+        raise ValueError(
+            "the usage totals are still not those of the rows after a repair:"
+            f" {'; '.join(problems) or f'{len(drift)} keys differ'}"
+        )
 
 
 def _rebuild(conn: sqlite3.Connection, table: str, expressions: dict[str, str]) -> None:
@@ -1212,6 +1274,43 @@ def _merge_duplicate_summaries(conn: sqlite3.Connection, stop: threading.Event) 
                 room -= max(len(summaries), 1)
 
 
+# A key of usage_totals whose rows have all gone. One with no rows but an amount is
+# drift: it is kept, for a check to report.
+_EMPTY_TOTALS = " AND ".join(f"{column} = 0" for column in _TOTALS_COLUMNS[3:])
+
+
+def _drop_empty_totals(conn: sqlite3.Connection, stop: threading.Event) -> None:
+    """Delete the usage_totals keys that prunes and resets left with nothing in them.
+    A trigger creates a key again when a row needs it.
+    """
+    after: tuple = ("", "", 0)  # before every key: no scope is empty
+    while True:
+        limit = RETENTION_BATCH_ROWS
+        # Read without the write lock, each page from where the last one ended.
+        keys = conn.execute(
+            "SELECT scope, target, day FROM usage_totals"
+            f" WHERE (scope, target, day) > (?, ?, ?) AND {_EMPTY_TOTALS}"
+            " ORDER BY scope, target, day LIMIT ?",
+            (*after, limit),
+        ).fetchall()
+        if not keys:
+            return
+        _let_writers_in(stop)
+        if not _begin_retention(conn, stop):
+            return
+        with _commit_or_roll_back(conn):
+            for key in keys:
+                # Asked again under the lock: a call may have used the key since.
+                conn.execute(
+                    "DELETE FROM usage_totals WHERE scope = ? AND target = ? AND day = ?"
+                    f" AND {_EMPTY_TOTALS}",
+                    key,
+                )
+        if len(keys) < limit:
+            return
+        after = keys[-1]
+
+
 def _begin_retention(conn: sqlite3.Connection, stop: threading.Event) -> bool:
     """Take the write lock, polling for it. False if stop was set first."""
     return begin_immediate(conn, RETENTION_LOCK_WAIT_SEC, stop)
@@ -1231,7 +1330,7 @@ def apply_retention(
     estimated, UTC month), whose created_at is the start of that month, so that a
     month's total is kept. Written-off rows are left as they are. Other rows with created_at = 0 (legacy v1) are never
     deleted, and neither is any reservation: an expired one can still be committed
-    by a late call.
+    by a late call. Usage totals left with no rows are deleted.
 
     The work is a series of short transactions, each of which leaves every total as
     it was. After an error or a kill, what was committed stays and the next run does
@@ -1273,12 +1372,31 @@ def _prune(conn: sqlite3.Connection, retention_days: int, stop: threading.Event)
 
     if not stop.is_set():
         _merge_duplicate_summaries(conn, stop)
+    if not stop.is_set():
+        _drop_empty_totals(conn, stop)
 
     return RetentionStats(
         entries_pruned=entries_pruned,
         usage_pruned=usage_pruned,
         cost_archived_gbp=cost_archived_nano / NANO_PER_GBP,
     )
+
+
+# Which usage rows a reset or a write-off in several transactions may change, given the
+# newest id of its first one: not the spend settled after it began, but any summary,
+# since a prune at work may fold older rows into a new one. A prune folds only rows at
+# least a day old, so a summary holds no new spend.
+IN_THIS_RUN = "(id <= ? OR summary = 1)"
+
+
+def newest_usage_id(conn: sqlite3.Connection) -> int:
+    """0 without rows. Ids only grow: a deleted one is not used again."""
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM usage").fetchone()[0])
+
+
+def _bulk_pause() -> None:
+    """Called between two transactions of a reset or a write-off, with no lock held."""
+    time.sleep(BULK_PAUSE_SEC)
 
 
 @dataclass(frozen=True)
@@ -1332,54 +1450,115 @@ def write_off_estimated(
     usage settled, and reservations expired, before that time; retention
     summaries carry only their month, so they are then left out.
 
-    The operator does this after checking the provider's bill.
+    The operator does this after checking the provider's bill. Applied, it is a
+    series of transactions of at most BULK_BATCH_ROWS usage rows, all marked with the
+    same time. After an error or a kill the committed ones stay and are logged; another
+    run does the rest, and marks nothing twice.
     """
+    usage = "estimated = 1 AND written_off_at IS NULL"
+    usage_args: tuple = ()
+    if before is not None:
+        # Summaries are left out: since v5 they carry their month, not a time.
+        usage += " AND summary = 0 AND created_at > 0 AND created_at < ?"
+        usage_args = (before,)
     if apply:
-        begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
-    else:
-        conn.execute("BEGIN")
+        return _apply_write_off(conn, usage, usage_args, before)
+
+    conn.execute("BEGIN")
     with _commit_or_roll_back(conn):
         now = time.time()
-        usage = "estimated = 1 AND written_off_at IS NULL"
-        usage_args: tuple = ()
-        held = (
-            "expires_at <= ? AND written_off_at IS NULL"
-            " AND amount_nano > COALESCE(measured_nano, 0)"
-        )
-        held_args: tuple = (now,)
-        if before is not None:
-            # Summaries are left out: since v5 they carry their month, not a time.
-            usage += " AND summary = 0 AND created_at > 0 AND created_at < ?"
-            usage_args = (before,)
-            held += " AND expires_at < ?"
-            held_args = (now, before)
         # Named: the period indexes of v5 match these rows too, and hold all the others.
         rows, row_nano = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(cost_nano), 0) FROM usage INDEXED BY usage_estimated"
             f" WHERE {usage}",
             usage_args,
         ).fetchone()
-        reservations, held_nano = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
-            f" FROM reservations WHERE {held}",
-            held_args,
-        ).fetchone()
-        if apply:
-            conn.execute(
-                f"UPDATE usage INDEXED BY usage_estimated SET written_off_at = ? WHERE {usage}",
-                (now, *usage_args),
-            )
-            conn.execute(
-                f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *held_args)
-            )
-    result = WriteOff(rows + reservations, row_nano + held_nano, now, apply)
+        reservations, held_nano = _expired_estimates(conn, now, before, apply=False)
+    return WriteOff(rows + reservations, row_nano + held_nano, now, False)
+
+
+def _expired_estimates(
+    conn: sqlite3.Connection, now: float, before: float | None, *, apply: bool
+) -> tuple[int, int]:
+    """Count and sum of the estimated part of reservations expired at now, and before
+    that time if given. With apply they are marked as written off at now.
+    """
+    held = (
+        "expires_at <= ? AND written_off_at IS NULL"
+        " AND amount_nano > COALESCE(measured_nano, 0)"
+    )
+    args: tuple = (now,)
+    if before is not None:
+        held += " AND expires_at < ?"
+        args = (now, before)
+    count, total = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_nano - COALESCE(measured_nano, 0)), 0)"
+        f" FROM reservations WHERE {held}",
+        args,
+    ).fetchone()
     if apply:
-        logger.warning(
-            "wrote off estimated spend at %s (before: %s): %d records, %.9f GBP",
-            _iso(now), "no limit" if before is None else _iso(before),
-            result.records, result.total_nano / NANO_PER_GBP,
-        )
-    return result
+        conn.execute(f"UPDATE reservations SET written_off_at = ? WHERE {held}", (now, *args))
+    return count, total
+
+
+def _apply_write_off(
+    conn: sqlite3.Connection, usage: str, usage_args: tuple, before: float | None
+) -> WriteOff:
+    """The write-off itself, of the usage rows that match usage (see BULK_BATCH_ROWS)."""
+    limits = "no limit" if before is None else _iso(before)
+    now = 0.0
+    high = 0
+    records = total_nano = 0  # committed
+    started = False
+    try:
+        while True:
+            begin_immediate(conn, RETENTION_LOCK_WAIT_SEC)
+            with _commit_or_roll_back(conn):
+                count = amount = 0
+                if not started:
+                    now = time.time()
+                    high = newest_usage_id(conn)
+                    count, amount = _expired_estimates(conn, now, before, apply=True)
+                limit = BULK_BATCH_ROWS
+                # Named: the period indexes match these rows too, and hold all the others.
+                found = conn.execute(
+                    "SELECT id, cost_nano FROM usage INDEXED BY usage_estimated"
+                    f" WHERE {usage} AND {IN_THIS_RUN} LIMIT ?",
+                    (*usage_args, high, limit),
+                ).fetchall()
+                conn.executemany(
+                    "UPDATE usage SET written_off_at = ? WHERE id = ?",
+                    [(now, row_id) for row_id, _ in found],
+                )
+            started = True
+            records += count + len(found)
+            total_nano += amount + sum(cost for _, cost in found)
+            if len(found) < limit:
+                break
+            logger.warning(
+                "write-off at %s (before: %s): %d records, %.9f GBP written off so far",
+                _iso(now), limits, records, total_nano / NANO_PER_GBP,
+            )
+            _bulk_pause()
+    except BaseException:  # Ctrl-C too: the operator must know what was done
+        if started:
+            retry = (
+                "a plain rerun does the rest, but also writes off what was estimated"
+                " since that time: look at a run without --apply first"
+                if before is None
+                else f"run it again with the same --before ({_iso(before)}) to do the rest"
+            )
+            logger.error(
+                "the write-off started at %s stopped after %d records, %.9f GBP, which"
+                " stay written off: %s",
+                _iso(now), records, total_nano / NANO_PER_GBP, retry,
+            )
+        raise
+    logger.warning(
+        "wrote off estimated spend at %s (before: %s): %d records, %.9f GBP",
+        _iso(now), limits, records, total_nano / NANO_PER_GBP,
+    )
+    return WriteOff(records, total_nano, now, True)
 
 
 @dataclass(frozen=True)
@@ -1723,60 +1902,96 @@ def backup_database(src_db_path: Path | str, dest_backup_path: Path | str) -> Pa
     return dest
 
 
-def _verify_backup(backup: Path) -> None:
-    conn = sqlite3.connect(backup, timeout=10.0)
+@contextmanager
+def _staged_backup(backup: Path, target: Path) -> Iterator[sqlite3.Connection]:
+    """A verified private copy of backup, beside target, open for as long as needed.
+
+    What is verified is what is installed: backup is opened once, so replacing or
+    changing it after that has no effect. The copy is removed at the end; a kill can
+    leave it behind (<target>.tmp.*, mode 0600).
+    """
+    staging = _private_temp(target)
     try:
-        row = conn.execute("PRAGMA integrity_check").fetchone()
-        if not row or row[0] != "ok":
-            raise ValueError(f"Backup file failed integrity check: {row}")
-
-        version = get_schema_version(conn)
-        if version not in range(CURRENT_SCHEMA_VERSION + 1):
-            raise ValueError(f"Unsupported backup schema version: {version}")
-
-        tables = dict(_BASE_COLUMNS)
-        if version >= 3:
-            tables |= {table: _defined_columns(table) for table in _V3_TABLES}
-            tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
-        if version >= 4:
-            tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
-            tables["retention_window"] = {"id", "cutoff"}
-        if version >= 5:
-            tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
-            tables |= _V5_TABLES
-        if version >= 6:
-            tables["usage_totals"] = set(_TOTALS_COLUMNS)
-        for table, base in tables.items():
-            if not _table_exists(conn, table):
-                raise ValueError(f"Backup file missing required table: {table}")
-            required = set(base)
-            if version == 2:
-                # summary is added by the upgrade if it is absent.
-                required |= {c for t, c, _ in _V2_COLUMNS if t == table and c != "summary"}
-            missing = required - _columns(conn, table)
-            if missing:
-                raise ValueError(
-                    f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
-                )
-        if version >= 4:
-            _triggers_to_create(conn)
-        if version >= 6:
-            _check_backup_totals(conn, backup)
+        staged = sqlite3.connect(staging, timeout=10.0, isolation_level=None)
+        try:
+            # rw: a path that has gone is an error, not a new empty file.
+            source = sqlite3.connect(
+                f"{backup.as_uri()}?mode=rw", uri=True, timeout=BACKUP_LOCK_WAIT_SEC,
+                isolation_level=None,
+            )
+            try:
+                _lock_for_reading(source, backup)
+                _copy_database(source, staged)
+            finally:
+                source.close()
+            _verify_backup(staged, backup)
+            yield staged
+        finally:
+            staged.close()
     finally:
-        conn.close()
+        staging.unlink(missing_ok=True)
+        _remove_sidecars(staging)
 
 
-# How to restore a backup whose usage totals cannot be trusted: without the usage
-# triggers, the next start creates them and adds the totals up again from the rows.
+def _lock_for_reading(source: sqlite3.Connection, backup: Path) -> None:
+    """Start a read transaction, kept until source is closed: nobody can then lock the
+    file against the copy. SQLite's backup API would wait for such a lock for ever.
+    """
+    try:
+        source.execute("BEGIN")
+        source.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise
+        raise LedgerInUse(f"Backup file is locked by another program: {backup}: {exc}") from exc
+
+
+def _verify_backup(conn: sqlite3.Connection, backup: Path) -> None:
+    """Refuse a copy that cannot be restored. backup is only named in the errors."""
+    row = conn.execute("PRAGMA integrity_check").fetchone()
+    if not row or row[0] != "ok":
+        raise ValueError(f"Backup file failed integrity check: {row}")
+
+    version = get_schema_version(conn)
+    if version not in range(CURRENT_SCHEMA_VERSION + 1):
+        raise ValueError(f"Unsupported backup schema version: {version}")
+
+    tables = dict(_BASE_COLUMNS)
+    if version >= 3:
+        tables |= {table: _defined_columns(table) for table in _V3_TABLES}
+        tables["model_blocks"] = {"id", "provider", "model", "cleared_at"}
+    if version >= 4:
+        tables["entries"] = tables["entries"] | {name for name, _ in _V4_ENTRY_COLUMNS}
+        tables["retention_window"] = {"id", "cutoff"}
+    if version >= 5:
+        tables["reservations"] = tables["reservations"] | {_V5_RESERVATION_COLUMN[0]}
+        tables |= _V5_TABLES
+    if version >= 6:
+        tables["usage_totals"] = set(_TOTALS_COLUMNS)
+    for table, base in tables.items():
+        if not _table_exists(conn, table):
+            raise ValueError(f"Backup file missing required table: {table}")
+        required = set(base)
+        if version == 2:
+            # summary is added by the upgrade if it is absent.
+            required |= {c for t, c, _ in _V2_COLUMNS if t == table and c != "summary"}
+        missing = required - _columns(conn, table)
+        if missing:
+            raise ValueError(
+                f"Backup table {table} is missing columns: {', '.join(sorted(missing))}"
+            )
+    if version >= 4:
+        _triggers_to_create(conn)
+    if version >= 6:
+        _check_backup_totals(conn, backup)
+
+
+# How to restore a backup whose usage totals cannot be trusted.
 _TOTALS_RECOVERY = (
-    "Restore an older backup, or make a copy of this one, drop its four usage triggers"
-    " in the copy and restore the copy: the next start creates them again and adds the"
-    " totals up from the usage rows. To drop them: python -c \"import sqlite3; c ="
-    " sqlite3.connect('COPY'); [c.execute('DROP TRIGGER IF EXISTS ' + t) for t in"
-    " ('usage_totals_insert', 'usage_totals_update', 'usage_totals_delete',"
-    " 'usage_no_replace')]\" (or: sqlite3 COPY 'DROP TRIGGER IF EXISTS"
-    " usage_totals_insert; DROP TRIGGER IF EXISTS usage_totals_update; DROP TRIGGER IF"
-    " EXISTS usage_totals_delete; DROP TRIGGER IF EXISTS usage_no_replace')."
+    "Restore an older backup, or repair a copy of this one and restore the copy: copy the"
+    " file to COPY, then run python -m core.storage check-totals --repair --db COPY, which"
+    " adds the totals up again from the usage rows. It leaves a lock file, COPY.lock, which"
+    " can be deleted after the restore."
 )
 
 
@@ -1822,7 +2037,34 @@ def _open_exclusive(target: Path) -> sqlite3.Connection:
     return conn
 
 
-def _replace_unreadable(backup: Path, target: Path, pre_bak: Path) -> None:
+def _install_new(staged: sqlite3.Connection, target: Path) -> None:
+    """Make the staged copy the ledger at target, which must not exist.
+
+    The file itself is linked into place, so the ledger is not copied again.
+    """
+    staging = _get_db_file_path(staged)
+    if staging is None:
+        raise ValueError("The staged backup is not a file.")
+    staged.close()  # folds in and removes its WAL: the file is then complete
+    if not target.exists():
+        _remove_sidecars(target)
+    try:
+        os.link(staging, target)  # atomic, and fails if target exists
+    except FileExistsError:
+        raise
+    except OSError as exc:  # a filesystem without hard links
+        logger.info("cannot link the restored ledger into place (%s): copying it", exc)
+        if target.exists():
+            raise FileExistsError(f"Target database already exists: {target}") from exc
+        source = sqlite3.connect(staging, timeout=10.0)  # still the private copy
+        try:
+            # By rename: without overwrite _snapshot would need a hard link too.
+            _snapshot(source, target, overwrite=True)
+        finally:
+            source.close()
+
+
+def _replace_unreadable(staged: sqlite3.Connection, target: Path, pre_bak: Path) -> None:
     """The target is not a readable database: keep its bytes and replace the file."""
     for suffix in ("", "-wal"):
         original = target.with_name(target.name + suffix)
@@ -1833,11 +2075,7 @@ def _replace_unreadable(backup: Path, target: Path, pre_bak: Path) -> None:
                 os.link(copy, pre_bak.with_name(pre_bak.name + suffix))
             finally:
                 copy.unlink(missing_ok=True)
-    source = sqlite3.connect(backup, timeout=10.0)
-    try:
-        _snapshot(source, target, overwrite=True)
-    finally:
-        source.close()
+    _snapshot(staged, target, overwrite=True)
 
 
 def restore_database(
@@ -1853,6 +2091,9 @@ def restore_database(
       database; both stay locked until the restore ends.
     - Creates <db>.pre-restore.bak (mode 0600, never overwriting an existing one).
 
+    The backup is copied once, to a private file beside the target; that copy is
+    verified and installed, and the backup is not read again.
+
     An existing database is overwritten through SQLite's backup API, in one
     transaction: it ends up as the old ledger or the backup, never a mixture.
     """
@@ -1862,16 +2103,13 @@ def restore_database(
         raise FileNotFoundError(f"Backup file does not exist: {backup}")
     if backup == target or (target.exists() and backup.samefile(target)):
         raise ValueError(f"Backup and target are the same file: {target}")
-    _verify_backup(backup)
-
     target.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_lock(target, exclusive=True):
+    with (
+        _staged_backup(backup, target) as staged,
+        ledger_lock(target, exclusive=True),
+    ):
         if not target.exists():
-            source = sqlite3.connect(backup, timeout=10.0)
-            try:
-                _snapshot(source, target, overwrite=False)
-            finally:
-                source.close()
+            _install_new(staged, target)
             return
 
         if not force:
@@ -1887,16 +2125,12 @@ def restore_database(
                 raise
             raise LedgerInUse(f"Target database is currently locked by a running process: {exc}") from exc
         except sqlite3.DatabaseError:
-            _replace_unreadable(backup, target, pre_bak)
+            _replace_unreadable(staged, target, pre_bak)
             return
 
         try:
             _snapshot(target_conn, pre_bak, overwrite=False)
-            source = sqlite3.connect(backup, timeout=10.0)
-            try:
-                _copy_database(source, target_conn)
-            finally:
-                source.close()
+            _copy_database(staged, target_conn)
             os.chmod(target, 0o600)
             target_conn.execute("PRAGMA journal_mode=WAL")
         finally:
@@ -1935,6 +2169,56 @@ def _operator_ledger(db_path: Path) -> Iterator[sqlite3.Connection]:
             yield conn
         finally:
             conn.close()
+
+
+# Shown with --repair. The size leaves a margin for a busy disk: see docs/backup_and_restore.md.
+_REPAIR_HOLD = (
+    "Calls wait during a repair and are refused after 5 s: above about 250,000 usage"
+    " rows, stop the servers first."
+)
+DRIFT_SHOWN = 20
+CHECK_FOUND_PROBLEMS = 3  # the exit status; 1 is an error, 2 a wrong command line
+
+
+def _print_totals_check(problems: list[str], drift: Drift) -> None:
+    for problem in problems:
+        print(problem)
+    if drift:
+        print(f"{len(drift)} usage totals differ from the usage rows:")
+    for (scope, target, day), kept, expected in drift[:DRIFT_SHOWN]:
+        period = "" if scope == "session" else f", UTC day {day}"
+        shown = []
+        for number, column in enumerate(_TOTALS_COLUMNS[3:]):
+            have = None if kept is None else kept[number]
+            want = None if expected is None else expected[number]
+            if have != want:
+                shown.append(
+                    f"{column} {'missing' if have is None else have},"
+                    f" expected {'none' if want is None else want}"
+                )
+        print(f"  {scope} {target}{period}: {'; '.join(shown)}")
+    if len(drift) > DRIFT_SHOWN:
+        print(f"  and {len(drift) - DRIFT_SHOWN} more")
+
+
+def _check_totals(conn: sqlite3.Connection, *, repair: bool) -> int:
+    """The check-totals command. Returns its exit status."""
+    problems, drift = check_usage_totals(conn)
+    if not problems and not drift:
+        print("Usage totals are exact.")
+        return 0
+    _print_totals_check(problems, drift)
+    if not repair:
+        print(
+            "To add them up again from the usage rows, run this command with --repair."
+            f" {_REPAIR_HOLD}"
+        )
+        return CHECK_FOUND_PROBLEMS
+    sys.stdout.flush()  # before the wait, and before what is logged
+    repair_usage_totals(conn)
+    logger.warning("the usage totals were added up again from the usage rows")
+    print("Repaired: the usage totals are now those of the usage rows.")
+    return 0
 
 
 def _print_estimated(conn: sqlite3.Connection) -> None:
@@ -2017,6 +2301,17 @@ def main() -> None:
     )
     unblock_parser.add_argument("--provider", required=True)
     unblock_parser.add_argument("--model", required=True)
+    # operator commands: usage totals
+    totals_parser = subparsers.add_parser(
+        "check-totals",
+        help="Compare the usage totals with the usage rows (read only unless --repair)",
+        description="Compare the usage totals, which the caps are checked against, with the"
+        " usage rows. Exit status: 0 exact or repaired, 3 not exact, 1 error.",
+    )
+    totals_parser.add_argument(
+        "--repair", action="store_true",
+        help=f"Add the totals up again from the usage rows. {_REPAIR_HOLD}",
+    )
     # operator commands: audit export
     export_parser = subparsers.add_parser("audit-export", help="Export filtered audit entries as NDJSON")
     export_parser.add_argument("--client", default=None)
@@ -2031,7 +2326,10 @@ def main() -> None:
     export_parser.add_argument("--until", type=_zoned_time, default=None)
     export_parser.add_argument("--include-input", action="store_true")
     export_parser.add_argument("--out", default=None, help="Output file path (mode 0600, must not exist)")
-    for operator_parser in (estimated_parser, write_off_parser, blocks_parser, unblock_parser, export_parser):
+    for operator_parser in (
+        estimated_parser, write_off_parser, blocks_parser, unblock_parser, totals_parser,
+        export_parser,
+    ):
         operator_parser.add_argument("--db", default=None, help="SQLite DB path (default from settings)")
 
     args = parser.parse_args()
@@ -2065,7 +2363,10 @@ def main() -> None:
             finally:
                 os.close(fd)
 
-        elif args.command in ("estimated", "write-off-estimated", "blocks", "unblock", "audit-export"):
+        elif args.command in (
+            "estimated", "write-off-estimated", "blocks", "unblock", "check-totals",
+            "audit-export",
+        ):
             db_path = Path(args.db) if args.db else get_settings_without_secrets().sqlite_db_path
             with _operator_ledger(db_path) as conn:
                 if args.command == "estimated":
@@ -2077,6 +2378,10 @@ def main() -> None:
                     if not cleared:
                         raise ValueError(f"No block is open for {args.provider} {args.model}")
                     print(f"Cleared {cleared} blocks of {args.provider} {args.model}")
+                elif args.command == "check-totals":
+                    status = _check_totals(conn, repair=args.repair)
+                    if status:
+                        sys.exit(status)
                 elif args.command == "audit-export":
                     query = AuditQuery(
                         client=args.client,

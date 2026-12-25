@@ -389,6 +389,7 @@ An operator's act, **after checking the provider's bill**. It needs access to th
 - Rows are kept and marked with the time. They stop counting against every cap.
 - `--apply` selects again, so during an outage it can find more than the dry run showed. To write off no more than you saw, pass `--before` with the time the dry run printed. It prints and logs what it actually wrote off.
 - `--before` takes usage settled, and reservations expired, before that time. Spend that [retention](docs/backup_and_restore.md) has summarised carries only its month and is included **only without** `--before`.
+- Many rows are written off in several transactions. If it stops part way, the log says how much was done and how to go on: see [Resets and write-offs of many rows](docs/backup_and_restore.md#resets-and-write-offs-of-many-rows).
 - Writing off spend that was billed makes the ledger lower than the bill.
 
 The alternative is to raise the cap in **Budget limits…** (or `PUT /api/budget/limits`), which needs no restart, or to wait for the next UTC day or month. **Do not delete the ledger to start again:** that erases recorded spend and model blocks.
@@ -426,9 +427,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3503 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or if a test directly starts Python or a shell the guard recognizes (`sh`, `bash`, `dash`, `ksh` or `zsh`, also through a symlink) without that redirect. Other shells (such as `ash`), copies and hard links under another name, and programs that a child process starts itself are not checked. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3588 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or if a test directly starts Python or a shell the guard recognizes (`sh`, `bash`, `dash`, `ksh` or `zsh`, also through a symlink) without that redirect. Other shells (such as `ash`), copies and hard links under another name, and programs that a child process starts itself are not checked. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3428 passed, 75 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3513 passed, 75 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
@@ -615,7 +616,7 @@ Both Dockerfiles pin `python:3.11-slim` by the digest of its multi-platform inde
 
 AgentGuard stores budget reservations, token usage, and audit logs in SQLite (`SQLITE_DB_PATH`, defaulting to `data/guard_state.db`).
 
-The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, and restores:
+The storage management CLI (`python -m core.storage`) handles migrations, backups, retention pruning, restores, and checks of the usage totals:
 
 ```bash
 # Migrate database to the current schema, v6 (runs automatically on startup)
@@ -626,6 +627,9 @@ The storage management CLI (`python -m core.storage`) handles migrations, backup
 
 # Prune old audit entries and rollup usage older than retention window (default: off)
 .venv/bin/python -m core.storage prune --days 30
+
+# Compare the totals the caps are checked against with the usage rows (exit status 3: they differ)
+.venv/bin/python -m core.storage check-totals
 
 # Hot online backup to a destination file (mode 0600)
 .venv/bin/python -m core.storage backup data/guard_state.db data/backups/guard_state.bak

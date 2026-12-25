@@ -26,7 +26,10 @@ does. Counted: pairs, reserves refused by a database error, commits that
 failed, calls lost (the commit and record_unsettled both failed), and the time
 of each pair. At the end every committed reservation must be gone and have its
 usage row, the maintained totals must match the rows, and the totals the caps
-read must equal the direct sums of the rows.
+read must equal the direct sums of the rows: of the whole ledger, of two clients,
+and of two filled sessions and every session of the run, tokens included. The CPU
+time of the writer processes includes that of asking for the write lock each
+millisecond.
 
 The exit status is 1 if a call was lost, the totals drifted or a writer thread
 ended with an unexpected error, and with --strict also if a reserve was refused
@@ -225,6 +228,8 @@ def writer(repo: str, path: str, prefix: str, threads: int, seconds: float, resu
         worker.start()
     for worker in workers:
         worker.join()
+    used = os.times()
+    found["cpu_sec"] = used.user + used.system
     results.put(found)
 
 
@@ -254,6 +259,16 @@ def check(repo: Path, path: Path, prefix: str, committed: list[str], pairs: int)
                     expected = list(storage.direct_totals(conn, column, value, since))
                     expected[2:] = [0, 0, 0]
                     oracle &= list(budget_store._usage_totals(conn, column, value, since)) == expected
+            # Sessions have no period, and are the one scope whose tokens are kept.
+            sessions = [row[0] for row in conn.execute(
+                "SELECT DISTINCT session_id FROM usage WHERE session_id LIKE ?",
+                (f"load:{prefix}%",),
+            )]
+            for session in ("c7:s7", "c8:s8", *sessions):
+                oracle &= (
+                    tuple(budget_store._usage_totals(conn, "session_id", session))
+                    == tuple(storage.direct_totals(conn, "session_id", session))
+                )
         # One row a pair: a failed commit rolls its row back, and record_unsettled
         # writes to the reservation only.
         return {"reservations_left": left, "rows_missing": pairs - rows, "drift": drift,
@@ -289,6 +304,7 @@ def phase_two(repo: Path, path: Path, run: int, options) -> dict:
         "p50_ms": times[len(times) // 2] * 1000 if times else None,
         "p99_ms": times[int(len(times) * 0.99)] * 1000 if times else None,
         "max_ms": times[-1] * 1000 if times else None,
+        "cpu_sec": sum(f["cpu_sec"] for f in done),
     }
     found.update(check(repo, path, f"r{run}p", committed, len(times)))
     return found
@@ -364,8 +380,8 @@ def main() -> int:
     say(f"\n{options.processes} processes x {options.threads} threads, {options.seconds:g} s"
         f" a run, {options.rows:,} rows")
     say("| Run | Pairs/s | Refused | Failed commits | Lost | Errors | Pair p50 ms | p99 ms | max ms |"
-        " Drift | Oracle |")
-    say("|---|---|---|---|---|---|---|---|---|---|---|")
+        " CPU s | Drift | Oracle |")
+    say("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for run in range(options.runs):
         found = phase_two(repo, path, run, options)
         second.append(found)
@@ -377,6 +393,7 @@ def main() -> int:
             f" {found['failed']} | {found['lost']} | {found['errors']} |"
             f" {figure(found['p50_ms'])} |"
             f" {figure(found['p99_ms'])} | {figure(found['max_ms'])} |"
+            f" {figure(found['cpu_sec'])} |"
             f" {'n/a' if found['drift'] is None else found['drift']} |"
             f" {'n/a' if found['oracle'] is None else found['oracle']} |", flush=True)
 
