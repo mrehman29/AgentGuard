@@ -58,6 +58,12 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   keeps another user's entry in one that its user can write to without the sticky bit.
   Paths in its messages are quoted and escaped, so a file name cannot forge a log
   line. The deployment checklist explains the startup refusals (#68).
+- Secret redaction covers quoted keys (`"password": "..."`), prefixed and camelCase
+  keys (`DB_PASSWORD`, `dbPassword`), quoted `Authorization` keys, and values named by
+  their key in `tool_args` and stored audit input. Output such as
+  `AWS_SECRET_ACCESS_KEY=...` that was withheld is now returned with the whole value
+  redacted (#87).
+- A long agent reply is no longer withheld for its size (#87).
 
 ### Fixed
 
@@ -77,6 +83,9 @@ pre-upgrade copy and losing what was recorded since: see README.md, "Deployment"
   is now recovered with `check-totals --repair` on a copy (#92).
 - `restore` gives up after 10 s if another program has the backup file locked, instead of
   waiting for ever (#92).
+- A secret cut in two by the 16 KB output limit is no longer returned, or kept in the
+  ledger with `AUDIT_STORE_INPUT=1` (#87).
+- An output rule no longer takes quadratic time on long runs of spaces (#87).
 
 ### Rollback compatibility
 

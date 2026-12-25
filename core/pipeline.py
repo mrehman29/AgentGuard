@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from core import audit, budget_store, guard_core
 from core.audit import DecisionTrace
 from core.config import aget_settings, get_settings_without_secrets
-from core.redaction import redact_secrets, redact_value
+from core.redaction import drop_unfinished_secret, redact_secrets, redact_value
 from core.schemas import (
     EXECUTABLE_TOOL,
     MAX_OUTPUT_CHARS,
@@ -80,6 +80,18 @@ def _check_caller_values(intent: str, tool_name: str, session_id: str, args: dic
 
 def _safe_text(value: object) -> str:
     return str(value).encode("utf-8", "replace").decode()
+
+
+def _complete(stream: str, truncated: bool) -> str:
+    """The stream without a secret its provider may have cut in two.
+
+    A provider keeps the first MAX_OUTPUT_CHARS bytes and says only that one of the
+    streams was cut. Decoding never makes a stream shorter in UTF-8, so a shorter one
+    was not cut.
+    """
+    if truncated and len(stream.encode("utf-8", "surrogatepass")) >= MAX_OUTPUT_CHARS:
+        return drop_unfinished_secret(stream)
+    return stream
 
 
 async def _arecord(
@@ -232,8 +244,8 @@ async def execute_guarded(
         try:
             settings = await aget_settings()
             if settings.output_redact_secrets:
-                out_red = redact_secrets(result.stdout)
-                err_red = redact_secrets(result.stderr)
+                out_red = redact_secrets(_complete(result.stdout, result.truncated))
+                err_red = redact_secrets(_complete(result.stderr, result.truncated))
                 out_truncated = len(out_red.text) > MAX_OUTPUT_CHARS
                 err_truncated = len(err_red.text) > MAX_OUTPUT_CHARS
                 result = result.model_copy(

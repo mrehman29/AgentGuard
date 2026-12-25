@@ -252,6 +252,14 @@ MAX_SCREENED_CHARS = MAX_CODE_CHARS + 1024
 MAX_OUTPUT_SCREENED_CHARS = 2 * MAX_OUTPUT_CHARS + 1024
 _NORMALISE_CHUNK = 512
 
+
+def reply_screen_limit(text: str) -> int:
+    """The bound for a model reply. Its size is limited by the model's output tokens,
+    so only the growth from normalisation is bounded here, not the reply itself.
+    """
+    return max(MAX_OUTPUT_SCREENED_CHARS, 2 * len(text))
+
+
 # Output-specific deterministic rules. Checked in order; first hit decides.
 _OUTPUT_RULES = (
     (
@@ -287,8 +295,12 @@ _OUTPUT_RULES = (
             _sig(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", "private key"),
             _sig(
                 r"\b(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|GEMINI_API_KEY|OPENAI_API_KEY|"
-                # A redaction placeholder, quoted or not, is not an exposure.
-                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*(?!['\"]?\[REDACTED:)(?!\s*$)\S+",
+                # A redaction placeholder, quoted or not, is not an exposure. The
+                # credential pattern can stop inside a value (at a quote or a comma), so
+                # its placeholder counts only if no more text is attached to it than a
+                # closing quote and punctuation.
+                r"ANTHROPIC_API_KEY|DATABASE_URL)\s*=\s*+(?!['\"]?\[REDACTED:(?:(?!credential\])"
+                r"|credential\](?:\\?['\"])?[,;.)}\]]*(?:\s|\Z)))\S",
                 "=",
             ),
             _sig(r"\broot:[x*]:0:0:", "root:"),
@@ -880,6 +892,7 @@ async def evaluate_output(
     on_event: Callable[[str, Any], None] | None = None,
     record: bool = True,
     trace: DecisionTrace | None = None,
+    max_chars: int = MAX_OUTPUT_SCREENED_CHARS,
 ) -> GuardEvaluation:
     """Screen untrusted output text before returning it to callers."""
     start = time.perf_counter()
@@ -911,7 +924,7 @@ async def evaluate_output(
             guard = _budget_block(reason or "Budget cap reached.", [], start)
         else:
             passed.append(Stage.BUDGET)
-            rule_hit = fast_output_rule_check(text)
+            rule_hit = fast_output_rule_check(text, max_chars=max_chars)
             if rule_hit is not None:
                 guard = rule_hit
             else:

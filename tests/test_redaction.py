@@ -1,5 +1,6 @@
 """Tests for core.redaction, audit redaction, and log filtering (Issue #36 AC2)."""
 
+import ast
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ from core import audit
 from core.config import ConfigError, get_settings, get_settings_without_secrets
 from core.redaction import (
     SecretRedactingFilter,
+    drop_unfinished_secret,
     install_log_redaction,
     redact_secrets,
     redact_value,
@@ -350,6 +352,14 @@ def _adversarial_inputs(size: int = 200_000) -> dict[str, str]:
         "url scheme://user/ then @host": repeat("https://x/", "@h"),
         "jwt run after a hyphen-delimited prefix": "access-" + repeat("eyJ"),
         "jwt hyphen-delimited prefixes": repeat("access-eyJ"),
+        "quoted credential without its closing quote": 'token="' + repeat("a!") + " ",
+        "credential keys with no value": repeat("token "),
+        "credential value of backslashes": 'token="' + repeat("\\"),
+        "camelCase credential keys": repeat("aToken"),
+        "authorization keys with no value": repeat("authorization: "),
+        "credential assignments, then a stop": repeat("token=", ","),
+        "quoted credential assignments": repeat('token="'),
+        "url user parts, then a stop": repeat("https://u:", '"'),
         "jwt run, a dot, and an unfinished second segment": repeat("eyJ-", ".eyJ" + "-" * size),
     }
 
@@ -627,3 +637,193 @@ def test_filter_keeps_access_log_arguments_formattable():
     SecretRedactingFilter().filter(held)
     assert held.args == ()
     assert held.getMessage() == "value [REDACTED:openai_key]"
+
+
+# 32 characters of the token alphabet that no other pattern recognises.
+_OPAQUE = "Zq9x" * 8
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('"password": "', '"'),
+        ('{"password":"', '"}'),
+        ("{'password': '", "'}"),
+        ('\\"password\\": \\"', '\\"'),
+        ("DB_PASSWORD=", ""),
+        ('"DB_PASSWORD": "', '"'),
+        ("_token: ", ""),
+        ("AWS_SECRET_ACCESS_KEY=", " "),
+        ("client_secret = '", "'"),
+        ("X-Api-Key: ", "\n"),
+        ('"accessToken":"', '",'),
+        ("dbPassword=", "&user=1"),
+        ("password=", ", next"),
+    ],
+)
+def test_credential_assignment_forms_are_redacted(before, after):
+    text = f"x {before}{_OPAQUE}{after}"
+    res = redact_secrets(text)
+    assert res.text == f"x {before}[REDACTED:credential]{after}"
+    assert (res.count, res.kinds) == (1, ("credential",))
+    again = redact_secrets(res.text)
+    assert (again.text, again.count) == (res.text, 0)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [('"Authorization": "Bearer ', '"'), ("{'authorization': 'Basic ", "'}"),
+     ('\\"Authorization\\": \\"Bearer ', '\\"')],
+)
+def test_quoted_authorization_key_is_redacted(before, after):
+    assert redact_secrets(before + _OPAQUE + after).text == f"{before}[REDACTED:auth_header]{after}"
+
+
+def test_credential_value_is_removed_to_its_end():
+    symbols = "p@ss!" + "k#9$" * 4
+    assert redact_secrets(f'"password": "{symbols}"').text == '"password": "[REDACTED:credential]"'
+    assert redact_secrets(f"password={_OPAQUE}!@#tail next").text == (
+        "password=[REDACTED:credential] next"
+    )
+    # Cut before its closing quote, it is still recognised.
+    assert redact_secrets(f'"password": "{symbols}').text == '"password": "[REDACTED:credential]'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_tokens=100000000000",
+        '"token_count": "123456789012"',
+        '"password": "short"',
+        '"password": "two words of text"',
+        '"password": null, "token": 123',
+        "tokenizer: abcdefghijklmnop",
+        "mypassword=abcdefghijklmnop",
+        "password=p@ssw0rd!long1234",  # a documented limit: a symbol comes too early
+        '"token": "[REDACTED:openai_key]"',
+        "OPENAI_API_KEY=[REDACTED:openai_key]",
+        '"Authorization": "Bearer [REDACTED:auth_header]"',
+    ],
+)
+def test_credential_patterns_leave_other_text(text):
+    res = redact_secrets(text)
+    assert (res.text, res.count) == (text, 0)
+
+
+@pytest.mark.parametrize("options", [{}, {"indent": 1}, {"separators": (",", ":")}])
+def test_redacted_json_stays_valid(options):
+    doc = {
+        "db": {"DB_PASSWORD": _OPAQUE, "list": [{"clientSecret": "a\\b" + _OPAQUE}]},
+        "Authorization": f"Bearer {_OPAQUE}", "plain": 'say "hi"', "token": 7,
+    }
+    # Numbers of 12 or more characters: whole, negative, and with an exponent.
+    numbers = {"next_page_token": 1234567890123456, "api_key": -123456789012,
+               "secret": 1.234567890123e300}
+    text = json.dumps(doc | numbers, **options)
+    expected = {
+        "db": {"DB_PASSWORD": "[REDACTED:credential]",
+               "list": [{"clientSecret": "[REDACTED:credential]"}]},
+        "Authorization": "Bearer [REDACTED:auth_header]", "plain": 'say "hi"', "token": 7,
+    }
+    in_text = expected | dict.fromkeys(numbers, "[REDACTED:credential]")
+    redacted = redact_secrets(text)
+    assert json.loads(redacted.text) == in_text
+    assert redact_secrets(redacted.text).count == 0
+    # The same document: inside a JSON string, as a Python literal, and as a dict.
+    nested = redact_secrets(json.dumps({"body": text})).text
+    assert _OPAQUE not in nested and json.loads(json.loads(nested)["body"]) == in_text
+    assert ast.literal_eval(redact_secrets(repr(doc | numbers)).text) == in_text
+    assert redact_value(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "quote"),
+    [('"token": ', '"'), ("{'token':", "'"), ('\\"token\\": ', '\\"'), ("token: ", ""), ("token=", "")],
+)
+def test_a_value_without_quotes_gets_those_of_its_key(before, quote):
+    redacted = redact_secrets(f"{before}123456789012, x").text
+    assert redacted == f"{before}{quote}[REDACTED:credential]{quote}, x"
+    assert redact_secrets(redacted).text == redacted
+
+
+def test_redact_value_uses_the_key_of_a_value():
+    value = {"password": _OPAQUE, "token": "short", "api_key": None, "note": _OPAQUE,
+             "secret": {"token": _OPAQUE}, "pwd": "[REDACTED:openai_key]"}
+    redacted = redact_value(value)
+    assert redacted == value | {"password": "[REDACTED:credential]",
+                                "secret": {"token": "[REDACTED:credential]"}}
+    assert redact_value(redacted) == redacted
+
+
+def test_audit_redacts_a_credential_named_by_its_key(monkeypatch):
+    monkeypatch.setenv("OUTPUT_REDACT_SECRETS", "1")
+    args = {"password": _OPAQUE}
+    tr = _stored("login", args)
+    original = audit.classifier_payload("login", args)
+    assert tr.input_sha256 == hashlib.sha256(original.encode("utf-8")).hexdigest()
+    raw = _stored("login", raw=json.dumps(args))
+    for text in (tr.input_text, raw.input_text):
+        assert text is not None and _OPAQUE not in text and "[REDACTED:credential]" in text
+
+
+def _cut_samples() -> list[tuple[str, str]]:
+    """(text, the secret bytes in it)."""
+    long_password = "p@ss!" + "k#9$" * 200
+    named = [(s, s) for _, s in _synthetic_secrets() if s.startswith(("ag", "sk-", "AIza", "AKIA", "xoxb"))]
+    return [
+        *named,
+        ("ghp_" + "d" * 36, "d" * 36),
+        ("eyJ" + "a" * 900 + ".eyJ" + "b" * 90 + "." + "c" * 43, "a" * 900),
+        ("postgres://admin:supersecret123@db.example/x", "supersecret123"),
+        ("Authorization: Bearer " + _OPAQUE, _OPAQUE),
+        (f'"db_password": "{_OPAQUE}"', _OPAQUE),
+        (f'{{"password":"{long_password}"}}', long_password),
+        # The key is before the last run, and the value is longer than a short run.
+        (f'"password": "{long_password}"', long_password),
+        ("DB_PASSWORD = " + _OPAQUE * 12, _OPAQUE * 12),
+        ("-----BEGIN PRIVATE " + "KEY-----\n" + ("Kx7" * 20 + "\n") * 9 + "-----END PRIVATE KEY-----",
+         "Kx7" * 20),
+    ]
+
+
+@pytest.mark.parametrize("before", ["words before ", '{"n":"' + "y" * 400 + '","b":', "",
+     '{"url":"https://a.example:80/x","token":"' + "y" * 400 + '","max_tokens":1,"b":'])
+def test_no_cut_leaves_a_fragment_of_a_secret(before):
+    for sample, secret in _cut_samples():
+        text = before + sample
+        at = text.index(secret)
+        for end in range(at + 6, len(text) + 1):
+            kept = redact_secrets(drop_unfinished_secret(text[:end])).text
+            assert secret[:6] not in kept, (sample[:20], end)
+
+
+def test_a_cut_keeps_ordinary_output_in_one_long_run():
+    """Minified JSON: only the element at the cut may go, whatever its other text holds."""
+    row = {"url": "https://a.example/x", "max_tokens": 100, "id": "task-1", "risk_level": 2,
+           "at": "http://localhost:8080/tags_a/shelf_b", "disk-name": "tokenizer", "pwd": "/srv"}
+    text = json.dumps([row] * 20, separators=(",", ":"))
+    assert " " not in text
+    start = text.index(',"', len(text) // 2)
+    for end in range(start, start + 400):
+        last = max(text.rfind(',"', 0, end), text.rfind("{", 0, end))
+        kept = drop_unfinished_secret(text[:end])
+        assert text.startswith(kept) and len(kept) >= last, end
+
+
+def test_a_cut_keeps_text_that_holds_no_secret():
+    assert drop_unfinished_secret("a" * 16384) == "a" * 16384
+    assert drop_unfinished_secret("one two thr") == "one two "
+    pem = "-----BEGIN PRIVATE " + "KEY-----\nMIIB\n-----END PRIVATE KEY-----"
+    assert redact_secrets(drop_unfinished_secret(pem + "\nmore te")).text == (
+        "[REDACTED:pem_private_key]\nmore "
+    )
+
+
+@pytest.mark.parametrize("name", sorted(_adversarial_inputs()))
+def test_dropping_an_unfinished_secret_is_linear(name):
+    import time
+
+    text = _adversarial_inputs()[name]
+    start = time.perf_counter()
+    drop_unfinished_secret(text)
+    assert time.perf_counter() - start < 2.0, name

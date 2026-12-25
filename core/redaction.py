@@ -1,5 +1,6 @@
 """Secret redaction for outputs, audit records, and logs (zero-I/O)."""
 
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import logging
@@ -23,11 +24,6 @@ def _replace_whole(kind: str) -> Callable[[re.Match[str]], str]:
 def _replace_group2(kind: str) -> Callable[[re.Match[str]], str]:
     tag = f"[REDACTED:{kind}]"
     return lambda m: f"{m.group(1)}{tag}"
-
-
-def _replace_middle(kind: str) -> Callable[[re.Match[str]], str]:
-    tag = f"[REDACTED:{kind}]"
-    return lambda m: f"{m.group(1)}{tag}{m.group(3)}"
 
 
 # Token endings. A terminal \b fails after a trailing "-" (both sides non-word), so
@@ -120,6 +116,33 @@ PEM_PRIVATE_KEY = re.compile(
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
 
+# Assignments: `key = value`, `key: "value"`, and a quoted key of JSON or a Python
+# dict, also inside a JSON string (each quote then has a backslash).
+_KEY_CLOSE = r"(?:\\?[\"'])?"
+_VALUE_OPEN = r"(?:\\?[\"'])?"
+# The key's last words. They start the key, follow "_", "-" or another non-letter
+# (DB_PASSWORD), or start a camelCase word (dbPassword). Opens group 1.
+_CREDENTIAL_KEY = (
+    r"(?i)((?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+    r"(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|password|passwd|pwd"
+    r"|private[_-]?key)"
+)
+# No whitespace, so a cut at whitespace never splits a value (see core.audit).
+_QUOTED_VALUE = r"(?:[^\s\"'\\]|\\[^\s\"']){12,}+"
+CREDENTIAL_TAG = "[REDACTED:credential]"
+
+
+def _replace_credential(match: re.Match[str]) -> str:
+    """The key, then the placeholder. After a quoted key, a value without quotes (a JSON
+    number) gets the key's quotes, so JSON and a Python literal stay valid.
+    """
+    key, quote = match.group(1, 2)
+    opening = match.group(3) or match.group(4)
+    if quote and not opening:
+        return f"{key}{quote}{CREDENTIAL_TAG}{quote}"
+    return f"{key}{opening}{CREDENTIAL_TAG}"
+
+
 _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "pem_private_key",
@@ -191,20 +214,27 @@ _PATTERNS: tuple[_PatternEntry, ...] = (
     (
         "auth_header",
         re.compile(
-            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)"
-            r"(?!\[REDACTED:[a-z0-9_]+\])[^\s\"']+"
+            r"(?i)(authorization" + _KEY_CLOSE + r"\s*[:=]\s*" + _VALUE_OPEN
+            + r"(?:bearer|basic)\s+)(?!\[REDACTED:[a-z0-9_]+\])[^\s\"'\\]+"
         ),
         _replace_group2("auth_header"),
     ),
     (
         "credential",
         re.compile(
-            r"(?i)\b((?:api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key)"
-            r"\s*[:=]\s*['\"]?)([A-Za-z0-9_./+=-]{12,})(['\"]?)"
+            _CREDENTIAL_KEY + "(" + _KEY_CLOSE + r")\s*[:=]\s*)"
+            # A quoted value, up to its closing quote (kept, so JSON stays valid).
+            + r"(?:(\\?[\"'])(?!\[REDACTED:)" + _QUOTED_VALUE + r"(?=\\?(?:[\"']|\Z))"
+            # Any other value: a run of the token alphabet, and what is attached to it.
+            + r"|(" + _VALUE_OPEN + r")[A-Za-z0-9_./+=-]{12,}+[^\s\"'\\,;&<>(){}\[\]]*+)"
         ),
-        _replace_middle("credential"),
+        _replace_credential,
     ),
 )
+_DICT_CREDENTIAL_KEY = re.compile(_CREDENTIAL_KEY + r")\Z")
+_DICT_CREDENTIAL_VALUE = re.compile(r"(?!\[REDACTED:)\S{12,}")
+_DICT_AUTH_KEY = re.compile(r"(?i)authorization\Z")
+_DICT_AUTH_VALUE = re.compile(r"(?i)((?:bearer|basic)\s+)(?!\[REDACTED:[a-z0-9_]+\])\S+")
 
 
 @dataclass(frozen=True)
@@ -236,17 +266,94 @@ def redact_secrets(text: str) -> RedactionResult:
     return RedactionResult(text=current, count=total, kinds=tuple(kinds))
 
 
+def _redact_item(key: Any, value: Any) -> Any:
+    """The value of one dict entry: redacted, and whole if its key names a credential."""
+    clean = redact_value(value)
+    if isinstance(key, str) and isinstance(clean, str):
+        if _DICT_CREDENTIAL_KEY.search(key) and _DICT_CREDENTIAL_VALUE.fullmatch(clean):
+            return CREDENTIAL_TAG
+        if _DICT_AUTH_KEY.search(key):
+            return _DICT_AUTH_VALUE.sub(r"\1[REDACTED:auth_header]", clean)
+    return clean
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact strings inside dicts, lists, and tuples, keys included."""
     if isinstance(value, str):
         return redact_secrets(value).text
     if isinstance(value, dict):
-        return {redact_value(k): redact_value(v) for k, v in value.items()}
+        return {redact_value(k): _redact_item(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(redact_value(item) for item in value)
     return value
+
+
+# Where a secret can start whose end the text may lack. Each start counts only if
+# nothing after it has ended the value. A pattern added to _PATTERNS also needs its
+# start and the characters that end its value here, and a sample in the cut tests.
+_TOKEN_START = re.compile(
+    r"\b(?:ags?_|sk-|AIza|AKIA|ASIA|gh[pousr]_|github_pat_|xox[baprs]-|[rs]k_(?:live|test)_|hf_)"
+)
+_TOKEN_STOP = re.compile(r"[^A-Za-z0-9_-]")
+_JWT_START = re.compile(r"\beyJ")
+_JWT_STOP = re.compile(r"[^A-Za-z0-9_.-]")
+# Only with a user part: most URLs hold no password. A final "@" does not end one,
+# because the pattern needs a host after it.
+_URL_START = re.compile(_URL_SCHEMES + r"[^:\s/@]*+(?::|\Z)")
+_URL_STOP = re.compile(r"[\s\"']|@(?!\Z)")
+_CREDENTIAL_START = re.compile(_CREDENTIAL_KEY + _KEY_CLOSE + r"\s*+[:=]\s*+)(\\?[\"'])?")
+_QUOTED_STOP = re.compile(r"[\s\"']")
+_UNQUOTED_STOP = re.compile(r"[\s\"'\\,;&<>(){}\[\]]")
+_UNFINISHED_RUN = 256
+
+
+def drop_unfinished_private_key(text: str) -> str:
+    """The text without a private key that starts in it but does not end there."""
+    last = deque(PEM_PRIVATE_KEY_BEGIN.finditer(text), maxlen=1)
+    if last and PEM_PRIVATE_KEY.match(text, last[0].start()) is None:
+        return text[: last[0].start()]
+    return text
+
+
+def _tail(stop: re.Pattern[str], text: str, start: int) -> int:
+    """Where the text after the last ``stop`` begins, looking from ``start`` on."""
+    last = deque(stop.finditer(text, start), maxlen=1)
+    return last[0].end() if last else start
+
+
+def _unfinished_start(text: str, run: int) -> int:
+    """Where the first secret starts that the end of the text may cut, in its last run.
+
+    A start before the run (a key, then whitespace) is deliberately not considered: the
+    value is then longer than _UNFINISHED_RUN, enough for the patterns. If the value
+    itself holds a start, it is cut there: when that is within its first 12 characters,
+    those before it are too few for the credential pattern, and stay.
+    """
+    starts = [len(text)]
+    for start, stop in (
+        (_TOKEN_START, _TOKEN_STOP), (_JWT_START, _JWT_STOP), (_URL_START, _URL_STOP)
+    ):
+        if (match := start.search(text, _tail(stop, text, run))) is not None:
+            starts.append(match.start())
+    quoted, unquoted = _tail(_QUOTED_STOP, text, run), _tail(_UNQUOTED_STOP, text, run)
+    for match in _CREDENTIAL_START.finditer(text, run):
+        if match.end() >= (quoted if match.group(2) else unquoted):
+            starts.append(match.start())
+            break
+    return min(starts)
+
+
+def drop_unfinished_secret(text: str) -> str:
+    """The start of a longer text, without a secret that the cut may have left
+    unfinished: the patterns may not recognise a fragment.
+    """
+    run = max(text.rfind(char) for char in " \t\r\n") + 1
+    if len(text) - run > _UNFINISHED_RUN:
+        run = _unfinished_start(text, run)
+    # Last: the cut above can take the END line of a complete key.
+    return drop_unfinished_private_key(text[:run])
 
 
 class SecretRedactingFilter(logging.Filter):
