@@ -1,7 +1,7 @@
 # AgentGuard
 AgentGuard — A dual-interface AI agent firewall and cost circuit breaker. Combines deterministic regex filtering, Gemini Structured Outputs OWASP classification, real-time token P&amp;L caps, and isolated Cloud Run code execution—accessible via a standalone web console or drop-in MCP server.
 
-> **Status (buildathon build):** the Gemini classifier has been checked against the live API on a [small sample](#live-measurements), and code runs in the Docker sandbox. The Cloud Run provider is written but **not deployed**. Read [Known limits](#known-limits) before relying on any of it.
+> **Status:** the Gemini classifier has been checked against the live API on a [small sample](#live-measurements), and code runs in the Docker sandbox. The Cloud Run provider is written but **not deployed**. Read [Known limits](#known-limits), [Threat model](docs/threat_model.md), and [Security policy](SECURITY.md) before relying on any of it.
 
 ## What it is
 
@@ -40,11 +40,11 @@ Request (web API or MCP client)
 | `ci/` | Lock files and the scripts of the [CI workflow](#continuous-integration) |
 | `Dockerfile`, `compose.yaml`, `scripts/deploy.sh`, `deploy/` | The application image and its [deployment](#deployment) |
 | `tests/` | Test suite |
-| `docs/` | [Design notes](docs/design.md), [90-second pitch](docs/pitch.md), [secrets management](docs/secrets_management.md) |
+| `docs/` | [Design notes](docs/design.md), [Threat model](docs/threat_model.md), [Operations guide](docs/operations_guide.md), [Secrets management](docs/secrets_management.md), [Backup & restore](docs/backup_and_restore.md), [Sandbox hardening](docs/sandbox_hardening.md) |
 
 ## Setup
 
-You need Linux, `git`, [uv](https://docs.astral.sh/uv/), a running Docker daemon your user can access, and a Gemini API key for any `ALLOW` verdict (preferably [billing-enabled](#rate-limits)).
+You need **Linux or macOS** (POSIX `fcntl.flock` is required; Windows is not supported and startup refuses with an explicit error), `git`, [uv](https://docs.astral.sh/uv/), a running Docker daemon your user can access, and a Gemini API key for any `ALLOW` verdict (preferably [billing-enabled](#rate-limits)).
 
 ```bash
 git clone https://github.com/mrehman29/AgentGuard.git
@@ -427,9 +427,9 @@ Build `agentguard-sandbox:latest` from the current source before running the tes
 .venv/bin/pytest
 ```
 
-The suite has 3588 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or if a test directly starts Python or a shell the guard recognizes (`sh`, `bash`, `dash`, `ksh` or `zsh`, also through a symlink) without that redirect. Other shells (such as `ash`), copies and hard links under another name, and programs that a child process starts itself are not checked. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
+The suite has 3591 tests, including integration and end-to-end tests of the presets, both sandbox providers and the shared ledger. It needs no API key: model responses are faked, and the Cloud Run provider is tested against a local worker, not a deployed service. It uses temporary databases and does not write `data/guard_state.db` or `data/auth.db`. The tests never read the project `.env`: `tests/conftest.py` points `ENV_FILE_PATH` at a marker file that every child process inherits, and a test fails if Python code in the test process opens the project file by its path, or if a test directly starts Python or a shell the guard recognizes (`sh`, `bash`, `dash`, `ksh` or `zsh`, also through a symlink) without that redirect. Other shells (such as `ash`), copies and hard links under another name, and programs that a child process starts itself are not checked. The MCP library's own `.env` loading is switched off in `app/mcp_server.py`. The tests that run Node, the two of the console's scripts (`tests/console/`) among them, need Node 20 or later and are skipped without it, which fails the CI test report. Those two also fail if a test inside those scripts is skipped, marked todo or missing from the expected count. The console's layout, focus and drawing are not tested automatically.
 
-With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3513 passed, 75 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
+With a Docker daemon and the image, one test is skipped: the gVisor test, unless that runtime is [selected](docs/sandbox_hardening.md#other-runtimes-gvisor). Without a daemon: 3516 passed, 75 skipped. On a loaded machine a timing test may fail unless `AGENTGUARD_CI_TIMING_SCALE` is raised; see [Lint baseline and exceptions](#lint-baseline-and-exceptions). Check the summary for skips (`.venv/bin/pytest -rs` lists the reasons). `tests/test_ci_workflow.py` needs a git checkout.
 
 ### Classifier evaluation
 
