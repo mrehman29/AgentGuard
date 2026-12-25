@@ -56,7 +56,7 @@ LAUNCH_DEADLINE_SEC = 5.0
 # Set on the code only. Per process, except NPROC which counts the user's processes.
 CODE_LIMITS = {
     "RLIMIT_DATA": 512 * 1024 * 1024,  # not AS, which stops ordinary threaded code
-    # Also the size of a thread's stack, which counts as data. Some runtimes start
+    # Also the default size of a thread's stack, which counts as data. Some runtimes start
     # containers with 64 MB: eight threads would use up the data limit.
     "RLIMIT_STACK": 8 * 1024 * 1024,
     "RLIMIT_FSIZE": 32 * 1024 * 1024,
@@ -539,6 +539,14 @@ def _remove_entry(parent: int, name: str, deadline: float) -> None:
     os.rmdir(name, dir_fd=parent)
 
 
+def _shown(path: str) -> str:
+    """A path for a log or error message: quoted, and printable ASCII only.
+
+    Code may have chosen the name. Raw, a line break in it would forge a log line.
+    """
+    return ascii(path)
+
+
 def _refuse_writable(
     root: str, directory: int, names: list[str], uid: int, deadline: float
 ) -> None:
@@ -562,7 +570,8 @@ def _refuse_writable(
         is_directory = stat.S_ISDIR(info.st_mode)
         needed = os.W_OK | os.X_OK if is_directory else os.W_OK
         if info.st_uid == uid or os.access(path, needed, dir_fd=directory):
-            raise OSError(f"{root}/{path} survives the purge and the worker's user can change it")
+            shown = _shown(f"{root}/{path}")
+            raise OSError(f"{shown} survives the purge and the worker's user can change it")
         if is_directory and os.access(path, os.X_OK, dir_fd=directory):
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             inside = os.open(path, flags, dir_fd=directory)
@@ -621,19 +630,38 @@ def _identities(kept: dict[str, dict[str, os.stat_result]]) -> frozenset[tuple[s
     )
 
 
+def _can_rename_entries(root: str) -> bool:
+    """Whether this process could rename or remove other users' entries of root.
+
+    Only for a directory of another user: the sticky bit does not bind its owner.
+    """
+    sticky = os.stat(root, follow_symlinks=False).st_mode & stat.S_ISVTX
+    return not sticky and os.access(root, os.W_OK | os.X_OK)
+
+
 def _first_purge() -> None:
     """The image's purge at startup; records what it keeps.
 
     The code can give another user's file a new name by linking to it, where the
     kernel allows that. Later runs therefore may add no entry (_clean). A link
     that outlived an earlier worker process shows as a file with several names.
+    Nor may the code be able to rename or remove a kept entry, or own a root, even
+    an empty one: its owner can set its times and mode, whatever the sticky bit. A
+    later request, or a later worker process, could notice.
     """
     global _kept
-    kept = _purge(PURGE_ROOTS, os.getuid(), time.monotonic() + PURGE_DEADLINE_SEC)
+    uid = os.getuid()
+    kept = _purge(PURGE_ROOTS, uid, time.monotonic() + PURGE_DEADLINE_SEC)
     for root, entries in kept.items():
+        if os.stat(root, follow_symlinks=False).st_uid == uid:
+            raise OSError(f"{_shown(root)} belongs to the worker's user, who can change it")
+        if entries and _can_rename_entries(root):
+            shown = _shown(f"{root}/{min(entries)}")
+            raise OSError(f"{shown} survives the purge and the worker's user can rename or remove it")
         for name, info in entries.items():
             if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
-                raise OSError(f"{root}/{name} has more than one name: it may be a link left by code")
+                shown = _shown(f"{root}/{name}")
+                raise OSError(f"{shown} has more than one name: it may be a link left by code")
     _kept = _identities(kept)
 
 
@@ -652,7 +680,7 @@ def _clean(workdir: str | None) -> None:
             added = _identities(_purge(PURGE_ROOTS, os.getuid(), deadline)) - _kept
             if added:
                 root, name = min(added)[:2]
-                raise OSError(f"{root}/{name} appeared after startup")
+                raise OSError(f"{_shown(f'{root}/{name}')} appeared after startup")
     except BaseException as error:
         logger.exception("could not remove the files of a run")
         if _mode.image:

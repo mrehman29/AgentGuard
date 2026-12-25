@@ -2258,11 +2258,11 @@ def test_image_worker_does_not_restart_over_a_link_left_in_its_files():
         time.sleep(2)
         assert running(name)
         docker("exec", "--user", "0", name, "python3", "-c",
-               "import os; os.link('/etc/passwd', '/tmp/left-by-code')")  # fmt: skip
+               "import os; os.link('/etc/passwd', '/tmp/left\\nby-code')")  # fmt: skip
         docker("restart", "--time", "1", name)
         assert gone(name)
         logs = docker("logs", name)
-        assert "/tmp/left-by-code has more than one name" in logs.stdout + logs.stderr
+        assert r"'/tmp/left\nby-code' has more than one name" in logs.stdout + logs.stderr
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
@@ -2278,6 +2278,7 @@ def others_root(monkeypatch, tmp_path):
     for path in (root / "platform", elsewhere / "target"):
         path.write_text("x")
         path.chmod(0o444)
+    root.chmod(0o1755)  # as in the image: the worker cannot rename others' entries
     uid = os.getuid() + 1
     monkeypatch.setattr(worker.os, "getuid", lambda: uid)
     monkeypatch.setattr(worker, "PURGE_ROOTS", (str(root),))
@@ -2324,7 +2325,7 @@ def test_only_entries_present_at_startup_may_remain(others_root, monkeypatch, ca
     worker._clean(None)
     assert bool(stopped) is (named is not None)
     if named:
-        assert f"{root}/{named} appeared after startup" in caplog.text
+        assert f"{ascii(f'{root}/{named}')} appeared after startup" in caplog.text
 
 
 def test_startup_refuses_a_kept_file_with_several_names(others_root):
@@ -2332,8 +2333,201 @@ def test_startup_refuses_a_kept_file_with_several_names(others_root):
     (root / "directory").mkdir(mode=0o555)  # directories always have several
     worker._first_purge()
     os.link(elsewhere / "target", root / "linked")
-    with pytest.raises(OSError, match="linked has more than one name"):
+    with pytest.raises(OSError, match="linked' has more than one name"):
         worker._first_purge()
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        (0o777, True),
+        (0o1777, False),
+        (0o555, False),  # not writable
+        (0o666, False),  # writable, but cannot be entered
+    ],
+)
+def test_when_entries_of_a_directory_can_be_renamed(tree, tmp_path, mode, expected):
+    tree(("root", "d", mode))
+    assert worker._can_rename_entries(str(tmp_path / "root")) is expected
+
+
+@pytest.mark.parametrize("mode", [0o1777, 0o555])
+def test_startup_refuses_a_directory_of_the_workers_user_even_if_empty(
+    others_root, monkeypatch, mode
+):
+    """Its owner can set its times and mode, whatever the sticky bit."""
+    root, _ = others_root
+    (root / "platform").unlink()
+    root.chmod(mode)
+    worker._first_purge()  # accepted: another user's
+    owner = root.stat().st_uid
+    monkeypatch.setattr(worker.os, "getuid", lambda: owner)
+    monkeypatch.setattr(worker, "_kept", None)
+    with pytest.raises(OSError, match="root' belongs to the worker's user"):
+        worker._first_purge()
+    assert worker._kept is None
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "link"])
+def test_startup_refuses_a_kept_entry_that_code_could_rename(others_root, kind):
+    root, elsewhere = others_root
+    (root / "platform").unlink()
+    if kind == "file":
+        (elsewhere / "target").rename(root / "kept")
+    elif kind == "directory":
+        (root / "kept").mkdir(mode=0o555)
+    else:
+        (root / "kept").symlink_to(elsewhere / "target")
+    worker._first_purge()  # accepted: the directory is sticky
+    root.chmod(0o777)
+    worker._kept = frozenset()
+    with pytest.raises(OSError, match="kept' survives the purge .* can rename or remove it"):
+        worker._first_purge()
+    assert worker._kept == frozenset()
+
+
+def test_startup_accepts_an_empty_directory_without_the_sticky_bit(others_root):
+    root, _ = others_root
+    (root / "platform").unlink()
+    root.chmod(0o777)
+    worker._first_purge()
+    assert worker._kept == frozenset()
+
+
+@needs_docker
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (
+            "chmod 0777 /var/tmp",
+            "'/var/tmp/platform' survives the purge and the worker's user can rename or remove it",
+        ),
+        (
+            "chown 65534 /var/tmp && chmod 1755 /var/tmp",
+            "'/var/tmp' belongs to the worker's user",
+        ),
+    ],
+)
+def test_image_worker_does_not_start_over_an_entry_code_could_rename(change, message):
+    if worker._architecture() != "x86_64":
+        pytest.skip("worker filter is x86_64 only")
+    name = f"agentguard-test-rename-{os.urandom(4).hex()}"
+
+    def docker(*args):
+        return subprocess.run(
+            ["docker", *args], check=True, capture_output=True, text=True, timeout=30
+        )
+
+    try:
+        docker("run", "-d", "--pull", "never", "--network", "none", "--name", name,
+               get_settings().sandbox_docker_image)  # fmt: skip
+        time.sleep(2)
+        docker("exec", "--user", "0", name, "sh", "-c",
+               f"echo x > /var/tmp/platform && chmod 444 /var/tmp/platform && {change}")  # fmt: skip
+        assert running(name)
+        docker("restart", "--time", "1", name)
+        assert gone(name)
+        logs = docker("logs", name)
+        assert message in logs.stdout + logs.stderr
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+# A line break, a terminal escape, a text direction override, a byte that is not
+# UTF-8, both quotes and a backslash.
+HOSTILE_NAME = "n\nFORGED \x1b[2K\r\u202e\udcff'\"\\"
+
+
+def assert_escaped(text, path):
+    assert ascii(str(path)) in text
+    assert all(char == "\n" or char.isprintable() for char in text)
+    assert not any(line.startswith("FORGED") for line in text.splitlines())
+
+
+def test_shown_paths_are_printable_ascii_and_reversible():
+    assert worker._shown("/tmp/platform") == "'/tmp/platform'"
+    shown = worker._shown(f"/tmp/{HOSTILE_NAME}\xe9")
+    assert shown.isascii() and shown.isprintable()
+    assert ast.literal_eval(shown) == f"/tmp/{HOSTILE_NAME}\xe9"
+
+
+@pytest.mark.parametrize("site", ["writable", "nested", "several names", "renamable", "appeared"])
+def test_names_in_the_workers_messages_are_escaped(others_root, monkeypatch, caplog, site):
+    root, elsewhere = others_root
+    path = root / HOSTILE_NAME
+    if site == "appeared":
+        monkeypatch.setattr(worker, "_stop", lambda: None)
+        worker._first_purge()
+        path.write_text("x")
+        path.chmod(0o444)
+        worker._clean(None)
+        assert "appeared after startup" in caplog.text
+        assert_escaped(caplog.text, path)  # with its traceback
+        return
+    if site == "nested":
+        path.mkdir()
+        path /= HOSTILE_NAME
+    path.write_text("x")
+    path.chmod(0o666 if site in ("writable", "nested") else 0o444)
+    if site == "nested":
+        path.parent.chmod(0o555)
+    elif site == "several names":
+        os.link(path, elsewhere / "other")
+    elif site == "renamable":
+        (root / "platform").unlink()
+        root.chmod(0o777)
+    try:
+        with pytest.raises(OSError) as refused:
+            worker._first_purge()
+    finally:
+        if site == "nested":
+            path.parent.chmod(0o700)
+    assert_escaped(str(refused.value), path)
+
+
+def test_the_name_of_an_entry_that_cannot_be_removed_is_escaped(tree, monkeypatch, caplog):
+    """Python quotes the name in the errors of system calls."""
+    root = tree((HOSTILE_NAME, "f", 0o444))
+    monkeypatch.setattr(worker, "PURGE_ROOTS", (root,))
+    monkeypatch.setattr(worker, "_mode", worker._Mode(True, True, {}))
+    stopped = []
+    monkeypatch.setattr(worker, "_stop", lambda: stopped.append(True))
+    os.chmod(root, 0o555)
+    try:
+        worker._clean(None)
+    finally:
+        os.chmod(root, 0o700)
+    assert stopped and "PermissionError" in caplog.text
+    assert_escaped(caplog.text, HOSTILE_NAME)
+
+
+def hardening_section(title):
+    text = (SANDBOX_DIR.parent / "docs" / "sandbox_hardening.md").read_text(encoding="utf-8")
+    return re.split(r"^#+ ", text.split(f"# {title}\n", 1)[1], maxsplit=1, flags=re.MULTILINE)[0]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "survives the purge and the worker's user can change it",
+        "survives the purge and the worker's user can rename or remove it",
+        "belongs to the worker's user, who can change it",
+        "has more than one name: it may be a link left by code",
+        "appeared after startup",
+    ],
+)
+def test_the_deployment_checklist_names_each_refusal(refusal):
+    assert refusal in (SANDBOX_DIR / "worker.py").read_text(encoding="utf-8")
+    assert refusal in hardening_section("Cloud Run checklist")
+
+
+def test_the_documented_limits_say_how_threads_get_their_stack():
+    row = next(
+        line
+        for line in hardening_section("Limits on the code (image only)").splitlines()
+        if "RLIMIT_STACK" in line
+    )
+    assert "8 MB" in row and "threading.stack_size()" in row and "RLIMIT_DATA" in row
 
 
 def test_host_worker_removes_its_run_directory_and_nothing_else(tmp_path):
@@ -2412,10 +2606,10 @@ def test_image_worker_stops_when_it_cannot_clean():
     [
         (("--user", "1000:1000"), "must run as user 65534"),
         (("--user", "0:0"), "must run as user 65534"),
-        (("--tmpfs", "/tmp/platform:mode=1777"), "/tmp/platform survives the purge"),
+        (("--tmpfs", "/tmp/platform:mode=1777"), "'/tmp/platform' survives the purge"),
         (
             ("--tmpfs", "/var/tmp/outer:mode=755", "--tmpfs", "/var/tmp/outer/inner:mode=1777"),
-            "/var/tmp/outer/inner survives the purge",
+            "'/var/tmp/outer/inner' survives the purge",
         ),
     ],
 )
