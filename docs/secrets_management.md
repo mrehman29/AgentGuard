@@ -86,6 +86,14 @@ On a system without POSIX permissions the mode of `.env` cannot be checked: star
 
 `ENV_FILE_PATH`, an absolute path, names another settings file that is read in place of the project `.env`. It is read only from the process environment: a line in a settings file cannot redirect it. The file it names gets the same checks as `.env` (a regular file, a symbolic link only with `SECRET_ALLOW_SYMLINK_FILES=1`, UTF-8 text, and the same permission warning or refusal at startup). If that file does not exist there is no settings file at all: the project `.env` is not read instead. A relative path is refused. The MCP library reads no settings file: `FASTMCP_*` lines in one are ignored. It does still parse `FASTMCP_*` variables in the process environment. AgentGuard's own values override them, but a malformed structured one, such as `FASTMCP_DEPENDENCIES=x`, stops the start.
 
+**Trust the directory, not only the file.** Whoever can change the file that `ENV_FILE_PATH` names, or replace it, controls AgentGuard's settings: caps, sign-in, sandbox, and where keys come from. Outside the project directory that is easy to overlook. Keep the file in a directory that your account owns and that no other local account can write to, and the same for every directory above it. AgentGuard does not check this. It checks the file only:
+
+| Check | When |
+|---|---|
+| `ENV_FILE_PATH` is absolute; the file can be opened, is a regular file, is not itself a symbolic link (unless `SECRET_ALLOW_SYMLINK_FILES=1`), and is UTF-8 | Every time settings are read, so for each request too |
+| Group and others have no access (`SECRET_PERMISSIONS_MODE`: warn or refuse) | Only when the web or stdio server starts. The `core.auth` and `core.storage` commands do not check it |
+| Who owns the file; who can write to its directories; symbolic links among those directories | Never |
+
 ## Rotating a key
 
 No code change is needed. The order is always: make the new key, give it to AgentGuard, check that calls work, then revoke the old one. Calls already under way finish with the old key.

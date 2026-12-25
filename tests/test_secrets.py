@@ -1063,12 +1063,12 @@ def test_dotenv_symlink_to_private_and_permissive_targets(monkeypatch, project, 
     (project / ".env").symlink_to(target)
     for mode in (0o600, 0o644):
         target.chmod(mode)
-        refused(r"\.env could not be opened")
-        refused(r"\.env could not be opened", get_settings_without_secrets)
+        refused(r"the settings file could not be opened")
+        refused(r"the settings file could not be opened", get_settings_without_secrets)
         assert startup_outcome(caplog) == "refused"
     # The file cannot allow itself to be a link.
     key_file(target, "SECRET_ALLOW_SYMLINK_FILES=1\nGEMINI_API_KEY=key-v1\n")
-    refused(r"\.env could not be opened")
+    refused(r"the settings file could not be opened")
 
     monkeypatch.setenv("SECRET_ALLOW_SYMLINK_FILES", "1")
     for mode, expected in ((0o600, ("quiet", "quiet")), (0o644, ("warned", "refused"))):
@@ -1079,17 +1079,17 @@ def test_dotenv_symlink_to_private_and_permissive_targets(monkeypatch, project, 
             assert startup_outcome(caplog) == outcome
 
     target.rename(tmp_path / "moved")  # now a broken link
-    refused(r"\.env could not be opened")
+    refused(r"the settings file could not be opened")
 
 
 @posix
 def test_a_dotenv_that_cannot_be_read_is_not_taken_for_absent(monkeypatch, project):
     path = project / ".env"
     os.mkfifo(path, 0o600)
-    refused(r"\.env could not be opened")
+    refused(r"the settings file could not be opened")
     path.rename(project / "pipe")
     path.write_bytes(CANARY.encode() + b"\xff")
-    refused(r"\.env must be UTF-8")
+    refused(r"the settings file must be UTF-8")
     real = os.open
 
     def denied(name, *args, **kwargs):
@@ -1098,7 +1098,7 @@ def test_a_dotenv_that_cannot_be_read_is_not_taken_for_absent(monkeypatch, proje
         return real(name, *args, **kwargs)
 
     monkeypatch.setattr(secrets.os, "open", denied)
-    refused(r"\.env could not be opened \(PermissionError\)")
+    refused(r"the settings file could not be opened \(PermissionError\)")
 
 
 def test_env_file_path_replaces_the_project_env(monkeypatch, project, tmp_path):
@@ -1141,9 +1141,26 @@ def test_env_file_path_gets_the_env_checks(monkeypatch, project, tmp_path, caplo
     link = tmp_path / "link.env"
     link.symlink_to(other)
     monkeypatch.setenv("ENV_FILE_PATH", str(link))
-    refused(r"\.env could not be opened")
+    refused(r"^the settings file could not be opened \(OSError\)")  # and not ".env"
     monkeypatch.setenv("SECRET_ALLOW_SYMLINK_FILES", "1")
     assert get_settings().classifier.api_key == CANARY
+
+
+@posix
+def test_which_settings_file_checks_run_after_startup(monkeypatch, project, tmp_path, caplog):
+    """As docs/secrets_management.md says: all but the permission check, for every read."""
+    path = key_file(tmp_path / "other.env", "GEMINI_API_KEY=key-v1\n")
+    monkeypatch.setenv("ENV_FILE_PATH", str(path))
+    monkeypatch.setenv("SECRET_PERMISSIONS_MODE", "refuse")
+    assert startup_outcome(caplog) == "quiet"
+    path.chmod(0o666)
+    assert get_settings().classifier.api_key == "key-v1"  # not checked again
+    assert startup_outcome(caplog) == "refused"
+    path.write_bytes(b"\xff")
+    refused("the settings file must be UTF-8")
+    path.rename(tmp_path / "moved")
+    path.symlink_to(tmp_path / "moved")
+    refused("the settings file could not be opened")
 
 
 class NullOutput:
@@ -1516,7 +1533,7 @@ def test_rotation_documented():
     text = (DOCS / "docs" / "secrets_management.md").read_text()
     for needed in (
         "os.replace", "versions/latest", "SECRET_CACHE_TTL_SEC", ".env", "chmod 600",
-        "SECRET_ALLOW_SYMLINK_FILES", "SECRET_PERMISSIONS_MODE", "401",
+        "SECRET_ALLOW_SYMLINK_FILES", "SECRET_PERMISSIONS_MODE", "401", "Trust the directory",
     ):
         assert needed in text
     example = (DOCS / ".env.example").read_text()

@@ -416,7 +416,7 @@ def env_file_path() -> Path:
 
 
 def read_env() -> tuple[dict[str, str], bool, bool]:
-    """Settings as text, whether there is a .env file, and whether others may access it."""
+    """Settings as text, whether there is a settings file, and whether others may access it."""
     text, too_open = secrets.read_env_file(str(env_file_path()))
     parsed = dotenv_values(stream=io.StringIO(text or ""))
     values = {k: v for k, v in parsed.items() if v is not None}
