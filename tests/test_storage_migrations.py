@@ -11,7 +11,7 @@ from core import budget_store, storage
 from core.config import PROJECT_ROOT
 from storage_helpers import (
     RATES, USAGE, V2_DUMP, create_ledger, create_v1_database, create_v5_database, drift, dump,
-    query, use_database, write_lock,
+    make_first_v6, query, use_database, write_lock,
 )
 
 RATE_COLUMNS = ("input_cost_per_1m_usd", "output_cost_per_1m_usd", "usd_to_gbp")
@@ -271,6 +271,7 @@ TAMPERING = {
         *storage._USAGE_TRIGGERS.values(),
     ],
     "trigger dropped": ["DROP TRIGGER usage_totals_insert"],
+    "guard not there yet": ["DROP TRIGGER usage_no_rekey"],
     "trigger altered": [
         "DROP TRIGGER usage_no_replace",
         storage._USAGE_TRIGGERS["usage_no_replace"].replace("cannot be replaced", "may not"),
@@ -295,7 +296,13 @@ def test_a_start_repairs_totals(tmp_path, monkeypatch, caplog, how):
     conn.close()
     use_database(monkeypatch, path)
     budget_store.get_tracker()
-    assert "usage totals cannot be trusted" in caplog.text
+    [record] = [r for r in caplog.records if "usage totals" in r.getMessage()]
+    if how == "guard not there yet":  # every version 6 ledger from before #92
+        assert record.levelname == "WARNING"
+        assert record.getMessage().startswith("the ledger has no usage_no_rekey guard;")
+    else:
+        assert record.levelname == "ERROR"
+        assert "usage totals cannot be trusted" in record.getMessage()
     assert_totals_exact(path)
     conn = sqlite3.connect(path)
     try:
@@ -305,6 +312,39 @@ def test_a_start_repairs_totals(tmp_path, monkeypatch, caplog, how):
         assert found == storage._USAGE_TRIGGERS
     finally:
         conn.close()
+
+
+def schema(path):
+    """Every index and trigger on usage, by name."""
+    return dict(query(path, "SELECT name, sql FROM sqlite_master WHERE tbl_name = 'usage'"
+                            " AND type IN ('index', 'trigger')"))
+
+
+@pytest.mark.parametrize("origin", ["v5", "first v6"])
+def test_a_start_drops_the_indexes_nothing_reads(tmp_path, monkeypatch, origin):
+    path = create_v5_database(tmp_path / "ledger.db")
+    if origin == "first v6":
+        assert migrate(path) == storage.CURRENT_SCHEMA_VERSION
+        make_first_v6(path)
+    assert set(storage._DROPPED_INDEXES) <= set(schema(path))
+    before = query(path, "SELECT * FROM usage")
+    use_database(monkeypatch, path)
+    budget_store.get_tracker()
+    found = schema(path)
+    assert not set(storage._DROPPED_INDEXES) & set(found)
+    assert {"usage_estimated", "usage_no_rekey"} <= set(found)
+    assert query(path, "SELECT * FROM usage") == before
+    assert_totals_exact(path)
+    conn = sqlite3.connect(path)
+    assert storage._is_current(conn)
+    conn.close()
+
+
+def test_an_upgraded_ledger_has_the_schema_of_a_new_one(tmp_path):
+    upgraded = create_v5_database(tmp_path / "upgraded.db")
+    new = tmp_path / "new.db"
+    assert migrate(upgraded) == migrate(new) == storage.CURRENT_SCHEMA_VERSION
+    assert schema(upgraded) == schema(new)
 
 
 def test_a_current_v6_ledger_starts_without_the_write_lock(tmp_path, monkeypatch):

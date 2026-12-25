@@ -27,7 +27,7 @@ import weakref
 
 import anyio
 
-from core import audit
+from core import audit, storage
 from core.config import (
     MAX_AMOUNT_NANO,
     NANO_PER_GBP,
@@ -111,6 +111,16 @@ class Refusal:
 
     kind: str  # block | session | client daily | client monthly | global daily | global monthly
     message: str
+
+
+class PartialReset(RuntimeError):
+    """A reset failed after some of its transactions: rows usage rows stay cleared, and
+    another reset clears the rest. The cause is the error that stopped it.
+    """
+
+    def __init__(self, rows: int) -> None:
+        super().__init__(f"the reset stopped after {rows} usage rows were cleared; run it again")
+        self.rows = rows
 
 
 def day_start(now: float) -> float:
@@ -1097,50 +1107,152 @@ class SessionBudgetTracker:
         administrator may call it for another party (enforced by the routes, #33).
         Calls still in flight keep their reservations and are charged when they end.
         Expired reservations are cleared with the rest of the spend.
+
+        Many rows are cleared in several transactions: see _clear.
         """
-        with self._transaction() as db:
-            now = time.time()
-            db.execute(
-                "UPDATE usage SET cleared = 1 WHERE session_id = ? AND cleared = 0", (session_id,)
-            )
-            db.execute(
-                "UPDATE reservations SET cleared = 1 WHERE session_id = ? AND expires_at <= ?",
-                (session_id, now),
-            )
+        def uncap(db: sqlite3.Connection) -> None:
             db.execute("DELETE FROM session_caps WHERE session_id = ?", (session_id,))
+
+        return self._clear(
+            "session_id", session_id, uncap,
             # A new generation of the session: its alerts may be raised again.
-            db.execute(
-                "DELETE FROM budget_alerts WHERE scope = 'session' AND target = ?", (session_id,)
-            )
-            return self._status(db, session_id, now)
+            alerts=("scope = 'session' AND target = ?", (session_id,)),
+            result=lambda db: self._status(db, session_id, time.time()),
+        )
 
     def reset_client(self, client_id: str) -> None:
         """Clear client's spend, summary rows and session caps; keep live reservations.
 
-        Never alters global spend.
+        Never alters global spend. Many rows are cleared in several transactions: see
+        _clear.
         """
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE usage SET cleared = 1 WHERE client_id = ? AND cleared = 0", (client_id,)
-            )
-            db.execute(
-                "UPDATE reservations SET cleared = 1 WHERE client_id = ? AND expires_at <= ?",
-                (client_id, time.time()),
-            )
-            # An exact prefix: LIKE would treat _ and % as wildcards and ignore case.
-            prefix = f"{client_id}:"
+        # An exact prefix: LIKE would treat _ and % as wildcards and ignore case.
+        prefix = f"{client_id}:"
+
+        def uncap(db: sqlite3.Connection) -> None:
             db.execute(
                 "DELETE FROM session_caps WHERE substr(session_id, 1, ?) = ?",
                 (len(prefix), prefix),
             )
+
+        self._clear(
+            "client_id", client_id, uncap,
             # Its client and session alerts may be raised again; global ones not.
-            db.execute(
-                "DELETE FROM budget_alerts WHERE scope = 'client' AND target = ?", (client_id,)
+            alerts=(
+                "(scope = 'client' AND target = ?"
+                " OR scope = 'session' AND substr(target, 1, ?) = ?)",
+                (client_id, len(prefix), prefix),
+            ),
+            result=lambda db: None,
+        )
+
+    def _clear(
+        self,
+        column: Literal["session_id", "client_id"],
+        value: str,
+        uncap: Callable[[sqlite3.Connection], None],
+        *,
+        alerts: tuple[str, tuple],
+        result: Callable[[sqlite3.Connection], T],
+    ) -> T:
+        """Clear the spend of a session or a client. The last transaction also runs
+        uncap(db) and forgets the budget_alerts rows that alerts selects (a condition
+        and its parameters). Returns result(db), read at its end.
+
+        Each transaction clears at most storage.BULK_BATCH_ROWS usage rows and waits up
+        to the busy timeout for the write lock; calls get in between. Fewer rows than
+        that are one transaction. Spend settled after the first one stays counted.
+        Raises PartialReset if it fails with some rows cleared.
+        """
+        where, values = alerts
+        # Told apart by their times, not by rowid: SQLite uses that of a deleted row again.
+        markers = (
+            "SELECT scope, target, window, period_key, threshold_pct, triggered_at"
+            f" FROM budget_alerts WHERE {where}"
+        )
+        before: set[tuple] = set()
+        rows = high = 0
+        first = True
+        raised: dict[str, list[tuple[BudgetStatus, BudgetAlert]]] = {}
+        try:
+            while True:
+                with self._transaction() as db:
+                    if first:
+                        high = storage.newest_usage_id(db)
+                        before = set(db.execute(markers, values))
+                        # Before any row: one settled between two transactions keeps this.
+                        db.execute(
+                            f"UPDATE reservations SET cleared = 1 WHERE {column} = ?"
+                            " AND expires_at <= ?",
+                            (value, time.time()),
+                        )
+                    limit = storage.BULK_BATCH_ROWS
+                    cleared = db.execute(
+                        "UPDATE usage SET cleared = 1 WHERE id IN (SELECT id FROM usage"
+                        f" WHERE {column} = ? AND cleared = 0 AND {storage.IN_THIS_RUN} LIMIT ?)",
+                        (value, high, limit),
+                    ).rowcount
+                    if done := cleared < limit:
+                        uncap(db)
+                        found = set(db.execute(markers, values))
+                        db.execute(f"DELETE FROM budget_alerts WHERE {where}", values)
+                        if not first:
+                            during = {row[:5]: row[5] for row in found - before}
+                            raised = self._raise_kept_alerts(db, column, value, high, during)
+                        returned = result(db)
+                if done:
+                    break
+                first = False
+                rows += cleared
+                storage._bulk_pause()
+        except Exception as exc:
+            if first:
+                raise  # nothing was committed
+            logger.error(
+                "a reset stopped after %d usage rows were cleared (%s): run it again to"
+                " clear the rest", rows, type(exc).__name__,
             )
-            db.execute(
-                "DELETE FROM budget_alerts WHERE scope = 'session' AND substr(target, 1, ?) = ?",
-                (len(prefix), prefix),
-            )
+            raise PartialReset(rows) from exc
+        for session, new in raised.items():
+            self._announce(session, new)
+        return returned
+
+    def _raise_kept_alerts(
+        self,
+        db: sqlite3.Connection,
+        column: Literal["session_id", "client_id"],
+        value: str,
+        high: int,
+        during: dict[tuple, float],
+    ) -> dict[str, list[tuple[BudgetStatus, BudgetAlert]]]:
+        """At the end of a reset in several transactions: raise the alerts of the spend
+        it kept, which came after usage row high. A call in between raised none if the
+        alert was already recorded before the reset. during: the alerts recorded since
+        the reset began (key: triggered_at); one still active is kept, not raised again.
+        Returns what to announce for each session.
+        """
+        now = time.time()
+        raised = {}
+        # NOT INDEXED: by id. An index would lead through every row just cleared.
+        sessions = db.execute(
+            f"SELECT session_id FROM usage NOT INDEXED WHERE id > ? AND {column} = ?"
+            " AND cleared = 0 UNION ALL"
+            f" SELECT session_id FROM reservations WHERE {column} = ? AND cleared = 0",
+            (high, value, value),
+        ).fetchall()
+        for (session,) in dict.fromkeys(sessions):
+            position = self._position(db, session, now)
+            for limit, _ in position.alerts():
+                key = (limit.scope, limit.target, limit.window, limit.period_key,
+                       position.threshold_pct)
+                if key in during:
+                    db.execute(
+                        "INSERT OR IGNORE INTO budget_alerts (scope, target, window, period_key,"
+                        " threshold_pct, triggered_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (*key, during[key]),
+                    )
+            raised[session] = self._raise_alerts(db, session, now, position)
+        return raised
 
     def _write_limits(
         self,

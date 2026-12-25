@@ -1399,12 +1399,17 @@ async def get_budget(
 
 
 def _reset_entry(
-    stored_id: str, outcome: Outcome = "OK", *, raw: str | None = None
+    stored_id: str,
+    outcome: Outcome = "OK",
+    *,
+    raw: str | None = None,
+    reason: str | None = None,
 ) -> LedgerEntry:
     request_id = audit.new_request_id()
-    if outcome == "OK":
+    if outcome in ("OK", "ERROR"):
         return audit.plain_entry(
-            request_id, session_id=stored_id, source="web", label="reset", outcome=outcome
+            request_id, session_id=stored_id, source="web", label="reset", outcome=outcome,
+            reason=reason,
         )
     # A refused reset is a decision.
     return audit.decision_entry(
@@ -1414,8 +1419,22 @@ def _reset_entry(
     )
 
 
+async def _record_partial_reset(stored_id: str, partial: budget_store.PartialReset) -> None:
+    """Spend was cleared, so it is audited. A failure here must not hide the reset's own."""
+    reason = (
+        f"partial reset: {partial.rows} usage rows cleared,"
+        f" then {type(partial.__cause__).__name__}"
+    )
+    try:
+        await budget_store.get_tracker().arecord(_reset_entry(stored_id, "ERROR", reason=reason))
+    except Exception:
+        logger.exception("could not record a partial reset (%d usage rows cleared)", partial.rows)
+
+
 async def _reset_and_record(reset: Awaitable[Any], stored_id: str) -> Any:
-    """Await a reset and record it, also if cancelled after it happened."""
+    """Await a reset and record it, also if cancelled after it happened, or if it
+    failed with part of the spend cleared.
+    """
     tracker = budget_store.get_tracker()
     entry = _reset_entry(stored_id)
     try:
@@ -1423,6 +1442,11 @@ async def _reset_and_record(reset: Awaitable[Any], stored_id: str) -> Any:
     except asyncio.CancelledError as cancelled:
         if cancelled.__cause__ is None:  # the reset happened
             await tracker.arecord(entry)
+        elif isinstance(cancelled.__cause__, budget_store.PartialReset):
+            await _record_partial_reset(stored_id, cancelled.__cause__)
+        raise
+    except budget_store.PartialReset as partial:
+        await _record_partial_reset(stored_id, partial)
         raise
     await tracker.arecord(entry)
     return result

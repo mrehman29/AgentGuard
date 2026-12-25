@@ -42,6 +42,7 @@ from core.schemas import (
     TokenUsage,
     error_block,
 )
+from storage_helpers import between_batches, drift, query, write_lock
 from test_providers import FakeOpenAI, fake_server
 
 TestClient = functools.partial(
@@ -599,9 +600,12 @@ def test_the_documented_way_to_resolve_the_key_database_path(tmp_path):
 
 def test_the_documented_scheduled_jobs_run_in_the_project():
     jobs = [x for x in GUIDE.read_text().splitlines() if " * * " in x and "core.storage" in x]
-    assert len(jobs) == 3
-    for job in jobs:
+    assert len(jobs) == 4
+    for job in jobs[:3]:
         assert " cd /path/to/project && .venv/bin/python -m core.storage " in job
+    # The check of the totals prints only what is wrong, and never repairs (#92).
+    assert " cd /path/to/project && { out=$(.venv/bin/python -m core.storage check-totals " in jobs[3]
+    assert "--repair" not in jobs[3]
 
 
 # --- settings and startup (A1, A4) ---
@@ -1889,7 +1893,7 @@ def test_a_client_reset_needs_a_client_name(web, keys, name):
     assert budget_store.get_tracker().check_budget("demo").spent_gbp > 0
 
 
-@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("fails", [False, True, "partial"])
 async def test_a_cancelled_client_reset_is_recorded_only_if_it_happened(
     keys, monkeypatch, fails
 ):
@@ -1903,6 +1907,8 @@ async def test_a_cancelled_client_reset_is_recorded_only_if_it_happened(
     def held(client):
         started.set()
         assert gate.wait(10)
+        if fails == "partial":
+            raise budget_store.PartialReset(5000) from sqlite3.OperationalError("locked")
         if fails:
             raise sqlite3.OperationalError("database is locked")
         return real(client)
@@ -1918,8 +1924,111 @@ async def test_a_cancelled_client_reset_is_recorded_only_if_it_happened(
     gate.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    labels = [e.label for e in tracker.recent_entries()]
-    assert labels == ([] if fails else ["reset"])
+    entries = [(e.label, e.outcome, e.session_id) for e in tracker.recent_entries()]
+    assert entries == {
+        False: [("reset", "OK", "alice:*")], True: [],
+        "partial": [("reset", "ERROR", "alice:*")],
+    }[fails]
+
+
+# --- a reset that fails after some of its transactions (#92) ---
+
+
+RESET_ROUTES = {
+    "session": ("/api/budget/demo/reset", "root:demo"),
+    "client": ("/api/clients/alice/reset", "alice:*"),
+}
+
+
+def reset_records():
+    """(outcome, stored id, reason) of each audited reset, oldest first."""
+    return query(
+        ledger_path(),
+        "SELECT json_extract(entry, '$.outcome'), json_extract(entry, '$.session_id'), reason"
+        " FROM entries WHERE json_extract(entry, '$.label') = 'reset' ORDER BY id",
+    )
+
+
+def ledger_path() -> Path:
+    return get_settings().sqlite_db_path
+
+
+def spend_rows(stored_id, rows=7):
+    session = stored_id.replace("*", "a")
+    for _ in range(rows):
+        spend(session, 0.0005)
+    return session
+
+
+def full_disk():
+    raise OSError("disk full at /secret/path")
+
+
+@pytest.mark.parametrize("route", list(RESET_ROUTES))
+def test_a_partly_failed_reset_is_audited_and_still_fails(web, keys, monkeypatch, route):
+    url, stored_id = RESET_ROUTES[route]
+    session = spend_rows(stored_id)
+    before = budget_store.get_tracker().check_budget(session).spent_gbp
+    between_batches(monkeypatch, full_disk)
+    with pytest.raises(budget_store.PartialReset):
+        web.post(url, headers=writes(keys["root"]))
+    # The type of the error only: its message can say anything.
+    assert reset_records() == [
+        ("ERROR", stored_id, "partial reset: 3 usage rows cleared, then OSError")
+    ]
+    assert 0 < budget_store.get_tracker().check_budget(session).spent_gbp < before
+
+
+def test_an_audit_failure_does_not_hide_a_partial_reset(web, keys, monkeypatch, caplog):
+    spend_rows("alice:*")
+    between_batches(monkeypatch, full_disk)
+
+    def refuse(entry):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(budget_store.get_tracker(), "record", refuse)
+    with pytest.raises(budget_store.PartialReset):
+        web.post(RESET_ROUTES["client"][0], headers=writes(keys["root"]))
+    assert "could not record a partial reset (3 usage rows cleared)" in caplog.text
+
+
+def test_a_second_request_finishes_a_partial_reset(web, keys, monkeypatch):
+    url, stored_id = RESET_ROUTES["client"]
+    session = spend_rows(stored_id)
+    with monkeypatch.context() as patch:
+        between_batches(patch, full_disk)
+        with pytest.raises(budget_store.PartialReset):
+            web.post(url, headers=writes(keys["root"]))
+    assert drift(ledger_path()) == []
+    assert web.post(url, headers=writes(keys["root"])).status_code == 200
+    assert [outcome for outcome, _, _ in reset_records()] == ["ERROR", "OK"]
+    assert budget_store.get_tracker().check_budget(session).client_spent_gbp == 0
+    assert drift(ledger_path()) == []
+
+
+def test_a_reset_that_cannot_get_the_lock_again_is_audited(web, keys, monkeypatch):
+    from app import main
+
+    url, stored_id = RESET_ROUTES["client"]
+    session = spend_rows(stored_id)
+    lock, record = write_lock(ledger_path()), main._record_partial_reset
+
+    async def released(*args):  # the other writer ends before the audit entry is written
+        lock.__exit__(None, None, None)
+        await record(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_record_partial_reset", released)
+        patch.setattr(budget_store, "BUSY_TIMEOUT_MS", 300)
+        between_batches(patch, lock.__enter__)
+        with pytest.raises(budget_store.PartialReset):
+            web.post(url, headers=writes(keys["root"]))
+    [(outcome, _, reason)] = reset_records()
+    assert outcome == "ERROR" and reason.endswith("3 usage rows cleared, then OperationalError")
+    assert drift(ledger_path()) == []
+    assert web.post(url, headers=writes(keys["root"])).status_code == 200
+    assert budget_store.get_tracker().check_budget(session).client_spent_gbp == 0
+    assert drift(ledger_path()) == []
 
 
 def test_the_client_list_is_names_only_for_admins(web, keys, caplog):

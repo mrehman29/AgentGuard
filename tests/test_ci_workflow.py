@@ -407,10 +407,15 @@ def gate_script() -> str:
     return yaml.safe_load(CI_YML)["jobs"]["ci-ok"]["steps"][0]["run"]
 
 
+def shell_env() -> dict[str, str]:
+    """A scrubbed environment for a shell, with the redirect that Guard 2 (conftest.py) requires."""
+    return {name: os.environ[name] for name in ("PATH", "ENV_FILE_PATH")}
+
+
 def bash(script: str, cwd: Path = ROOT, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [*SHELL.split()[:-1], "-c", script],
-        cwd=cwd, env={"PATH": os.environ["PATH"], **env}, capture_output=True, text=True, timeout=60,
+        cwd=cwd, env={**shell_env(), **env}, capture_output=True, text=True, timeout=60,
     )  # fmt: skip
 
 
@@ -1158,7 +1163,7 @@ def test_the_service_definition():
 def deploy(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", str(ROOT / "scripts" / "deploy.sh"), *args],
-        cwd=ROOT, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=60,
+        cwd=ROOT, env=shell_env(), capture_output=True, text=True, timeout=60,
     )  # fmt: skip
 
 
@@ -1350,7 +1355,7 @@ def make_host(tmp_path: Path):
         (bin_dir / tool).chmod(0o755)
     (tmp_path / "service.env").write_text("GEMINI_API_KEY_FILE=/run/secrets/agentguard/gemini_api_key\n")
     env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "FAKE_DOCKER_DIR": str(fake),
+        **shell_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "FAKE_DOCKER_DIR": str(fake),
         "AGENTGUARD_DATA_DIR": str(data), "AGENTGUARD_DATA_UID": str(os.getuid()),
         "AGENTGUARD_ENV_FILE": str(tmp_path / "service.env"), "AGENTGUARD_SECRETS_DIR": str(secrets),
         "AGENTGUARD_WAIT_TIMEOUT": "5", "FAULT_STATE_DIR": str(state),
@@ -2292,7 +2297,7 @@ def status_env(host, root: Path | None = None) -> dict[str, str]:
     assert done.returncode == 0, done.stderr
     shown = subprocess.run(
         ["bash", "-c", 'eval "$1" && env', "bash", done.stdout],
-        env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, check=True,
+        env=shell_env(), capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
     return dict(line.split("=", 1) for line in shown.splitlines() if line.startswith("AGENTGUARD_"))
 

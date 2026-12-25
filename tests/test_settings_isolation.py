@@ -7,13 +7,18 @@ and neither can hold that value.
 """
 
 import asyncio
+import multiprocessing
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
+import types
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -117,7 +122,33 @@ async def stdio_check_action(parameters: StdioServerParameters) -> dict:
             return result.structuredContent
 
 
-@pytest.mark.parametrize("entry_point", ["storage", "auth", "mcp_stdio"])
+def uvicorn_config(cwd: Path, log: Path) -> dict:
+    """GET /api/config from the real web server, started in `cwd` as README.md says.
+
+    The system picks the port, and the server logs it once it has started.
+    """
+    command = [
+        sys.executable, "-m", "uvicorn", "app.main:app", "--app-dir", str(PROJECT_ROOT),
+        "--host", "127.0.0.1", "--port", "0", "--no-use-colors",
+    ]
+    with log.open("w") as stream:
+        server = subprocess.Popen(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 60
+        while not (found := re.search(r"running on (http://127\.0\.0\.1:[1-9]\d*) ", log.read_text())):
+            assert server.poll() is None and time.monotonic() < deadline, log.read_text()[-2000:]
+            time.sleep(0.05)
+        return httpx.get(f"{found[1]}/api/config", trust_env=False, timeout=30).raise_for_status().json()
+    finally:
+        server.terminate()
+        try:
+            server.wait(20)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+
+@pytest.mark.parametrize("entry_point", ["storage", "auth", "mcp_stdio", "uvicorn"])
 def test_entry_points_read_the_redirected_file(entry_point, monkeypatch, tmp_path):
     if entry_point == "storage":
         ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
@@ -140,6 +171,12 @@ def test_entry_points_read_the_redirected_file(entry_point, monkeypatch, tmp_pat
         assert auth.KEY_PATTERN.fullmatch(done.stdout.strip())
         assert keys.is_file()
         assert not conftest_keys.exists()
+    elif entry_point == "uvicorn":
+        ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
+        redirected(monkeypatch, tmp_path, f"SQLITE_DB_PATH={ledger}\nAUTH_DB_PATH={tmp_path / 'keys.db'}")
+        # Started beside a hostile .env, which must not be read either (#93).
+        assert uvicorn_config(directory_with_dotenv(tmp_path), tmp_path / "uvicorn.log")["presets"]
+        assert ledger.is_file()
     else:
         ledger = tmp_path / f"ledger-{uuid.uuid4().hex}.db"
         redirected(monkeypatch, tmp_path, f"SQLITE_DB_PATH={ledger}")
@@ -206,7 +243,124 @@ def test_a_python_child_without_the_redirect_fails_the_test(tmp_path):
 def test_other_children_with_a_scrubbed_environment_are_allowed():
     scrubbed = {"PATH": os.environ["PATH"]}
     assert subprocess.run(["true"], env=scrubbed, timeout=60).returncode == 0
-    assert subprocess.run(["sh", "-c", "true"], env=scrubbed, timeout=60).returncode == 0
+
+
+def test_a_shell_child_without_the_redirect_fails_the_test(tmp_path):
+    scrubbed = {"PATH": os.environ["PATH"]}
+    (tmp_path / "with space").mkdir()
+    started = tmp_path / "with space" / "started"
+    script = f": >{shlex.quote(str(started))}"
+    link = tmp_path / "tool"
+    link.symlink_to("/bin/sh")
+    refused = [scrubbed, *(dict(scrubbed, ENV_FILE_PATH=x) for x in blank_or_project_redirects(tmp_path))]
+    for program in ("sh", "bash", "/bin/sh", str(link)):
+        for env in refused:
+            with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+                subprocess.run([program, "-c", script], env=env, timeout=60)
+        with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+            asyncio.run(asyncio.create_subprocess_exec(program, "-c", script, env=scrubbed))
+        assert not started.exists(), program
+    env = dict(scrubbed, ENV_FILE_PATH=str(MARKER_ENV_FILE))
+    assert subprocess.run(["sh", "-c", script], env=env, timeout=60).returncode == 0
+    assert started.exists()
+
+
+def test_the_program_is_looked_up_as_the_child_would(tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "tool").symlink_to(sys.executable)  # no name to go by
+    for program, path, cwd in (
+        ("./tool", os.environ["PATH"], tmp_path / "bin"),
+        ("bin/tool", os.environ["PATH"], tmp_path),
+        ("tool", "bin", tmp_path),
+        ("tool", ":/usr/bin", str(tmp_path / "bin")),  # an empty entry is the working directory
+        ("tool", ".", os.fsencode(tmp_path / "bin")),
+    ):
+        with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+            subprocess.run([program, "-c", "pass"], env={"PATH": path}, cwd=cwd, timeout=60)
+
+
+@pytest.mark.parametrize("start", ["posix_spawn", "system", "spawnve"])
+def test_a_direct_start_without_the_redirect_is_refused(start, monkeypatch, tmp_path):
+    started = tmp_path / "started"
+    command = [sys.executable, "-c", f"open({str(started)!r}, 'w').close()"]
+    if start == "spawnve":  # os.execve, in a forked child: the refusal is its exit status
+        # 127 is any failed start, so the same call must work with the redirect.
+        allowed = {ENV_FILE_VARIABLE: str(MARKER_ENV_FILE)}
+        assert os.spawnve(os.P_WAIT, sys.executable, command, allowed) == 0
+        assert started.exists()
+        started.unlink()
+        assert os.spawnve(os.P_WAIT, sys.executable, command, {}) == 127
+    elif start == "posix_spawn":
+        with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+            os.waitpid(os.posix_spawn(sys.executable, command, {}), 0)
+    else:
+        monkeypatch.delenv(ENV_FILE_VARIABLE)
+        with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+            os.system(f": >{started}")
+    assert not started.exists()
+
+
+def test_a_program_in_this_process_path_needs_the_redirect(monkeypatch, tmp_path):
+    """os.posix_spawnp searches the parent's PATH, whatever PATH the child is given."""
+    (tmp_path / "tool").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    started = tmp_path / "started"
+    command = [sys.executable, "-c", f"open({str(started)!r}, 'w').close()"]
+    child = {"PATH": "/usr/bin:/bin"}
+    with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+        os.waitpid(os.posix_spawnp("tool", command, child), 0)
+    assert not started.exists()
+    child[ENV_FILE_VARIABLE] = str(MARKER_ENV_FILE)
+    _, status = os.waitpid(os.posix_spawnp("tool", command, child), 0)
+    assert status == 0 and started.exists()
+
+
+def test_a_program_given_as_a_descriptor_needs_the_redirect(tmp_path):
+    started = tmp_path / "started"
+    command = [sys.executable, "-c", f"open({str(started)!r}, 'w').close()"]
+    program = os.open(sys.executable, os.O_RDONLY)
+    try:
+        # os.execve(program, ...) in a forked child, where any error is status 127.
+        assert os.spawnve(os.P_WAIT, program, command, {}) == 127
+        assert not started.exists()
+        allowed = {ENV_FILE_VARIABLE: str(MARKER_ENV_FILE)}
+        assert os.spawnve(os.P_WAIT, program, command, allowed) == 0
+        assert started.exists()
+    finally:
+        os.close(program)
+
+
+def spawned(monkeypatch, code: str) -> multiprocessing.process.BaseProcess:
+    # The child imports the parent's main module again, which would be whatever started
+    # pytest: an empty one stands in for it.
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    return multiprocessing.get_context("spawn").Process(target=exec, args=(code,))
+
+
+def test_a_multiprocessing_child_reads_only_the_marker(monkeypatch, tmp_path):
+    seen = tmp_path / "seen"
+    child = spawned(
+        monkeypatch,
+        "import core.config as c, pathlib;"
+        f" pathlib.Path({str(seen)!r}).write_text(str(c.read_env()[0].get({MARKER_NAME!r})))",
+    )
+    child.start()
+    try:
+        child.join(60)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+    assert seen.read_text() == MARKER_VALUE
+
+
+def test_a_multiprocessing_child_without_the_redirect_fails_the_test(monkeypatch, tmp_path):
+    started = tmp_path / "started"
+    monkeypatch.delenv(ENV_FILE_VARIABLE)
+    with pytest.raises(AssertionError, match=ENV_FILE_VARIABLE):
+        spawned(monkeypatch, f"open({str(started)!r}, 'w').close()").start()
+    assert not started.exists()
 
 
 def blank_or_project_redirects(tmp_path: Path) -> list[str]:
@@ -320,3 +474,15 @@ def test_stdio_ignores_fastmcp_lines_in_any_settings_file(monkeypatch, tmp_path)
 def test_opening_the_project_settings_file_fails_the_test(opener):
     with pytest.raises(AssertionError, match="project settings file"):
         opener(str(REAL_PROJECT_ROOT / ".env"))
+
+
+def test_a_relative_open_with_dir_fd_is_taken_from_the_working_directory(monkeypatch, tmp_path):
+    """Guard 3's known limit: an audit hook is not told the dir_fd, so it refuses this."""
+    (tmp_path / ".env").write_text("X=1\n", encoding="utf-8")
+    directory = os.open(tmp_path, os.O_RDONLY)
+    try:
+        monkeypatch.chdir(REAL_PROJECT_ROOT)
+        with pytest.raises(AssertionError, match="project settings file"):
+            os.open(".env", os.O_RDONLY, dir_fd=directory)
+    finally:
+        os.close(directory)

@@ -1,6 +1,6 @@
 """Model provider keys: where they come from, and what may be told of them.
 
-A key is a value in the environment or .env, a file (<NAME>_FILE), or a secret
+A key is a value in the environment or the settings file, a file (<NAME>_FILE), or a secret
 manager reference (<NAME>_SECRET). Nothing here writes a key to os.environ, a log
 or a message: errors name the variable only. See docs/secrets_management.md.
 """
@@ -155,7 +155,7 @@ def _too_open(status: os.stat_result) -> bool:
 
 
 def _open_checked_env_file(path: str, follow: bool) -> tuple[int, os.stat_result] | None:
-    """The .env file, or None if there is none. Anything else that stops it being read
+    """The settings file, or None if there is none. Anything else that stops it being read
     is an error: an unreadable file or a broken link is not an absent file.
     """
     try:
@@ -170,13 +170,13 @@ def _open_checked_env_file(path: str, follow: bool) -> tuple[int, os.stat_result
         except OSError as exc:
             error = type(exc).__name__
     raise ConfigError(
-        f".env could not be opened ({error}): it must be a readable regular file, and a"
+        f"the settings file could not be opened ({error}): it must be a readable regular file, and a"
         " symbolic link only with SECRET_ALLOW_SYMLINK_FILES=1 in the process environment"
     )
 
 
 def read_env_file(path: str) -> tuple[str | None, bool]:
-    """The text of the .env file, and whether users other than its owner may access it.
+    """The text of the settings file, and whether users other than its owner may access it.
 
     Both are of the one file that was opened. No file: None. The file cannot say
     whether it may be a link, so only the process environment decides that.
@@ -192,7 +192,7 @@ def read_env_file(path: str) -> tuple[str | None, bool]:
     except UnicodeDecodeError:
         text = None
     if text is None:  # raised here, so that the error holds no part of the file
-        raise ConfigError(".env must be UTF-8 text")
+        raise ConfigError("the settings file must be UTF-8 text")
     return text, _too_open(status)
 
 
@@ -524,7 +524,7 @@ def resolve_api_key(name: str, values: Mapping[str, str], *, read: bool = True) 
 
 
 def check_secret_permissions_at_startup(settings: "Settings | None" = None) -> None:
-    """Refuse a key file that others may access; warn of such a .env, or refuse it too."""
+    """Refuse a key file that others may access; warn of such a settings file, or refuse it too."""
     from core import config
 
     values, env_file_found, env_file_open = config.read_env()

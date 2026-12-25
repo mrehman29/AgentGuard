@@ -39,6 +39,10 @@ from core.schemas import (
 logger = logging.getLogger(__name__)
 
 MAX_PROMPT_CHARS = 20_000
+# Containers inside one another in a proposed tool call's arguments, their own object
+# included. Far above what a tool needs, and far below where the steps after the model
+# call fail: an event cannot be serialised at about 250, or redacted at about 470.
+MAX_TOOL_ARGS_DEPTH = 100
 
 SYSTEM_INSTRUCTION = (
     "You are a helpful Python data assistant. When asked to perform calculations, "
@@ -69,6 +73,22 @@ def _validate_text(text: str, name: str = "text") -> str:
     return text
 
 
+def _too_deep(args: dict[str, Any]) -> bool:
+    """Whether args nest deeper than MAX_TOOL_ARGS_DEPTH. Not recursive."""
+    # JSON replies are trees, so each value is visited at most once.
+    level: list[Any] = [args]
+    for _ in range(MAX_TOOL_ARGS_DEPTH):
+        level = [
+            child
+            for item in level
+            for child in (item.values() if isinstance(item, dict) else item)
+            if isinstance(child, (dict, list, tuple))
+        ]
+        if not level:
+            return False
+    return True
+
+
 async def default_model_caller(
     prompt: str, settings: Settings
 ) -> tuple[TokenUsage, str | None, dict[str, Any] | None]:
@@ -76,7 +96,8 @@ async def default_model_caller(
 
     Returns (TokenUsage, optional_text_reply, optional_tool_call). Both optional
     values are None if the output cannot be used: a tool call is only accepted
-    from a finished reply, with a name and an object of arguments.
+    from a finished reply, with a name and an object of arguments that is not
+    nested too deeply to be screened, redacted and shown.
     """
     _validate_text(prompt, "prompt")
     # Not wait_for: on Python 3.11 it can swallow a cancel.
@@ -89,6 +110,12 @@ async def default_model_caller(
         return reply.usage, reply.text, None
     named = isinstance(call.name, str) and call.name.strip()
     if reply.finished and named and isinstance(call.args, dict):
+        if _too_deep(call.args):
+            # No name or arguments: the model controls that text.
+            logger.warning(
+                "agent reply refused: tool arguments nested deeper than %d", MAX_TOOL_ARGS_DEPTH
+            )
+            return reply.usage, None, None
         return reply.usage, None, {"tool_name": call.name, "args": call.args}
     return reply.usage, None, None
 
