@@ -371,7 +371,7 @@ Recorded spend is meant never to be silently below what a provider may bill. Thi
 
 If an `openai` service sends reasoning tokens but no `total_tokens`, and they fit within `completion_tokens`, they may also be billed on top: they are charged too, as an estimated part.
 
-**Expired reservations** (12 model timeouts old) count as estimated spend. A late reply still replaces one with its actual cost. A reset clears them with the rest of the session's or client's spend.
+**Expired reservations** (12 model timeouts old) count as estimated spend. A late reply still replaces one with its actual cost, and inherits any write-off made while the call was in flight (decision D1). An outer `asyncio.timeout` does not convert a cancelled guard call into a timeout verdict: cancellation charges the reservation as estimated spend. A reset clears them with the rest of the session's or client's spend, without lowering global spend.
 
 **Estimated spend** adds up. At default rates, about 29 failed classifier calls close a £0.05 session and about 293 close the £0.50 global cap: an outage can close both. A client that sends a request and disconnects is charged at the reservation, several times a real call. A refusal says how much of a cap is estimated.
 
