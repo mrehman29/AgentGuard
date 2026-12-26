@@ -1025,7 +1025,7 @@ def test_a_bad_or_expired_audit_exception_fails(target, text, today):
 def test_the_committed_audit_exceptions_are_well_formed():
     text = audit_ignores.IGNORES.read_text(encoding="utf-8")
     # Expiry is the audit job's concern, so this does not start failing on a date.
-    assert len(audit_ignores.flags("image", text, date.min)) == 16
+    assert len(audit_ignores.flags("image", text, date.min)) == 0
     for target in ("requirements", "tools", "bootstrap", "runtime", "sandbox"):
         assert audit_ignores.flags(target, text, date.min) == []
 

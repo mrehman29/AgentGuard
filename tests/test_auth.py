@@ -985,6 +985,8 @@ def test_the_route_list_is_known_and_none_changes_settings():
         # Budget limits (#39): admins only.
         ("/api/budget/limits", "GET"), ("/api/budget/limits", "PUT"),
         ("/api/clients/{name}/limits", "PUT"),
+        # Observability (#43): authenticated readiness and admin-only metrics.
+        ("/readyz", "GET"), ("/metrics", "GET"),
     }
     assert auth.PUBLIC_PATHS == {"/", "/health"} and auth.PUBLIC_PREFIX == "/static/"
 
