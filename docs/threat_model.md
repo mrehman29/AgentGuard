@@ -44,10 +44,11 @@ AgentGuard sits between an LLM agent and Python code execution. It enforces budg
 
 - **Sent to the configured model provider:**
   - The user prompt / task text and proposed tool call / Python code submitted for classification (when the regex gate does not block first).
-  - For agent loop runs, prior conversation messages and redacted tool outputs within the active turn.
+  - For agent loop runs, prior conversation messages and tool outputs within the active turn.
+  - When `OUTPUT_SCREENING_MODE=full`, sandbox output and agent replies that pass the regex screen are also sent to the classifier; redaction is optional and covers only recognized patterns.
   - Provider API keys are sent only in request authentication headers to their configured endpoint.
 - **Stored locally:**
-  - `data/guard_state.db`: spend rows (integer nano-GBP), verdicts, stages, timestamps, risk scores, OWASP tags, and audit metadata. Raw action input is stored only when `AUDIT_STORE_INPUT=1` (subject to size limits and redaction).
+  - `data/guard_state.db`: spend rows (integer nano-GBP), verdicts, stages, timestamps, risk scores, OWASP tags, and audit metadata. When `AUDIT_STORE_INPUT=1`, the audit ledger can retain raw action input as well as screened sandbox output and agent replies (including content withheld from the caller); stored text is size-limited, and redaction can be disabled or covers only recognized patterns.
   - `data/auth.db`: API key IDs, names, roles, status, and salted `scrypt` hashes (never plaintext keys).
   - `LIMITS_DB_PATH`: ephemeral rate-limit buckets and active leases.
-  - Sandbox outputs are ephemeral and returned to the caller after truncation and secret redaction.
+  - Sandbox outputs returned to the caller are truncated and (unless disabled) redacted for recognized patterns; they are retained in the ledger only under the `AUDIT_STORE_INPUT=1` condition above.

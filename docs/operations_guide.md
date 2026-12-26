@@ -30,7 +30,7 @@ When a call is refused with stage `BUDGET`:
 3. **Adjust limits (admin):** Use **Budget limits…** in the console or `PUT /api/budget/limits` / `PUT /api/clients/<name>/limits`.
 4. **Reset a session or client allowance (admin):** Reset only when intentionally granting extra spend; a session/client reset does **not** reduce global spend totals.
 
-Note on unknown outcomes: if a classifier call times out or is cancelled after the provider request started, AgentGuard **charges the reservation** as estimated spend (fail-safe against silent under-counting). A late settlement inherits any reset/write-off decision made while the call was in flight.
+Note on unknown outcomes: if a classifier call times out or is cancelled after the provider request started, AgentGuard **charges the reservation** as estimated spend (fail-safe against silent under-counting). A written-off estimate remains excluded from caps, while a late reply with usable token counts records its measured cost without the write-off mark and counts against caps (so a cap may close again).
 
 ## Model Outage or Rate Limiting
 
@@ -55,9 +55,9 @@ Note on unknown outcomes: if a classifier call times out or is cancelled after t
 Always take a backup before upgrading. Stop writers before restoring, verify the backup snapshot, and check totals after recovery:
 
 ```bash
-.venv/bin/python -m core.storage backup --output /path/to/backup.db
-.venv/bin/python -m core.storage check-totals /path/to/backup.db
-.venv/bin/python -m core.storage restore --from /path/to/backup.db
+.venv/bin/python -m core.storage backup data/guard_state.db /path/to/backup.db
+.venv/bin/python -m core.storage check-totals --db /path/to/backup.db
+.venv/bin/python -m core.storage restore --force /path/to/backup.db data/guard_state.db
 ```
 
 For full upgrade, rollback, lock-timeout, and `check-totals --repair` procedures, see [backup_and_restore.md](backup_and_restore.md).
