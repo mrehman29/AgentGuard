@@ -24,7 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent_loop import MAX_PROMPT_CHARS, preset3_warning, run_agent_workflow
 from app.mcp_server import allows_host, allows_origin, mcp, sync_transport_security
-from core import audit, auth, budget_store, limits, secrets
+from core import audit, auth, budget_store, limits, observability, pricing_meta, secrets
 from core.budget_store import only_dots, session_key, split_session_key
 from core.config import (
     PROJECT_ROOT,
@@ -227,6 +227,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     audit.warn_if_unbounded_input(settings)
     if warning := preset3_warning(settings):
         logger.warning("%s", warning)
+    if rate_warning := pricing_meta.check_rates_age().warning:
+        logger.warning("%s", rate_warning)
     # Opens and migrates the ledger off the loop. A failure stops the server.
     await asyncio.get_running_loop().run_in_executor(None, budget_store.get_tracker)
     if settings.auth_mode == "required":
@@ -656,8 +658,42 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-# The last added runs first: SecurityHeaders, Host checks, Origin check, RewriteMcp,
-# Auth, BodySizeLimit, McpLimit, McpRequest, route.
+class RequestIdMiddleware:
+    """Bind a sanitized request ID for logs and echo it via X-Request-ID."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        inbound: str | None = None
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"x-request-id":
+                inbound = value.decode("latin-1", errors="ignore")
+                break
+        req_id = observability.sanitize_request_id(inbound)
+        token = observability.request_id_var.set(req_id)
+
+        async def send_with_request_id(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v) for k, v in message.get("headers", [])
+                    if k.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", req_id.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            observability.request_id_var.reset(token)
+
+
+# The last added runs first: RequestId, SecurityHeaders, Host checks, Origin check,
+# RewriteMcp, Auth, BodySizeLimit, McpLimit, McpRequest, route.
 app.add_middleware(McpRequestMiddleware)
 app.add_middleware(McpLimitMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
@@ -667,6 +703,7 @@ app.add_middleware(OriginMiddleware)
 app.add_middleware(McpHostMiddleware)
 app.add_middleware(HostMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestIdMiddleware)
 
 # Mount MCP streamable HTTP transport at /mcp
 app.mount("/mcp", _mcp_app)
@@ -779,6 +816,54 @@ async def health_check(request: Request, response: Response) -> dict[str, Any]:
         "provider": settings.sandbox_provider,
         "providers": providers_health,
     }
+
+
+@app.get("/readyz")
+async def readiness_check(request: Request, response: Response) -> dict[str, Any]:
+    """Authenticated readiness probe covering config, ledger DB, and active sandbox."""
+    response.headers["Cache-Control"] = "no-store"
+    checks: dict[str, bool] = {"config": False, "ledger": False, "sandbox": False}
+    try:
+        settings = get_settings_without_secrets()
+        checks["config"] = True
+    except Exception:
+        settings = None
+    try:
+        budget_store.get_tracker()
+        checks["ledger"] = True
+    except Exception:
+        pass
+    if settings is not None:
+        try:
+            prov = get_sandbox_provider(settings.sandbox_provider)
+            checks["sandbox"] = await prov.health_check()
+        except Exception:
+            pass
+    ready = all(checks.values())
+    if not ready:
+        response.status_code = 503
+    return {"status": "ready" if ready else "not_ready", "checks": checks}
+
+
+@app.get("/metrics")
+async def metrics_endpoint(request: Request, response: Response) -> Response:
+    """Admin-only in-memory metrics (JSON by default, Prometheus text when requested)."""
+    principal = request.scope.get(auth.PRINCIPAL_SCOPE_KEY)
+    if principal is None or not principal.is_admin:
+        return JSONResponse(status_code=403, content={"detail": "Admin role required."})
+    response.headers["Cache-Control"] = "no-store"
+    fmt = request.query_params.get("format", "").lower()
+    accept = request.headers.get("accept", "")
+    if fmt == "prometheus" or "text/plain" in accept:
+        return Response(
+            content=observability.metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        content=observability.metrics.snapshot(),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _mcp_config(
