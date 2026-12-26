@@ -9,6 +9,7 @@ WORKDIR /app
 # "Change a dependency").
 COPY requirements.lock ./
 RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.lock
+RUN pip uninstall -y pip setuptools wheel
 COPY --chmod=0444 worker.py ./
 
 # Worker only: purge the scratch directories and limit the code it runs.
