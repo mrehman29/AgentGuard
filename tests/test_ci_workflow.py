@@ -92,7 +92,7 @@ done
         r'''
 docker build -t agentguard-sandbox:audit sandbox
 docker run --rm --name agentguard-audit-freeze --network none agentguard-sandbox:audit \
-  python3 -m pip freeze --all >"$RUNNER_TEMP/image.txt"
+  python3 -c 'import importlib.metadata as m; print("\n".join(sorted((d.metadata["Name"] + "==" + d.version for d in m.distributions()), key=str.lower)))' >"$RUNNER_TEMP/image.txt"
 ''',
         r'''
 # As pip compares them: comments and spaces dropped, names in one spelling.
@@ -115,7 +115,7 @@ read -ra flags <<<"$ignores"
         r'''
 docker build -t agentguard-app:audit .
 docker run --rm --name agentguard-audit-app-freeze --network none --entrypoint python3 agentguard-app:audit \
-  -m pip freeze --all >"$RUNNER_TEMP/app-image.txt"
+  -c 'import importlib.metadata as m; print("\n".join(sorted((d.metadata["Name"] + "==" + d.version for d in m.distributions()), key=str.lower)))' >"$RUNNER_TEMP/app-image.txt"
 ''',
         r'''
 # As pip compares them: comments, extras and spaces dropped, names in one spelling.
@@ -1025,7 +1025,7 @@ def test_a_bad_or_expired_audit_exception_fails(target, text, today):
 def test_the_committed_audit_exceptions_are_well_formed():
     text = audit_ignores.IGNORES.read_text(encoding="utf-8")
     # Expiry is the audit job's concern, so this does not start failing on a date.
-    assert len(audit_ignores.flags("image", text, date.min)) == 16
+    assert len(audit_ignores.flags("image", text, date.min)) == 0
     for target in ("requirements", "tools", "bootstrap", "runtime", "sandbox"):
         assert audit_ignores.flags(target, text, date.min) == []
 

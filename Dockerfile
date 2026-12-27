@@ -28,6 +28,7 @@ WORKDIR /app
 # requirements-runtime.in: wheels only, every file checked, no test tools.
 COPY requirements-runtime.lock ./
 RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements-runtime.lock
+RUN pip uninstall -y pip setuptools wheel
 
 # The code the service imports, nothing else (.dockerignore keeps the rest out).
 COPY --chmod=0444 VERSION LICENSE ./
