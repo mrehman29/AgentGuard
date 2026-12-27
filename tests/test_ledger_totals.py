@@ -908,7 +908,13 @@ def test_a_repair_succeeds_beside_writers_that_never_pause(tmp_path, monkeypatch
     open_tracker(monkeypatch, path)
     writers = [child(WRITERS, path, prefix, 4, 2) for prefix in ("p", "q")]
     try:
-        while storage_rows(path, "SELECT COUNT(*) FROM usage WHERE session_id LIKE 'p%'") < 5:
+        scale = max(1.0, float(os.environ.get("AGENTGUARD_CI_TIMING_SCALE", "1")))
+        deadline = time.monotonic() + 30.0 * scale
+        while (
+            storage_rows(path, "SELECT COUNT(*) FROM usage WHERE session_id LIKE 'p%'") < 5
+            or storage_rows(path, "SELECT COUNT(*) FROM usage WHERE session_id LIKE 'q%'") < 5
+        ):
+            assert time.monotonic() < deadline, "writers did not both start recording in time"
             time.sleep(0.01)
         conn = sqlite3.connect(path, isolation_level=None)
         storage.begin_immediate(conn, 30)

@@ -1,7 +1,6 @@
 """Storage management for AgentGuard: schema migrations, retention, and backups."""
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -18,7 +17,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from core.config import NANO_PER_GBP, ConfigError, amount_nano, get_settings_without_secrets
+from core.platform import require_posix_locking
 from core.schemas import OwaspTag, Stage
+
+fcntl = require_posix_locking()
 
 logger = logging.getLogger(__name__)
 

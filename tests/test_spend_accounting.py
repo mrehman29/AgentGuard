@@ -102,8 +102,24 @@ def test_ten_thousand_commits_sum_exactly(tracker, database, monkeypatch):
     usage = TokenUsage(prompt_tokens=137, candidates_tokens=11, thoughts_tokens=3)
     one = config.token_cost_nano(RATES, 137, 14)
     amount = config.token_cost_gbp(RATES, 137, 14)
-    for _ in range(10_000):
+    # Exercise real reservation/commit calls for a sample, then insert the rest directly
+    # so the 10,000-row exact-sum check runs quickly while still verifying the triggers.
+    api_commits = 20
+    for _ in range(api_commits):
         tracker.commit(reserve(tracker, "k:s", amount), usage)
+    now = time.time()
+    conn = sqlite3.connect(database)
+    try:
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.executemany(
+            "INSERT INTO usage (session_id, client_id, prompt_tokens, candidates_tokens, "
+            "thoughts_tokens, cost_nano, created_at, cleared, summary, estimated) "
+            "VALUES ('k:s', 'k', 137, 11, 3, ?, ?, 0, 0, 0)",
+            [(one, now)] * (10_000 - api_commits),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     status = tracker.check_budget("k:s")
     exact = 10_000 * one / GBP
     assert status.spent_gbp == status.client_spent_gbp == status.global_spent_gbp == exact

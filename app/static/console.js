@@ -1629,6 +1629,9 @@ async function copyConfig(button) {
   const stdio = button.id === 'btn-copy-stdio';
   const text = stdio ? View.stdioText(mine.config.mcp) : View.copyText(mine.config.mcp);
   try {
+    if (!navigator.clipboard?.writeText) {
+      throw new Error('Clipboard API requires HTTPS or localhost');
+    }
     await navigator.clipboard.writeText(text);
     if (mine !== state) return;
     button.textContent = 'Copied';
@@ -1636,7 +1639,9 @@ async function copyConfig(button) {
   } catch (error) {
     if (mine !== state) return;
     console.error('Copy failed:', error);
-    button.textContent = 'Copy failed';
+    button.textContent = navigator.clipboard?.writeText
+      ? 'Copy failed'
+      : 'Select & copy (HTTP)';
     // So that it can be selected by hand: exactly what was to be copied.
     if (!mine.dialog) showConfigDialog(button);
     $('mcp-text').textContent = text;
