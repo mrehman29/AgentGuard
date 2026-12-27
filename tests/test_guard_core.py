@@ -611,12 +611,14 @@ async def test_model_failure_blocks_and_charges_the_reservation(model, tracker, 
     assert_nothing_reserved()
 
 
-async def test_timeout_blocks_and_releases(model, monkeypatch):
+async def test_timeout_blocks_and_charges_reservation(model, tracker, monkeypatch):
     monkeypatch.setenv("CLASSIFIER_TIMEOUT_SEC", "0.05")
     model.delay = 10
     result = await guard_core.evaluate_action(*SAFE_CALL, "demo")
     assert_error_block(result)
     assert "timed out" in result.reason
+    assert result.cost_estimated
+    assert tracker.check_budget("demo").estimated_gbp == result.cost_gbp > 0
     assert_nothing_reserved()
 
 

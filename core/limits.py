@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from functools import cache, partial
 import errno
-import fcntl
 import logging
 import math
 import os
@@ -26,6 +25,9 @@ from uuid import uuid4
 
 from core import auth
 from core.config import Settings, aget_settings, get_settings, get_settings_without_secrets
+from core.platform import require_posix_locking
+
+fcntl = require_posix_locking()
 
 logger = logging.getLogger(__name__)
 
